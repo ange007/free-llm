@@ -9,6 +9,7 @@
 | [tiers.md](tiers.md) | lanes, the planner, and how a model earns a place |
 | [watchdogs.md](watchdogs.md) | what runs on a timer, what each may change, the tools |
 | [task-analysis.md](task-analysis.md) | the Task Analysis Engine: modes, document, configuration |
+| [upgrading.md](upgrading.md) | `litellm-upgrade`: moving a gateway's LiteLLM to the pin, rolling back, and making the lock a new pin is committed with |
 | [releasing.md](releasing.md) | signed release tags (maintainers) |
 
 Installing and using it: [SETUP-CORE.md](../SETUP-CORE.md), [SETUP-PC.md](../SETUP-PC.md). Changing this repository:

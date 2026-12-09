@@ -134,6 +134,7 @@ jobs:
           python3 -c 'import yaml' 2>/dev/null || sudo apt-get install -y -qq python3-yaml
           bash tests/smoke-install.sh
           bash tests/install-retired.sh
+          bash tests/install-rebuild.sh
 
       - name: the policy, the registry and the compose file are valid
         run: |

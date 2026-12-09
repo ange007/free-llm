@@ -5,6 +5,31 @@ operator would notice.
 
 ## Unreleased
 
+## 0.4.1 (2026-12-09)
+
+### Added
+
+* `install.sh --rebuild`: restore a gateway from a backup. It installs LiteLLM from the pin and its lock, lays the files and creates
+  and migrates the database with the password of the restored `.env`'s `DATABASE_URL`, then stops before the master key, the catalogue,
+  the plan and every start, so none of them overwrites the state about to be restored. `LITELLM_VERSION=X` names the release the backup
+  was written by: the pin installs from its lock; any other version is refused unless `--off-pin` is given, which installs it from its
+  spec alone with a warning (no lock exists for it). Works with `--destdir` and `--dry-run`; a failed migration stops it without
+  touching `.env`. Also: a database created on a host whose `.env` already holds a `DATABASE_URL` reuses its password instead of
+  appending a second URL; the installer's own directories are put on its PATH; `FREE_LLM_ETC` and `FREE_LLM_SYSTEMD` move the
+  directories a real install writes (for tests). See `docs/upgrading.md`, "Restoring a gateway".
+* `litellm-upgrade`: the core now carries its own LiteLLM upgrade, run on the gateway host. `status` (installed, running, the pin,
+  whether the environment equals the pin's lock, advisories with their severity), `freeze-lock FILE` (the full lock of the live
+  environment: how a new pin is made), `upgrade` (stage, backup, install from the lock, `prisma migrate deploy`, restart, verify,
+  and roll back on any failure; `--dry-run`, `--post-install`), and the ledger steps `schema-switch`, `baseline` and `migrate-only`.
+  The pin is read from `release.toml`, which is now installed beside its lock in `/usr/local/lib/free-llm`. See `docs/upgrading.md`.
+
+### Fixed
+
+* `install.sh`: a fresh install failed at the local fixes step ("the local LiteLLM fixes could not be applied"; under `--off-pin`
+  a warning that blamed the version), because the fixes' probe imports the Prisma client and it was generated only later, in the
+  database step. The client is now generated right after LiteLLM is installed, before the fixes, also with `--no-db` (generation needs
+  no database); under `--rebuild` a failed generation stops the install. The summary line `litellm:` no longer prints blank.
+
 ## 0.4.0 (2026-12-09)
 
 First public release.

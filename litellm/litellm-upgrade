@@ -1,0 +1,1697 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""litellm-upgrade - move this gateway's LiteLLM to the core's pin, and make the lock a new pin is committed with.
+
+    litellm-upgrade status [--json] [--no-refresh] [--notify]   read-only: installed, running, the pin, the latest release, advisories
+    litellm-upgrade freeze-lock FILE                           the full lock of the live environment (read-only on the gateway)
+    litellm-upgrade upgrade [VERSION] [--dry-run] [--post-install CMD]   backup, migrate, restart, verify; roll back on failure
+    litellm-upgrade schema-switch [--dry-run]                  DISABLE_SCHEMA_UPDATE=true in the gateway's .env (the upgrade is the one migrator)
+    litellm-upgrade baseline [--dry-run]                       give a database that has no migration ledger the one it has earned (proven, never assumed)
+    litellm-upgrade migrate-only [--dry-run]                   apply exactly the migrations the baseline left pending, no reinstall, no restart
+
+It runs ON the gateway host, as root, and talks to nothing but the local LiteLLM, its Postgres, systemd, uv and (read-only) PyPI. Every command that
+changes something takes `--dry-run`, which runs the read-only half and prints the plan.
+
+THE PIN. `release.toml` `[third_party.litellm]` is the one writer of the version: `upgrade` installs exactly it, from the lock beside it
+(`litellm/litellm.lock`, every package with its sha256 - the way install.sh installs a fresh gateway), and refuses another version unless
+`--off-pin --why "..."` says why (recorded in the history file). A pin moves by a commit of release.toml with a new lock made here:
+
+    litellm-upgrade freeze-lock litellm/litellm.lock      # on a gateway that already runs the version, then edit `spec` and commit
+
+THE UPGRADE, in this order: refuse what is wrong before anything changes (not the pin, a downgrade, a locally patched LiteLLM with no
+`--post-install`, failed migrations, no DISABLE_SCHEMA_UPDATE=true); stage the version in a scratch directory (no downtime); wait for the
+gateway to be idle (bounded); hold litellm-reload's lock so no guard restarts the proxy under it; back up (pg_dump -Fc, config.yaml, .env,
+providers.yaml, the tool environment as hard links); install; run each `--post-install` command; `prisma migrate deploy`; restart; verify
+(readiness names the version, a key is written and deleted through Prisma, the configured hooks loaded, optionally a real completion and
+llm-verify). Any failure after the backup stops the proxy, puts back the environment (and the database, when a migration ran), runs the
+`--post-install` commands again, starts it, verifies it, and tells the notice hook (`FREE_LLM_NOTIFY`, lib/notify.py).
+
+Why it is shaped this way: a LiteLLM upgrade done as six separate commands once took a gateway down for 12 minutes and killed two working
+sessions; the steps were right, doing them piecemeal while requests were in flight, with a restart instead of a drain, was not. A gateway
+whose Postgres schema was pushed instead of migrated has no `_prisma_migrations` ledger, and LiteLLM's own recovery from that (P3005) guesses;
+`baseline` proves which migrations the live schema already holds (a shadow database built from exactly those, diffed against live) and
+refuses when no set reproduces it. `uv tool install --force` throws away local edits of LiteLLM's files, so every file is checked against
+its wheel's RECORD hash and an upgrade refuses while any differs, unless a `--post-install` command puts them back (litellm-local-fixes).
+
+Settings (lib/env.py: the environment, then hooks.env, then the default): FREE_LLM_ETC (/etc/litellm: .env, config.yaml), LITELLM_TOOL_DIR
+(the uv tool directory of litellm), LITELLM_UNIT (litellm), LITELLM_URL (http://127.0.0.1:4000), LITELLM_UPGRADE_BACKUPS
+(/var/backups/litellm-upgrade), LITELLM_UPGRADE_STATE (/var/lib/free-llm: history and notice state), FREE_LLM_LITELLM_LOCK (litellm-reload's
+lock), FREE_LLM_RELEASE_TOML (the pin file, else the checkout's or {lib}/release.toml), LITELLM_SETTLE_DAYS (7: a release newer than this is
+not offered unless it closes an advisory). Secrets are read where they live and never printed or put on a command line.
+
+Exit: 0 done (or nothing to do), 1 the upgrade failed and was rolled back, 2 refused before anything changed, 3 --dry-run found what a real run would refuse.
+"""
+import argparse
+import base64
+import concurrent.futures
+import csv
+import datetime
+import fcntl
+import glob
+import hashlib
+import io
+import json
+import os
+import re
+import shlex
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+import urllib.error
+import urllib.request
+from urllib.parse import unquote, urlsplit
+
+HERE = os.path.dirname(os.path.realpath(__file__))
+for _lib in (os.environ.get("FREE_LLM_LIB"), os.path.join(HERE, "..", "lib"), os.path.join(HERE, "lib"), "/usr/local/lib/free-llm"):
+    if _lib and os.path.isfile(os.path.join(_lib, "pins.py")):
+        sys.path.insert(0, os.path.abspath(_lib))
+        break
+import env  # noqa: E402  (lib/env.py: an empty setting is an unset one)
+import envfile  # noqa: E402  (the one writer of the gateway's .env)
+import filestore as fs  # noqa: E402  (the one way a file is written)
+import notify as hook  # noqa: E402  (the consumer's notice hook)
+import pins as pinlib  # noqa: E402  (reads release.toml and the lock, as install.sh does)
+
+UA = "free-llm/litellm-upgrade (+https://github.com/free-llm)"
+SOURCE = "litellm-upgrade"
+SHADOW = "litellm_upgrade_shadow"
+
+
+class Refuse(Exception):
+    """Stop before anything was changed, with the reason a person needs."""
+
+
+class Failed(Exception):
+    """Something changed and then did not work: the caller rolls back."""
+
+
+# ---------------------------------------------------------------------------------------------- settings
+def etc():
+    return env.etc_dir()
+
+
+def env_file():
+    return env.gateway_env_path()
+
+
+def tool_root():
+    named = env.setting("LITELLM_TOOL_DIR")
+    if named:
+        return named
+    base = env.environ("UV_TOOL_DIR") or os.path.join(env.environ("XDG_DATA_HOME") or os.path.expanduser("~/.local/share"), "uv", "tools")
+    return os.path.join(base, "litellm")
+
+
+def unit():
+    return env.setting("LITELLM_UNIT", "litellm")
+
+
+def base_url():
+    return env.setting("LITELLM_URL", "http://127.0.0.1:4000").rstrip("/")
+
+
+def backups_dir():
+    return env.setting("LITELLM_UPGRADE_BACKUPS", "/var/backups/litellm-upgrade")
+
+
+def state_dir():
+    return env.setting("LITELLM_UPGRADE_STATE", "/var/lib/free-llm")
+
+
+def reload_lock():
+    return env.setting("FREE_LLM_LITELLM_LOCK", "/run/litellm-reload.lock")
+
+
+def settle_days():
+    try:
+        return int(env.setting("LITELLM_SETTLE_DAYS", "7"))
+    except ValueError:
+        return 7
+
+
+def log(text):
+    print(text, flush=True)
+
+
+def history(what, was, now, outcome):
+    """One JSON line per change of the gateway: what moved, from, to, how it ended."""
+    row = {"at": time.strftime("%Y-%m-%dT%H:%M:%S"), "what": what, "from": was, "to": now, "outcome": outcome}
+    try:
+        fs.append_jsonl(os.path.join(state_dir(), "litellm-upgrade.jsonl"), row)
+    except Exception:                                                    # noqa: BLE001 - the record is a courtesy, never a reason to stop
+        pass
+
+
+def tell(text, urgent=False):
+    """A notice to whoever the consumer named; never raises, and the core stays silent when none is named."""
+    try:
+        return hook.notify(text, SOURCE, urgent=urgent)
+    except Exception:                                                    # noqa: BLE001
+        return False
+
+
+# ---------------------------------------------------------------------------------------------- the doors to the outside
+# Three boundaries, and only these: a subprocess (uv, prisma, psql, systemctl, pg_dump), the local proxy's HTTP, and read-only
+# upstream HTTP (PyPI and the advisory databases). A test replaces them; nothing else in this file reaches outside the process.
+def run(cmd, extra=None, timeout=900, stdin=None, stdin_path=None):
+    """One subprocess: (cmd, extra environment, timeout, stdin text or the path of a file to feed it). Never raises."""
+    full = dict(os.environ)
+    full.update(extra or {})
+    try:
+        if stdin_path:
+            with open(stdin_path, "rb") as handle:
+                return subprocess.run(cmd, env=full, stdin=handle, capture_output=True, text=True, timeout=timeout)
+        return subprocess.run(cmd, env=full, capture_output=True, text=True, timeout=timeout, input=stdin)
+    except subprocess.TimeoutExpired as exc:
+        return subprocess.CompletedProcess(cmd, 124, exc.stdout or "", "timed out after %ds" % timeout)
+    except OSError as exc:
+        return subprocess.CompletedProcess(cmd, 127, "", str(exc))
+
+
+def http(url, method="GET", body=None, headers=None, timeout=15):
+    """(status, parsed json or text) of one request to the local proxy; (0, reason) when it cannot be reached."""
+    data = json.dumps(body).encode() if body is not None else None
+    request = urllib.request.Request(url, data=data, method=method, headers=dict({"Content-Type": "application/json"}, **(headers or {})))
+    try:
+        with urllib.request.urlopen(request, timeout=timeout) as answer:
+            raw = answer.read()
+            try:
+                return answer.status, json.loads(raw or b"null")
+            except ValueError:
+                return answer.status, raw.decode("utf-8", "replace")[:300]
+    except urllib.error.HTTPError as exc:
+        try:
+            return exc.code, json.loads(exc.read() or b"null")
+        except ValueError:
+            return exc.code, None
+    except Exception as exc:                                             # noqa: BLE001
+        return 0, str(exc)[:200]
+
+
+def fetch(url, headers=None, timeout=20):
+    """The body of a GET to an upstream (PyPI, an advisory database); raises on any failure."""
+    request = urllib.request.Request(url, headers=dict({"User-Agent": UA}, **(headers or {})))
+    with urllib.request.urlopen(request, timeout=timeout) as answer:
+        return answer.read()
+
+
+def sleep(seconds):
+    time.sleep(seconds)
+
+
+def tail(text, n=6):
+    return " | ".join([line for line in (text or "").strip().splitlines() if line.strip()][-n:])[:900]
+
+
+# ---------------------------------------------------------------------------------------------- versions, releases, advisories (pure)
+def vkey(text):
+    return tuple(int(p) for p in re.findall(r"\d+", str(text)))
+
+
+def stable(text):
+    return bool(re.match(r"^v?\d+(\.\d+)*$", str(text)))
+
+
+def parse_stamp(stamp):
+    if not stamp:
+        return None
+    try:
+        when = datetime.datetime.fromisoformat(str(stamp).replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    return when if when.tzinfo else when.replace(tzinfo=datetime.timezone.utc)
+
+
+def days_since(stamp, now=None):
+    when = parse_stamp(stamp)
+    if when is None:
+        return None
+    return ((now or datetime.datetime.now(datetime.timezone.utc)) - when).days
+
+
+def is_settled(stamp, days, now=None):
+    age = days_since(stamp, now)
+    return age is not None and age >= days
+
+
+def pypi_releases(package="litellm"):
+    """{version: upload time} of every final, un-yanked release of `package`, and the newest one."""
+    data = json.loads(fetch("https://pypi.org/pypi/%s/json" % package))
+    releases = {}
+    for version, files in (data.get("releases") or {}).items():
+        if stable(version) and files and not all(f.get("yanked") for f in files):
+            releases[version] = min(f.get("upload_time_iso_8601") or f.get("upload_time") or "" for f in files)
+    return releases, (max(releases, key=vkey) if releases else "")
+
+
+def fixes(version, fixed_in):
+    """Whether `version` carries the fix of an advisory PyPI says is fixed in `fixed_in`: a release of a line the advisory names is
+    fixed from that line's first patched version on; a release of a line it does not name is fixed when a lower line was."""
+    same = [f for f in fixed_in if vkey(f)[:2] == vkey(version)[:2]]
+    if same:
+        return vkey(version) >= min(vkey(f) for f in same)
+    return any(vkey(f)[:2] < vkey(version)[:2] for f in fixed_in)
+
+
+def smallest_fix(releases, advisories, installed):
+    """The lowest final release above the installed one that fixes every advisory, or ''. An advisory that names no patched
+    version is closed by any later release - nothing better is known."""
+    for version in sorted((v for v in releases if vkey(v) > vkey(installed)), key=vkey):
+        if all(fixes(version, [f for f in (a.get("fixed_in") or []) if vkey(f)]) or not any(vkey(f) for f in (a.get("fixed_in") or []))
+               for a in advisories):
+            return version
+    return ""
+
+
+def pick_candidate(releases, days, now=None, advisories=(), installed=""):
+    """The newest patch of the newest minor line with a settled release; an advisory against the installed version changes that to
+    the SMALLEST release that fixes it (the settle rule is skipped for it). -> {version, date, security, skipped_settle, settled}."""
+    ok = [v for v, d in releases.items() if is_settled(d, days, now)]
+    pick = ""
+    if ok:
+        line = max(vkey(v)[:2] for v in ok)
+        pick = max((v for v in ok if vkey(v)[:2] == line), key=vkey)
+    out = {"version": pick, "date": releases.get(pick, ""), "security": False, "skipped_settle": False, "settled": pick}
+    if not advisories:
+        return out
+    out["security"] = True
+    fix = smallest_fix(releases, advisories, installed)
+    if fix:
+        out.update(version=fix, date=releases[fix], skipped_settle=not is_settled(releases[fix], days, now))
+    return out
+
+
+def pypi_advisories(package, version):
+    """The advisories PyPI carries against one installed version (withdrawn ones left out)."""
+    data = json.loads(fetch("https://pypi.org/pypi/%s/%s/json" % (package, version)))
+    return [{"id": v.get("id") or "", "aliases": v.get("aliases") or [], "fixed_in": v.get("fixed_in") or [],
+             "summary": (v.get("summary") or v.get("details") or "")[:160]}
+            for v in data.get("vulnerabilities") or [] if not v.get("withdrawn")]
+
+
+def advisory_severity(adv):
+    """{severity, cvss} of one advisory from GitHub's advisory database, else OSV's severity word. Best effort: {} when neither answers."""
+    ghsa = next((i for i in [adv.get("id")] + list(adv.get("aliases") or []) if str(i).startswith("GHSA-")), "")
+    out = {}
+    if ghsa:
+        try:
+            data = json.loads(fetch("https://api.github.com/advisories/" + ghsa, headers={"Accept": "application/vnd.github+json"}))
+            score = (data.get("cvss") or {}).get("score")
+            out = {"severity": str(data.get("severity") or "").lower(), "cvss": float(score) if score else None}
+        except Exception:                                                # noqa: BLE001
+            out = {}
+    if not out.get("severity") and adv.get("id"):
+        try:
+            word = str(((json.loads(fetch("https://api.osv.dev/v1/vulns/" + adv["id"])).get("database_specific") or {}).get("severity")) or "").lower()
+            out = {"severity": word, "cvss": out.get("cvss")} if word else out
+        except Exception:                                                # noqa: BLE001
+            pass
+    return {k: v for k, v in out.items() if v not in (None, "")}
+
+
+def is_urgent(adv):
+    """High or Critical: a CVSS score of 7 or more, or the advisory's own severity word."""
+    return (adv.get("cvss") or 0) >= 7 or str(adv.get("severity") or "").lower() in ("high", "critical")
+
+
+def advisory_words(adv):
+    bits = [str(adv["severity"]).capitalize()] if adv.get("severity") else []
+    if adv.get("cvss"):
+        bits.append("CVSS %s" % adv["cvss"])
+    return "%s (%s)" % (adv.get("id") or "?", ", ".join(bits)) if bits else "%s (severity unknown)" % (adv.get("id") or "?")
+
+
+def current_advisories(have):
+    """The advisories against the installed version, each with its severity; ([], note) when upstream cannot be read."""
+    try:
+        return [dict(a, **advisory_severity(a)) for a in pypi_advisories("litellm", have)], ""
+    except Exception as exc:                                             # noqa: BLE001
+        return [], "advisories unreadable: %s" % str(exc)[:80]
+
+
+# ---------------------------------------------------------------------------------------------- the pin and the lock
+def release_path(option=None):
+    for found in (option, env.setting("FREE_LLM_RELEASE_TOML"), os.path.join(HERE, "..", "release.toml"), os.path.join(env.lib_dir(), "release.toml")):
+        if found and os.path.isfile(found):
+            return os.path.abspath(found)
+    return ""
+
+
+def load_pin(release):
+    """The `[third_party.litellm]` table of release.toml with `_source` and `_lock_path`, or None when there is no release.toml."""
+    if not release:
+        return None
+    if sys.version_info < (3, 11):
+        raise Refuse("release.toml is read with tomllib (Python 3.11+); this is %d.%d" % sys.version_info[:2])
+    try:
+        table = dict(pinlib.pin(release, "litellm"))
+    except SystemExit as exc:
+        raise Refuse(str(exc))
+    except (OSError, ValueError) as exc:
+        raise Refuse("%s does not parse: %s" % (release, exc))
+    lock = pinlib.lock_path(release, table)
+    if lock and not os.path.isfile(lock):                                 # an installed {lib}/litellm.lock sits beside {lib}/release.toml
+        beside = os.path.join(os.path.dirname(release), os.path.basename(lock))
+        lock = beside if os.path.isfile(beside) else lock
+    table.update(_source=release, _lock_path=lock)
+    return table
+
+
+def pin_version(table):
+    found = re.search(r"==\s*([0-9][^\s,;\]]*)", str((table or {}).get("spec") or ""))
+    return found.group(1) if found else ""
+
+
+def choose_target(pinned, asked, off_pin, why):
+    """(target, drift): the pin unless a different version was asked for, which needs --off-pin and a --why. Pure."""
+    if asked and not re.match(r"^\d+(\.\d+)+$", asked):
+        raise Refuse("%r is not a version: give a final release such as 1.100.4" % asked)
+    if not pinned:
+        if asked and off_pin and (why or "").strip():
+            return asked, True
+        raise Refuse("no litellm pin was found (release.toml [third_party.litellm]). Without one, a run needs an explicit version with "
+                     "--off-pin --why \"...\", recorded as drift")
+    if not asked or asked == pinned:
+        return pinned, False
+    if not off_pin:
+        raise Refuse("litellm %s is not the pin (%s). The pin is the one writer: bump it in release.toml with a new lock "
+                     "(`litellm-upgrade freeze-lock`), or run this version with --off-pin --why \"...\" (recorded in the history file)"
+                     % (asked, pinned))
+    if not (why or "").strip():
+        raise Refuse("--off-pin needs --why \"...\": the record says why the gateway left its pin")
+    return asked, True
+
+
+def canon(name):
+    return pinlib.canon(name)
+
+
+def parse_freeze(text):
+    """`uv pip freeze` -> {canon name: version}; a line that is not `name==version` (an editable, a URL) -> version ''."""
+    out = {}
+    for line in (text or "").splitlines():
+        line = line.strip()
+        if line and not line.startswith("#"):
+            name, sep, version = line.partition("==")
+            out[canon(name.split("[")[0].strip())] = version.strip() if sep else ""
+    return out
+
+
+def lock_vs_freeze(lock_text, freeze_text):
+    """Where an environment differs from a lock: [text], empty when they agree."""
+    try:
+        lock = pinlib.parse_lock(lock_text)
+    except ValueError as exc:
+        return [str(exc)]
+    return pinlib.diff(lock, freeze_text)
+
+
+def build_lock(freeze_text, hashes, header):
+    """The lock text: every `name==version` of the freeze with its PyPI sha256 hashes (hashes(name, version) -> [hex]), under `header`
+    comment lines. A package with no hash, or a line that is not name==version, is refused. Pure given `hashes`."""
+    rows = []
+    for line in (freeze_text or "").splitlines():
+        line = line.strip()
+        if not line or line.startswith("#"):
+            continue
+        found = re.match(r"^([A-Za-z0-9][A-Za-z0-9._-]*)==(\S+)$", line)
+        if not found:
+            raise Refuse("the environment holds a package that is not name==version, so it cannot be locked: %s" % line[:120])
+        got = sorted(set(hashes(found.group(1), found.group(2)) or []))
+        if not got:
+            raise Refuse("PyPI lists no file for %s==%s, so the lock would not install it" % found.groups())
+        rows.append("%s==%s \\\n%s" % (found.group(1), found.group(2), " \\\n".join("    --hash=sha256:%s" % h for h in got)))
+    if not rows:
+        raise Refuse("the environment's freeze is empty")
+    return "".join("# %s\n" % h for h in header) + "\n".join(rows) + "\n"
+
+
+def wheel_fits(filename, python="3.12"):
+    """Can this file install into CPython `python` on linux x86_64? An sdist always can; a wheel by its tags. Pure."""
+    if not filename.endswith(".whl"):
+        return True
+    parts = filename[:-4].split("-")
+    if len(parts) < 5:
+        return False
+    pys, abis, plats = parts[-3].split("."), parts[-2].split("."), parts[-1].split(".")
+    cp = "cp" + python.replace(".", "")
+    plat_ok = any(p == "any" or ("linux" in p and p.endswith("x86_64")) for p in plats)
+
+    def py_ok(tag):
+        if tag in ("py3", "py2.py3", cp, "py" + python.replace(".", "")):
+            return True
+        found = re.match(r"^cp3(\d+)$", tag)
+        return bool(found) and "abi3" in abis and int(found.group(1)) <= int(python.split(".")[1])
+    return plat_ok and any(a in ("none", "abi3", cp) for a in abis) and any(py_ok(t) for t in pys)
+
+
+def pypi_hashes(name, version, python="3.12"):
+    """The sha256 of every file PyPI has for name==version that can install here: what --require-hashes accepts."""
+    data = json.loads(fetch("https://pypi.org/pypi/%s/%s/json" % (name, version)))
+    return [u["digests"]["sha256"] for u in data.get("urls") or []
+            if (u.get("digests") or {}).get("sha256") and wheel_fits(u.get("filename") or "", python)]
+
+
+def file_sha256(path):
+    with io.open(path, "rb") as handle:
+        return hashlib.sha256(handle.read()).hexdigest()
+
+
+def lock_line(pin, freeze_text=None):
+    """One line naming the pin's lock and, given the environment's freeze, whether the environment agrees with it."""
+    path = (pin or {}).get("_lock_path")
+    if not path:
+        return "the pin names no lock"
+    if not os.path.isfile(path):
+        return "the pin's lock %s is MISSING" % path
+    text = io.open(path, encoding="utf-8").read()
+    try:
+        count = len(pinlib.parse_lock(text))
+    except ValueError as exc:
+        return "the pin's lock %s is not a lock: %s" % (path, exc)
+    words = "lock %s (sha256 %s, %d packages)" % (path, file_sha256(path)[:12], count)
+    if freeze_text is None:
+        return words
+    diffs = lock_vs_freeze(text, freeze_text)
+    return words + ("; the live environment agrees with it" if not diffs else
+                    "; the live environment DIFFERS in %d: %s" % (len(diffs), "; ".join(diffs[:6])))
+
+
+# ---------------------------------------------------------------------------------------------- the gateway, read from where it lives
+def uv():
+    for found in (shutil.which("uv"), os.path.expanduser("~/.local/bin/uv"), "/root/.local/bin/uv", "/usr/local/bin/uv"):
+        if found and os.path.exists(found):
+            return found
+    return "uv"
+
+
+def site(root=None):
+    found = sorted(glob.glob((root or tool_root()) + "/lib/python3*/site-packages"))
+    return found[0] if found else ""
+
+
+def dist(name, root=None):
+    """(version, dist-info directory) of an installed distribution of the tool environment, ("", "") when it is not there."""
+    for info in glob.glob(os.path.join(site(root), name + "-*.dist-info")):
+        found = re.match(re.escape(name) + r"-([^-]+)\.dist-info$", os.path.basename(info))
+        if found:
+            return found.group(1), info
+    return "", ""
+
+
+def extras(root=None):
+    """(schema.prisma, migrations directory, sorted migration names) of the installed litellm_proxy_extras."""
+    base = os.path.join(site(root), "litellm_proxy_extras")
+    mig = os.path.join(base, "migrations")
+    names = sorted(n for n in os.listdir(mig) if os.path.isdir(os.path.join(mig, n))) if os.path.isdir(mig) else []
+    return os.path.join(base, "schema.prisma"), mig, names
+
+
+def proxy_schema(root=None):
+    return os.path.join(site(root), "litellm", "proxy", "schema.prisma")
+
+
+def client_schema():
+    return proxy_schema() if os.path.exists(proxy_schema()) else extras()[0]
+
+
+def receipt():
+    """What `uv tool install` was asked for last time ([{name, extras, specifier}], python 'X.Y'), so a reinstall asks for the same."""
+    reqs, python = [], ""
+    try:
+        import tomllib
+        with open(os.path.join(tool_root(), "uv-receipt.toml"), "rb") as handle:
+            for r in (tomllib.load(handle).get("tool") or {}).get("requirements") or []:
+                reqs.append({"name": r.get("name"), "extras": r.get("extras") or [], "specifier": r.get("specifier") or ""})
+    except Exception:                                                    # noqa: BLE001 - no receipt: the caller falls back to the pin
+        pass
+    try:
+        for line in io.open(os.path.join(tool_root(), "pyvenv.cfg"), encoding="utf-8"):
+            if line.startswith(("version_info", "version =")):
+                python = ".".join(line.split("=", 1)[1].strip().split(".")[:2])
+    except OSError:
+        pass
+    return reqs, python
+
+
+def dburl():
+    return env.file_value("DATABASE_URL", env_file())
+
+
+def pgenv(url=None, db=None):
+    """libpq environment for psql/pg_dump: the password travels in the environment, never on a command line."""
+    parts = urlsplit(url or dburl())
+    return {"PGHOST": parts.hostname or "127.0.0.1", "PGPORT": str(parts.port or 5432), "PGUSER": unquote(parts.username or ""),
+            "PGPASSWORD": unquote(parts.password or ""), "PGDATABASE": db or unquote((parts.path or "/").lstrip("/")) or "litellm"}
+
+
+def local_db():
+    return pgenv()["PGHOST"] in ("127.0.0.1", "localhost", "::1")
+
+
+def psql(sql, db=None):
+    done = run(["psql", "-X", "-At", "-v", "ON_ERROR_STOP=1", "-c", sql], extra=pgenv(db=db), timeout=120)
+    if done.returncode:
+        raise RuntimeError("psql: " + tail(done.stderr, 3))
+    return done.stdout.strip()
+
+
+def ledger():
+    """{exists, tables, applied, failed} of the database's `_prisma_migrations` ledger (`error` when it cannot be read)."""
+    info = {"exists": False, "applied": [], "failed": []}
+    if not dburl():
+        info["error"] = "no DATABASE_URL"
+        return info
+    try:
+        info["exists"] = psql("select to_regclass('public._prisma_migrations') is not null") == "t"
+        info["tables"] = int(psql("select count(*) from information_schema.tables where table_schema='public'"))
+        if info["exists"]:
+            for row in psql("select migration_name, (finished_at is not null), (rolled_back_at is not null) from _prisma_migrations").splitlines():
+                name, done, rolled = row.split("|")
+                if done == "t" and rolled == "f":
+                    info["applied"].append(name)
+                elif rolled == "f":
+                    info["failed"].append(name)
+    except Exception as exc:                                             # noqa: BLE001
+        info["error"] = str(exc)[:200]
+    return info
+
+
+def prisma(args, extra=None, timeout=900, root=None):
+    root = root or tool_root()
+    full = {"PATH": root + "/bin:" + env.environ("PATH", "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"),
+            "DATABASE_URL": dburl(), "PRISMA_HIDE_UPDATE_MESSAGE": "1", "CHECKPOINT_DISABLE": "1"}
+    full.update(extra or {})
+    return run([root + "/bin/prisma"] + list(args), extra=full, timeout=timeout)
+
+
+def api(path, method="GET", body=None, timeout=15):
+    key = env.file_value("LITELLM_MASTER_KEY", env_file())
+    return http(base_url() + path, method, body, {"Authorization": "Bearer " + key} if key else {}, timeout)
+
+
+def started_at():
+    """When the proxy's main process started (epoch), or 0."""
+    value = run(["systemctl", "show", unit(), "-p", "ExecMainStartTimestamp", "--value"]).stdout.strip()
+    if not value or value == "n/a":
+        return 0
+    out = run(["date", "-d", value, "+%s"]).stdout.strip()
+    return int(out) if out.isdigit() else 0
+
+
+def running_version():
+    """The version the running proxy loaded. No endpoint says it (/health/readiness is {"status","db"}), so: the installed one if the
+    process started after it was installed, otherwise "older than <installed>"."""
+    version, info = dist("litellm")
+    begun = started_at()
+    if not version or not begun:
+        return ""
+    return version if begun >= int(os.stat(info).st_mtime) - 1 else "older than " + version
+
+
+def readiness():
+    code, body = http(base_url() + "/health/readiness", timeout=10)
+    body = dict(body) if isinstance(body, dict) else {}
+    if code == 200:
+        body["litellm_version"] = running_version()
+    return code, body
+
+
+def in_flight():
+    """Requests the proxy is serving besides this one; -1 when it cannot say."""
+    code, body = api("/health/backlog", timeout=10)
+    if code == 200 and isinstance(body, dict):
+        return max(0, int(body.get("in_flight_requests") or 0) - 1)
+    return -1
+
+
+def patched():
+    """Files of LiteLLM's own dists that differ from the hash their wheel's RECORD gives - local fixes an install would drop."""
+    bad = []
+    for name in ("litellm", "litellm_proxy_extras", "litellm_enterprise"):
+        _, info = dist(name)
+        if not info:
+            continue
+        base = os.path.dirname(info)
+        try:
+            rows = list(csv.reader(io.open(os.path.join(info, "RECORD"), encoding="utf-8")))
+        except OSError:
+            continue
+        for row in rows:
+            if len(row) < 2 or not row[1] or row[0].startswith("..") or "__pycache__" in row[0]:
+                continue
+            algo, _, want = row[1].partition("=")
+            try:
+                data = open(os.path.join(base, row[0]), "rb").read()
+            except OSError:
+                bad.append("missing " + row[0])
+                continue
+            if base64.urlsafe_b64encode(hashlib.new(algo, data).digest()).rstrip(b"=").decode() != want:
+                bad.append(row[0])
+    return bad
+
+
+def freeze_text(root=None):
+    done = run([uv(), "pip", "freeze", "--python", (root or tool_root()) + "/bin/python"], timeout=120)
+    return done.stdout if done.returncode == 0 else ""
+
+
+def config_callbacks():
+    """The hook modules config.yaml lists in litellm_settings.callbacks (`module.handler` -> `module`), only those that are files in the
+    etc directory: the core's own hooks, not a LiteLLM built-in callback name."""
+    try:
+        text = io.open(os.path.join(etc(), "config.yaml"), encoding="utf-8").read()
+    except OSError:
+        return []
+    found = re.search(r"^([ \t]*)callbacks:[ \t]*(.*)$", text, re.M)
+    if not found:
+        return []
+    inline, items = found.group(2).split("#")[0].strip(), []
+    if inline:
+        items = [w for w in re.split(r"[\s,\[\]]+", inline) if w]
+    else:
+        for line in text[found.end():].splitlines()[1:]:
+            row = re.match(r"^\s*-\s*(\S+)", line)
+            if not row:
+                if line.strip() and not line.strip().startswith("#"):
+                    break
+                continue
+            items.append(row.group(1))
+    names = [i.strip("'\"").split(".")[0].rsplit("/", 1)[-1] for i in items]
+    return [n for n in names if os.path.isfile(os.path.join(etc(), n + ".py"))]
+
+
+def hooks_check(begun=0):
+    """Did every hook and patch the core configures really apply at this start? Reads the hookstate record the proxy writes at every
+    start (lib: litellm/hookstate.py). `problems`: no record, a record older than the proxy's start, a configured callback that is not
+    `loaded`, every patch that says FAILED. A gateway without hookstate.py is `instrumented: false` with no problems."""
+    if not os.path.isfile(os.path.join(etc(), "hookstate.py")):
+        return {"instrumented": False, "problems": []}
+    path = env.setting("FREE_LLM_HOOKSTATE_FILE", "/run/litellm/hooks.json")
+    try:
+        record = json.load(io.open(path, encoding="utf-8"))
+    except (OSError, ValueError):
+        return {"instrumented": True, "problems": ["%s is missing or unreadable: the proxy has not recorded its hooks" % path]}
+    problems = []
+    if begun and float(record.get("started_at") or 0) < begun - 2:
+        problems.append("%s is from before the proxy's start" % path)
+    hooks = record.get("hooks") or {}
+    for name in config_callbacks():
+        if not (hooks.get(name) or {}).get("loaded"):
+            problems.append("callback %s is configured and did not load" % name)
+    for name, one in sorted(hooks.items()):
+        for patch, row in sorted((one.get("patches") or {}).items()):
+            if (row or {}).get("state") not in ("applied", "inert"):
+                problems.append("%s: %s FAILED (%s)" % (name, patch, str((row or {}).get("why") or "")[:100]))
+    return {"instrumented": True, "problems": problems, "hooks": len(hooks)}
+
+
+def probe():
+    """Everything a status or a plan needs about the installed gateway, read-only."""
+    version, _ = dist("litellm")
+    reqs, python = receipt()
+    _, _, names = extras()
+    code, body = readiness()
+    led = ledger()
+    applied = set(led.get("applied") or [])
+    return {"version": version, "extras": dist("litellm_proxy_extras")[0], "python": python, "requirements": reqs, "ready": code,
+            "running_version": running_version(), "db": body.get("db") or "", "in_flight": in_flight(), "ledger": led,
+            "failed_migrations": led.get("failed") or [], "migrations": len(names),
+            "pending": [n for n in names if led.get("exists") and n not in applied], "has_db": bool(dburl()),
+            "has_llm_verify": bool(shutil.which("llm-verify")), "patched": patched(), "hooks": hooks_check(started_at()),
+            "schema_switch": env.file_value("DISABLE_SCHEMA_UPDATE", env_file()), "freeze": freeze_text()}
+
+
+# ---------------------------------------------------------------------------------------------- status
+def status_row(a):
+    """The read-only picture: installed, running, the pin, the lock, the latest settled release, advisories, the ledger, local patches."""
+    info = probe()
+    pin = load_pin(release_path(a.release))
+    have = info["version"]
+    row = {"installed": have or "?", "running": info["running_version"], "pin": pin_version(pin), "pin_file": (pin or {}).get("_source", ""),
+           "lock": lock_line(pin, info["freeze"]) if pin else "no pin file found", "advisories": [], "latest": "", "newest": "",
+           "notes": []}
+    if pin and pin_version(pin) and have and pin_version(pin) != have:
+        row["notes"].append("installed %s is not the pin %s: `litellm-upgrade upgrade` moves it" % (have, pin_version(pin)))
+    if info["running_version"] and have and info["running_version"] != have:
+        row["notes"].append("running %s, installed %s (restart pending)" % (info["running_version"], have))
+    if not a.no_refresh:
+        try:
+            releases, newest = pypi_releases()
+        except Exception as exc:                                         # noqa: BLE001
+            releases, newest = {}, ""
+            row["notes"].append("PyPI unreachable: %s" % str(exc)[:100])
+        if releases:
+            advisories, note = current_advisories(have)
+            row["notes"] += [note] if note else []
+            cand = pick_candidate(releases, settle_days(), advisories=advisories, installed=have)
+            row.update(advisories=advisories, latest=cand["version"], newest=newest, security_skips_settle=cand["skipped_settle"])
+            if advisories:
+                row["notes"].append("SECURITY: %d advisory(ies) against %s: %s; smallest fixed version %s%s" % (
+                    len(advisories), have, ", ".join(advisory_words(x) for x in advisories[:3]), cand["version"] or "unknown",
+                    " (skips the %d-day settle rule)" % settle_days() if cand["skipped_settle"] else ""))
+            if newest and newest != cand["version"]:
+                row["notes"].append("the newest release is %s%s" % (newest, "" if advisories else " (not settled: %d-day rule)" % settle_days()))
+    led = info["ledger"]
+    if info["has_db"]:
+        if not led.get("exists"):
+            row["notes"].append("no _prisma_migrations ledger (%s tables): `litellm-upgrade baseline` proves and records it" % led.get("tables", "?"))
+        elif info["failed_migrations"]:
+            row["notes"].append("failed migrations in the ledger: %s" % ", ".join(info["failed_migrations"][:3]))
+        elif info["pending"]:
+            row["notes"].append("%d migrations pending" % len(info["pending"]))
+    if info["patched"]:
+        row["notes"].append("%d locally patched file(s) an upgrade would drop: %s" % (len(info["patched"]), ", ".join(info["patched"][:3])))
+    if info["hooks"]["problems"]:
+        row["hooks_failed"] = info["hooks"]["problems"]
+        row["notes"].append("hooks FAILED: %s" % "; ".join(info["hooks"]["problems"][:3]))
+    return row
+
+
+def fix_command(row):
+    ids = ",".join(x["id"] for x in row["advisories"] if x.get("id")) or "security"
+    return ("move the pin in release.toml to %s with a new lock (`litellm-upgrade freeze-lock`), or now: "
+            "litellm-upgrade upgrade %s --off-pin --why %s --post-install \"litellm-local-fixes --tool-dir {tool}\"" % (row["latest"], row["latest"], ids))
+
+
+def cmd_status(a):
+    row = status_row(a)
+    advisories = row["advisories"]
+    if a.json:
+        print(json.dumps(dict(row, security_command=fix_command(row) if advisories and row["latest"] else ""), indent=1, default=str))
+    else:
+        print("litellm   installed %s%s" % (row["installed"], " (running %s)" % row["running"] if row["running"] else ""))
+        print("          pin       %s%s" % (row["pin"] or "-", "  (%s)" % row["pin_file"] if row["pin_file"] else ""))
+        print("          lock      %s" % row["lock"])
+        print("          latest    %s%s" % (row["latest"] or "-", "  (newest %s)" % row["newest"] if row["newest"] and row["newest"] != row["latest"] else ""))
+        for note in row["notes"]:
+            print("          note      %s" % note)
+        if advisories and row["latest"]:
+            print("\n!! upgrade: " + fix_command(row))
+    if a.notify and advisories:
+        notify_advisories(row)
+    return 0
+
+
+def notify_advisories(row):
+    """One notice per advisory set and installed version; an open High/Critical one comes back after 3 days, others after 7."""
+    ids = sorted(x["id"] or "?" for x in row["advisories"])
+    key = "advisory:%s@%s" % ("+".join(ids), row["installed"])
+    urgent = any(is_urgent(x) for x in row["advisories"])
+    path = os.path.join(state_dir(), "litellm-upgrade-notified.json")
+    try:
+        state = json.load(io.open(path, encoding="utf-8"))
+    except (OSError, ValueError):
+        state = {}
+    if time.time() - state.get(key, 0) <= (3 if urgent else 7) * 86400:
+        return
+    text = "litellm %s: SECURITY advisory: %s" % (row["installed"], ", ".join(advisory_words(x) for x in row["advisories"][:3]))
+    if row["latest"]:
+        text += "\nsmallest fixed version: %s\n%s" % (row["latest"], fix_command(row))
+    if tell(text, urgent=urgent):
+        state[key] = time.time()
+        try:
+            fs.write_json(path, state, indent=1)
+        except OSError:
+            pass
+
+
+# ---------------------------------------------------------------------------------------------- freeze-lock
+def cmd_freeze_lock(a):
+    """The full lock of the live environment: `uv pip freeze` (read-only), every package's sha256 from PyPI, written to FILE for the
+    commit that moves the pin."""
+    text = freeze_text()
+    if not text.strip():
+        raise Refuse("uv pip freeze of %s gave nothing: is litellm installed there?" % tool_root())
+    version, _ = dist("litellm")
+    reqs, python = receipt()
+    python = python or "3.12"
+    rows = [line.strip() for line in text.splitlines() if line.strip() and not line.startswith("#")]
+    pairs = [tuple(r.split("==", 1)) for r in rows if "==" in r]
+    log("%d packages in litellm %s's environment (python %s); hashes from PyPI" % (len(rows), version, python))
+    with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
+        got = dict(zip(pairs, pool.map(lambda nv: pypi_hashes(nv[0], nv[1], python), pairs)))
+    asked = ", ".join("%s%s%s" % (r["name"], "[%s]" % ",".join(r["extras"]) if r.get("extras") else "", r.get("specifier") or "") for r in reqs)
+    body = build_lock(text, lambda n, v: got.get((n, v)), [
+        "The full lock of a LiteLLM environment: `uv pip freeze` of the uv tool environment of litellm %s," % version,
+        "with the PyPI sha256 of each file that installs on CPython %s, linux x86_64 (uv receipt: %s)." % (python, asked or "unknown"),
+        "Made by `litellm-upgrade freeze-lock`; the same environment gives the same bytes. Never edited by hand: regenerate it."])
+    pinlib.parse_lock(body)                                              # what is written must read back as a lock
+    fs.atomic_write(a.file, body)
+    log("wrote %s: %d packages, sha256 %s" % (a.file, len(pairs), file_sha256(a.file)))
+    log("next: set `spec` and `lock` of [third_party.litellm] in release.toml and commit both; the pin moves by that commit")
+    return 0
+
+
+# ---------------------------------------------------------------------------------------------- locks, idleness
+class Hold:
+    """The reload lock (litellm-reload's own door) held for the length of the upgrade, plus this tool's own lock against a second run.
+    A guard that finds the door taken says so and returns: its change rides the restart this makes."""
+
+    def __init__(self, wait=60):
+        self.paths = [os.path.join(backups_dir(), ".upgrade.lock"), reload_lock()]
+        self.wait, self.files = wait, []
+
+    def __enter__(self):
+        for path in self.paths:
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            handle = io.open(path, "a")
+            self.files.append(handle)
+            end = time.time() + self.wait
+            while True:
+                try:
+                    fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    break
+                except OSError:
+                    if time.time() > end:
+                        self.__exit__()
+                        raise Refuse("%s is held by another run (a reload or an upgrade in progress?)" % path)
+                    sleep(1)
+        return self
+
+    def __exit__(self, *exc):
+        for handle in self.files:
+            handle.close()
+        self.files = []
+
+
+def wait_idle(seconds):
+    """Wait, bounded, for the proxy to have nothing in flight; refuse with the number when it never does. -1 (it cannot say, it is not
+    answering) is idle: nothing is being served."""
+    end, seen = time.time() + seconds, 0
+    while True:
+        seen = in_flight()
+        if seen <= 0:
+            return
+        if time.time() >= end:
+            raise Refuse("the gateway still has %d request(s) in flight after %ds: run again when it is quiet, or give --wait more seconds" % (seen, seconds))
+        sleep(min(5, max(1, seconds // 10)))
+
+
+# ---------------------------------------------------------------------------------------------- the steps of an upgrade
+def install_command(target, pin, withs, python, scratch=None):
+    """(argv, env, lock): the `uv tool install` that puts `target` in. The pin's own version goes in from the lock beside it, as
+    install.sh does it; any other version goes in from the spec alone, which the lock does not cover."""
+    lock = (pin or {}).get("_lock_path") or ""
+    if pin and pin_version(pin) == target and lock and os.path.isfile(lock):
+        args = [pin["spec"]] + [x for w in pin.get("with") or [] for x in ("--with", w)]
+        args += (["--python", pin["python"]] if pin.get("python") else []) + ["--with-requirements", lock]
+    else:
+        lock = ""
+        args = ["litellm[proxy]==%s" % target] + [x for w in withs for x in ("--with", w)] + (["--python", python] if python else [])
+    extra = {"UV_TOOL_DIR": os.path.dirname(tool_root())}
+    if scratch:
+        extra = {"UV_TOOL_DIR": scratch + "/tools", "UV_TOOL_BIN_DIR": scratch + "/bin"}
+    return [uv(), "tool", "install"] + args + ["--force"], extra, lock
+
+
+def stage(target, pin, withs, python):
+    """Install the target into a scratch directory first: proves it resolves, warms uv's cache and names the migrations it brings."""
+    os.makedirs(backups_dir(), mode=0o700, exist_ok=True)
+    scratch = tempfile.mkdtemp(prefix="stage-", dir=backups_dir())
+    try:
+        cmd, extra, _ = install_command(target, pin, withs, python, scratch)
+        t0 = time.time()
+        done = run(cmd, extra=extra, timeout=1800)
+        if done.returncode:
+            raise Refuse("uv could not install litellm %s: %s" % (target, tail(done.stderr, 5)))
+        root = scratch + "/tools/litellm"
+        version, _ = dist("litellm", root)
+        _, _, names = extras(root)
+        have = set(ledger().get("applied") or [])
+        return {"version": version, "seconds": int(time.time() - t0), "migrations": len(names), "will_apply": [n for n in names if n not in have]}
+    finally:
+        shutil.rmtree(scratch, ignore_errors=True)
+
+
+def link_tree(src, dst):
+    """A copy of a directory as hard links (uv installs by hard-linking from its cache and `--force` builds a fresh tree, so the old
+    inodes survive intact at no disk cost); a file that cannot be linked (another filesystem) is copied."""
+    def link_or_copy(s, d, **_):
+        try:
+            os.link(s, d)
+        except OSError:
+            shutil.copy2(s, d)
+    shutil.copytree(src, dst, symlinks=True, copy_function=link_or_copy)
+
+
+def backup(stamp):
+    """Everything a rollback needs: the database, the config, the tool environment. A failure here is a refusal: nothing has changed yet."""
+    where = os.path.join(backups_dir(), "litellm-" + stamp)
+    os.makedirs(where, mode=0o700, exist_ok=True)
+    os.chmod(backups_dir(), 0o700)
+    t0, made = time.time(), {"dir": where}
+    if dburl():
+        done = run(["pg_dump", "-Fc", "-f", where + "/db.dump"], extra=pgenv(), timeout=1800)
+        if done.returncode:
+            raise Refuse("pg_dump failed: " + tail(done.stderr, 3))
+        made["db_mb"] = os.path.getsize(where + "/db.dump") // 1048576
+    for name in ("config.yaml", ".env", "providers.yaml"):
+        if os.path.exists(os.path.join(etc(), name)):
+            shutil.copy2(os.path.join(etc(), name), os.path.join(where, name.lstrip(".") or name))
+    if os.path.exists(os.path.join(where, "env")):
+        os.chmod(os.path.join(where, "env"), 0o600)
+    try:
+        link_tree(tool_root(), where + "/uv-tool")
+    except (OSError, shutil.Error) as exc:
+        raise Refuse("could not copy the tool environment: %s" % str(exc)[:200])
+    made.update(version=dist("litellm", where + "/uv-tool")[0], seconds=int(time.time() - t0))
+    io.open(where + "/manifest.json", "w", encoding="utf-8").write(json.dumps(made, indent=1))
+    for old in sorted(glob.glob(backups_dir() + "/litellm-*"))[:-3]:    # three are kept; older ones are a rollback nobody will do
+        shutil.rmtree(old, ignore_errors=True)
+    return made
+
+
+def post_install(commands):
+    """Run the --post-install commands in order (`{tool}` is the tool directory), stopping at the first that fails -> (ok, [step])."""
+    steps = []
+    for text in commands or []:
+        cmd = shlex.split(text.replace("{tool}", tool_root()))
+        done = run(cmd, timeout=600)
+        steps.append("post-install %s -> rc %s %s" % (os.path.basename(cmd[0]), done.returncode, tail(done.stdout + done.stderr, 2)[-200:]))
+        if done.returncode:
+            return False, steps
+    return True, steps
+
+
+def install(target, pin, withs, python, commands):
+    """Install in place, prisma generate, the lock's hashes and equality when it came from the lock, then the post-install commands."""
+    t0 = time.time()
+    cmd, extra, lock = install_command(target, pin, withs, python)
+    done = run(cmd, extra=extra, timeout=2400)
+    if done.returncode:
+        raise Failed("uv tool install failed: " + tail(done.stderr, 5))
+    if lock:                                                             # `uv tool install` takes the lock's versions but not its hashes
+        hashed = run([uv(), "pip", "install", "--python", tool_root() + "/bin/python", "--reinstall", "--require-hashes", "--no-deps", "-r", lock],
+                     timeout=1800)
+        if hashed.returncode:
+            raise Failed("the packages do not match the lock's hashes: " + tail(hashed.stderr, 4))
+        diffs = lock_vs_freeze(io.open(lock, encoding="utf-8").read(), freeze_text())
+        if diffs:
+            raise Failed("the installed environment is not the lock: " + "; ".join(diffs[:3]))
+    version, _ = dist("litellm")
+    if version != target:
+        raise Failed("uv installed litellm %s, not %s" % (version or "nothing", target))
+    gen = prisma(["generate", "--schema", client_schema()], timeout=900)
+    if gen.returncode:
+        raise Failed("prisma generate failed: " + tail(gen.stdout + gen.stderr, 4))
+    ok, steps = post_install(commands)
+    for step in steps:
+        log("   " + step)
+    if not ok:
+        raise Failed(steps[-1])
+    return int(time.time() - t0)
+
+
+def migrate():
+    """`prisma migrate deploy` with the new extras (the proxy never migrates itself here: DISABLE_SCHEMA_UPDATE=true) -> [applied names]."""
+    schema, _, names = extras()
+    before = set(ledger().get("applied") or [])
+    done = prisma(["migrate", "deploy", "--schema", schema], timeout=1800)
+    after = ledger()
+    applied = sorted(set(after.get("applied") or []) - before)
+    if done.returncode:
+        raise Failed("migrate deploy failed: " + tail(done.stdout + done.stderr, 5), applied)
+    if after.get("failed"):
+        raise Failed("migrate deploy left failed migrations: %s" % ", ".join(after["failed"]), applied)
+    return applied
+
+
+def restart(expect, limit):
+    """Restart straight through systemd (the drain was waited for, litellm-reload's door is held), then wait for readiness naming `expect`."""
+    t0, last = time.time(), ""
+    done = run(["systemctl", "restart", unit()], timeout=300)
+    if done.returncode:
+        raise Failed("systemctl restart %s: %s" % (unit(), tail(done.stderr, 2)))
+    while time.time() - t0 < limit:
+        sleep(3)
+        code, body = readiness()
+        if code == 200 and (not expect or body.get("litellm_version") == expect):
+            return {"seconds": int(time.time() - t0), "version": body.get("litellm_version"), "db": body.get("db")}
+        if run(["systemctl", "is-active", unit()]).stdout.strip() not in ("active", "activating"):
+            sleep(8)
+            if run(["systemctl", "is-active", unit()]).stdout.strip() not in ("active", "activating"):
+                break
+        line = run(["journalctl", "-u", unit(), "-n", "1", "-o", "cat", "--no-pager"]).stdout.strip()[:120]
+        if int(time.time() - t0) % 60 < 3 and line != last:
+            log("   still starting after %ds: %s" % (time.time() - t0, line))
+            last = line
+    journal = run(["journalctl", "-u", unit(), "-n", "12", "-o", "cat", "--no-pager"]).stdout
+    raise Failed("the proxy did not become ready as %s within %ds: %s" % (expect or "any version", limit, tail(journal, 5)))
+
+
+def llm_verify_fails():
+    """(aliases that FAIL, rows) of an llm-verify run."""
+    done = run(["llm-verify"], timeout=2400)
+    rows = [line.split() for line in done.stdout.splitlines() if line.strip()]
+    return sorted(r[0] for r in rows if len(r) > 1 and r[1] == "FAIL"), len(rows)
+
+
+def verify(expect, probe_model="", check_llm=False, baseline_fails=()):
+    """-> [{check, ok, detail}] of what must be true of a gateway that is up."""
+    checks = []
+
+    def check(name, ok, detail=""):
+        checks.append({"check": name, "ok": bool(ok), "detail": str(detail)[:300]})
+        log("   %s %s %s" % ("ok  " if ok else "FAIL", name, detail))
+    code, body = readiness()
+    check("readiness", code == 200 and (not expect or body.get("litellm_version") == expect),
+          "%s version=%s db=%s" % (code, body.get("litellm_version"), body.get("db")))
+    if dburl():
+        check("database connected", str(body.get("db")).lower() == "connected", body.get("db"))
+        code, made = api("/key/generate", "POST", {"key_alias": "litellm-upgrade-probe-%d" % time.time(), "duration": "10m",
+                                                   "models": ["litellm-upgrade-no-such-model"], "max_budget": 0}, timeout=30)
+        token = made.get("key") if isinstance(made, dict) else None
+        check("a key written through Prisma", code == 200 and bool(token), "HTTP %s" % code)
+        if token:
+            code, _ = api("/key/delete", "POST", {"keys": [token]}, timeout=30)
+            check("and deleted again", code == 200, "HTTP %s" % code)
+    hooks = hooks_check(started_at())
+    if hooks["instrumented"]:
+        check("every configured hook loaded, no patch FAILED", not hooks["problems"],
+              "%d hooks; %s" % (hooks.get("hooks", 0), "; ".join(hooks["problems"][:4]) or "all applied"))
+    if probe_model:
+        t0 = time.time()
+        code, said = api("/v1/chat/completions", "POST", {"model": probe_model, "max_tokens": 50,
+                                                          "messages": [{"role": "user", "content": "Reply with the single word: ready"}]}, timeout=180)
+        text = " ".join(((c.get("message") or {}).get("content") or "") for c in (said.get("choices") or [])) if isinstance(said, dict) else ""
+        check("a real completion on %s" % probe_model, code == 200, "HTTP %s in %.1fs %r" % (code, time.time() - t0, text[:40]))
+    if check_llm:
+        fails, rows = llm_verify_fails()
+        new = sorted(set(fails) - set(baseline_fails))
+        check("llm-verify: no alias fails that answered before", not new, "%d rows, FAIL now %s, new %s" % (rows, fails, new))
+    return checks
+
+
+def rollback(where, db_changed, expect, withs, python, commands, limit):
+    """Stop the proxy, put back the tool environment (and the database when a migration ran) and the config, run the --post-install
+    commands again (a PyPI reinstall has none of the local fixes), start the proxy. -> (ok, [step])."""
+    steps = []
+    run(["systemctl", "stop", unit()], timeout=300)
+    if db_changed and os.path.exists(where + "/db.dump"):
+        steps.append(restore_database(where))
+    failed_dir = tool_root() + ".upgrade-failed"
+    shutil.rmtree(failed_dir, ignore_errors=True)
+    if os.path.exists(tool_root()):
+        os.rename(tool_root(), failed_dir)
+    try:
+        link_tree(where + "/uv-tool", tool_root())
+    except (OSError, shutil.Error) as exc:
+        steps.append("[!!] the saved environment could not be copied back: %s" % str(exc)[:120])
+    version, _ = dist("litellm")
+    steps.append("tool environment restored: litellm %s" % version)
+    if version != expect:
+        log("   the saved copy did not give back %s - reinstalling it from PyPI" % expect)
+        shutil.rmtree(tool_root(), ignore_errors=True)
+        cmd, extra, _ = install_command(expect, None, withs, python)
+        run(cmd, extra=extra, timeout=1800)
+        prisma(["generate", "--schema", client_schema()])
+        version, _ = dist("litellm")
+        steps.append("reinstalled from PyPI: litellm %s" % version)
+    fixed, ran = post_install(commands)
+    steps += ran + ([] if fixed else ["[!!] the local fixes could not be put back: litellm %s starts without them" % version])
+    shutil.rmtree(failed_dir, ignore_errors=True)
+    for name, target in (("config.yaml", "config.yaml"), ("env", ".env"), ("providers.yaml", "providers.yaml")):
+        src, dst = os.path.join(where, name), os.path.join(etc(), target)
+        if os.path.exists(src) and (not os.path.exists(dst) or open(src, "rb").read() != open(dst, "rb").read()):
+            shutil.copy2(src, dst)
+            steps.append("%s put back" % target)
+    run(["systemctl", "start", unit()], timeout=120)
+    t1, code, body = time.time(), 0, {}
+    while time.time() - t1 < limit:
+        sleep(3)
+        code, body = readiness()
+        if code == 200:
+            break
+    steps.append("readiness %s as %s after %ds" % (code, body.get("litellm_version"), time.time() - t1))
+    return code == 200 and version == expect and fixed, steps
+
+
+def restore_database(where):
+    env_ = pgenv()
+    db = env_["PGDATABASE"]
+    if local_db():
+        su = ["runuser", "-u", "postgres", "--"]
+        a = run(su + ["dropdb", "--force", db], timeout=300)
+        b = run(su + ["createdb", "-O", env_["PGUSER"], db], timeout=300)
+        c = run(su + ["pg_restore", "-d", db], timeout=3600, stdin_path=where + "/db.dump")   # on stdin: the postgres user cannot read a 0700 directory
+        ok = a.returncode == 0 and b.returncode == 0 and c.returncode == 0
+        return "database dropped, recreated and restored from db.dump (%s)" % ("ok" if ok else "[!!] " + tail(a.stderr + b.stderr + c.stderr, 3))
+    c = run(["pg_restore", "--clean", "--if-exists", "-d", db, where + "/db.dump"], extra=env_, timeout=3600)
+    return "database restored with pg_restore --clean (%s)" % ("ok" if c.returncode == 0 else "[!!] " + tail(c.stderr, 3))
+
+
+# ---------------------------------------------------------------------------------------------- upgrade
+def refusals_for(info, target, a):
+    blockers = []
+    if info["has_db"] and info["schema_switch"] != "true":
+        blockers.append("DISABLE_SCHEMA_UPDATE=true is not in %s: a newer LiteLLM migrates its own database at every boot unless told not to, and "
+                        "the upgrade must be the one migrator. Run `litellm-upgrade schema-switch` first" % env_file())
+    if vkey(target) < vkey(info["version"]) and not a.allow_downgrade:
+        blockers.append("%s is older than the installed %s. Migrations do not run backwards; a downgrade is a restore of an old backup, "
+                        "not an upgrade (--allow-downgrade if you really mean it)." % (target, info["version"]))
+    if info["patched"] and not a.drop_local_patches and not a.post_install:
+        blockers.append("the installed litellm carries %d locally patched file(s), which uv tool install --force would silently drop: %s. Re-run "
+                        "with --post-install \"litellm-local-fixes --tool-dir {tool}\" (re-applies the fixes that are still needed, a no-op where %s "
+                        "fixed them), or --drop-local-patches if you checked they are no longer needed."
+                        % (len(info["patched"]), ", ".join(info["patched"][:6]), target))
+    if info["failed_migrations"]:
+        blockers.append("the migration ledger has failed migrations (%s); resolve them first" % ", ".join(info["failed_migrations"]))
+    return blockers
+
+
+def upgrade_plan(info, target, a, locked, stage_it):
+    plan = []
+    if stage_it:
+        plan.append("stage: uv tool install litellm[proxy]==%s into a scratch directory (warms the cache, lists the migrations it brings) - no downtime" % target)
+    if info["has_db"] and not info["ledger"].get("exists"):
+        plan.append("baseline: no ledger. Prove which migrations the live schema holds with a shadow database and record exactly those - no downtime")
+    if info["has_llm_verify"] and not a.no_llm_verify:
+        plan.append("llm-verify before, so only a newly failing alias counts against the upgrade")
+    plan += ["wait for idle, at most %ds (now: %s in flight)" % (a.wait, info["in_flight"]),
+             "hold litellm-reload's lock so no guard restarts the proxy mid-upgrade",
+             "backup to %s/litellm-<stamp>: pg_dump -Fc, config.yaml, .env, providers.yaml, the tool environment (hard links)" % backups_dir(),
+             "install in place (%s) + prisma generate%s" % ("from the pin's lock, then the lock's hashes and equality" if locked else
+                                                            "from the spec: this version is not the pin, so no lock covers it",
+                                                            "; then " + ", ".join(a.post_install) if a.post_install else ""),
+             "prisma migrate deploy with the new extras",
+             "systemctl restart %s, wait for /health/readiness to name %s" % (unit(), target),
+             "verify: readiness + db, a key written and deleted through Prisma, hooks loaded%s%s"
+             % (", a real completion on %r" % a.probe_model if a.probe_model else "", ", llm-verify" if info["has_llm_verify"] and not a.no_llm_verify else ""),
+             "on any failure after the backup: stop, restore the database (if migrate ran) and the environment, run the post-install commands "
+             "again, start, verify, notify"]
+    return plan
+
+
+def cmd_upgrade(a):
+    release = release_path(a.release)
+    pin = load_pin(release)
+    target, drift = choose_target(pin_version(pin), a.version, a.off_pin, a.why)
+    info = probe()
+    have = info["version"]
+    if not have:
+        raise Refuse("no litellm is installed in %s: install.sh installs it; this tool upgrades an installed one" % tool_root())
+    try:
+        releases, latest = pypi_releases()
+    except Exception as exc:                                             # noqa: BLE001
+        raise Refuse("PyPI could not be read (%s), so %s cannot be checked as a release" % (str(exc)[:100], target))
+    if target not in releases:
+        raise Refuse("litellm %s is not a final release on PyPI (latest is %s)" % (target, latest))
+    if pin:
+        log("pin: %s (python %s%s) from %s" % (pin.get("spec"), pin.get("python") or "?", ", with " + ", ".join(pin["with"]) if pin.get("with") else "", release))
+        log(lock_line(pin, info["freeze"]))
+    if drift:
+        log("OFF PIN: %s instead of the pin %s - %s (%s)" % (target, pin_version(pin) or "(none)", "a real run records it" if a.dry_run else "recording it", a.why))
+    log("installed %s, target %s; extras %s, %d migrations; python %s" % (have, target, info["extras"], info["migrations"], info["python"]))
+    if target == have and not a.reinstall:
+        log("already at %s%s - nothing to do" % (have, " (the pin)" if not drift and pin else ""))
+        return 0
+    blockers = refusals_for(info, target, a)
+    reqs = info["requirements"]
+    withs = [r["name"] + (r.get("specifier") or "") for r in reqs if r.get("name") and r["name"] != "litellm"]
+    python = info["python"]
+    locked = bool(install_command(target, pin, withs, python)[2])
+    stage_it = not a.no_stage
+    if a.dry_run:
+        led = info["ledger"]
+        log("ledger now: %s" % ("exists (%d applied, %d pending)" % (len(led.get("applied") or []), len(info["pending"])) if led.get("exists")
+                                else "missing, %s tables" % led.get("tables") if info["has_db"] else "no database"))
+        print_plan(upgrade_plan(info, target, a, locked, stage_it), blockers)
+        return 3 if blockers else 0
+    if blockers:
+        raise Refuse(" / ".join(blockers))
+    return run_upgrade(a, pin, info, target, drift, withs, python, stage_it)
+
+
+def run_upgrade(a, pin, info, target, drift, withs, python, stage_it):
+    have, has_db = info["version"], info["has_db"]
+    with Hold(wait=a.wait):
+        t0 = time.time()
+        if drift:
+            history("litellm.drift", pin_version(pin) or "-", target, "off-pin: %s" % a.why)
+        if stage_it:
+            staged = stage(target, pin, withs, python)
+            log("staged %s in %ds; it brings %d migration(s) this database lacks" % (staged["version"], staged["seconds"], len(staged["will_apply"])))
+        if has_db and not info["ledger"].get("exists"):
+            base = baseline_ledger()
+            log("baselined %d of %d migrations; still pending: %d" % (base["baselined"], base["total"], len(base["pending"])))
+        fails = []
+        check_llm = info["has_llm_verify"] and not a.no_llm_verify
+        if check_llm:
+            fails = llm_verify_fails()[0]
+            log("llm-verify before: %d alias(es) failing already: %s" % (len(fails), ", ".join(fails) or "-"))
+        wait_idle(a.wait)
+        made = backup(time.strftime("%Y%m%d-%H%M%S"))
+        log("backup %s (db %s MB, env %s)" % (made["dir"], made.get("db_mb"), made["version"]))
+        db_changed = False
+        try:
+            log("installed %s in %ds" % (target, install(target, pin, withs, python, a.post_install)))
+            if has_db:
+                db_changed = True                                        # nothing applied means a dump would only take back rows written meanwhile
+                applied = migrate()
+                db_changed = bool(applied)
+                log("migrate deploy: %d applied" % len(applied))
+            ready = restart(target, a.boot_wait)
+            log("ready as %s after %ds (db %s)" % (ready["version"], ready["seconds"], ready["db"]))
+            bad = [c for c in verify(target, a.probe_model, check_llm, fails) if not c["ok"]]
+            if bad:
+                raise Failed("verify failed: " + "; ".join("%s (%s)" % (c["check"], c["detail"]) for c in bad))
+        except Failed as exc:
+            return failed_upgrade(a, exc, made, db_changed, have, target, withs, python)
+        history("litellm", have, target, "ok in %ds" % (time.time() - t0))
+        tell("litellm %s -> %s verified. Backup kept at %s" % (have, target, made["dir"]))
+        log("done: litellm %s -> %s in %ds" % (have, target, time.time() - t0))
+    return 0
+
+
+def failed_upgrade(a, exc, made, db_changed, have, target, withs, python):
+    log("[!!] %s - rolling back to %s" % (exc, made["dir"]))
+    ok, steps = rollback(made["dir"], db_changed, have, withs, python, a.post_install, a.boot_wait)
+    for step in steps:
+        log("     " + step)
+    checks = verify(have, a.probe_model)
+    ok = ok and all(c["ok"] for c in checks)
+    history("litellm", have, target, "rolled back: %s" % exc)
+    tell("litellm %s -> %s FAILED and was rolled back%s.\nWhy: %s\nBackup: %s\n%s" % (
+        have, target, "" if ok else " - THE ROLLBACK DID NOT VERIFY", str(exc)[:500], made["dir"],
+        "; ".join(["%s %s" % ("ok" if c["ok"] else "FAIL", c["check"]) for c in checks] + [s for s in steps if s.startswith("[!!]")])), urgent=not ok)
+    log("rollback %s" % ("verified: %s is back" % have if ok else "DID NOT VERIFY - look now"))
+    return 1
+
+
+def print_plan(plan, refusals=()):
+    log("plan:")
+    for i, step in enumerate(plan, 1):
+        log(" %2d. %s" % (i, step))
+    for why in refusals:
+        log("a real run would REFUSE: %s" % why)
+    log("--dry-run: nothing was changed")
+
+
+# ---------------------------------------------------------------------------------------------- schema-switch
+def switch_state():
+    text = io.open(env_file(), encoding="utf-8").read()
+    values = envfile.parse(text)
+    return values, {"keys": len(values), "md5": hashlib.md5(text.encode("utf-8")).hexdigest(), "mode": "%04o" % (os.stat(env_file()).st_mode & 0o777),
+                    "present": "DISABLE_SCHEMA_UPDATE" in values, "is_true": values.get("DISABLE_SCHEMA_UPDATE") == "true",
+                    "assignments": sum(1 for line in text.splitlines() if envfile.key_of(line) == "DISABLE_SCHEMA_UPDATE")}
+
+
+def cmd_schema_switch(a):
+    """DISABLE_SCHEMA_UPDATE=true in the gateway's .env, through envfile: the proxy then never migrates at boot, the upgrade is the one
+    migrator. No restart (it takes effect at the proxy's next start). Names, counts, md5s and the mode are said, never a value."""
+    if not os.path.isfile(env_file()):
+        raise Refuse("%s does not exist" % env_file())
+    before, now = switch_state()
+    log("%s: %d keys, mode %s; DISABLE_SCHEMA_UPDATE %s" % (env_file(), now["keys"], now["mode"],
+                                                          "=true (%d assignment)" % now["assignments"] if now["is_true"] else "present, not true" if now["present"] else "absent"))
+    if now["is_true"] and now["assignments"] == 1:
+        log("already set - nothing to do")
+        return 0
+    if a.dry_run:
+        print_plan(["write DISABLE_SCHEMA_UPDATE=true through envfile: every other line kept, atomic, mode kept (0600), the old file kept as .env.bak-schema-switch",
+                    "check: exactly one assignment, every other key's value unchanged, the mode no wider than 0600",
+                    "no restart: it takes effect at the proxy's next start"])
+        return 0
+    error = envfile.set_values(env_file(), {"DISABLE_SCHEMA_UPDATE": "true"}, backup=".bak-schema-switch")
+    if error:
+        raise Refuse("envfile refused: %s" % error)
+    after, then = switch_state()
+    others = {k: v for k, v in after.items() if k != "DISABLE_SCHEMA_UPDATE"} == {k: v for k, v in before.items() if k != "DISABLE_SCHEMA_UPDATE"}
+    if not (then["is_true"] and then["assignments"] == 1 and others and int(then["mode"], 8) & 0o077 == 0):
+        raise Refuse("after the write: set=%s, assignments=%d, other keys unchanged=%s, mode %s: look at %s.bak-schema-switch"
+                     % (then["is_true"], then["assignments"], others, then["mode"], env_file()))
+    log("written: md5 %s -> %s, %d -> %d keys, mode %s, other keys unchanged; backup %s.bak-schema-switch"
+        % (now["md5"], then["md5"], now["keys"], then["keys"], then["mode"], env_file()))
+    history("litellm.env", "DISABLE_SCHEMA_UPDATE %s" % ("not true" if now["present"] else "absent"), "DISABLE_SCHEMA_UPDATE=true", "ok, no restart")
+    return 0
+
+
+# ---------------------------------------------------------------------------------------------- the migration ledger
+def shadow_url():
+    return urlsplit(dburl())._replace(path="/" + SHADOW).geturl()
+
+
+def shadow_reset():
+    if not local_db():
+        raise RuntimeError("the database is not on this host, so a shadow database cannot be made with the postgres superuser")
+    su = ["runuser", "-u", "postgres", "--"]
+    run(su + ["dropdb", "--if-exists", "--force", SHADOW], timeout=120)
+    done = run(su + ["createdb", "-O", pgenv()["PGUSER"], SHADOW], timeout=120)
+    if done.returncode:
+        raise RuntimeError("createdb %s: %s" % (SHADOW, tail(done.stderr, 2)))
+
+
+def shadow_drop():
+    run(["runuser", "-u", "postgres", "--", "dropdb", "--if-exists", "--force", SHADOW], timeout=120)
+
+
+def diff_set(schema, mig, chosen, work):
+    """(rc, text): `migrate diff` from what the `chosen` migrations build in an empty shadow database to what is live. rc 0 = identical,
+    2 = different, 1 = could not tell. The migrations are COPIED into the tree: prisma skips a symlinked directory without a word."""
+    tree = os.path.join(work, "set%d" % len(chosen))
+    shutil.rmtree(tree, ignore_errors=True)
+    os.makedirs(os.path.join(tree, "migrations"))
+    text = io.open(schema, encoding="utf-8").read()
+    io.open(os.path.join(tree, "schema.prisma"), "w", encoding="utf-8").write(text.replace('env("DATABASE_URL")', 'env("LITELLM_UPGRADE_SHADOW_URL")'))
+    if os.path.exists(os.path.join(mig, "migration_lock.toml")):
+        shutil.copy(os.path.join(mig, "migration_lock.toml"), os.path.join(tree, "migrations", "migration_lock.toml"))
+    for name in chosen:
+        shutil.copytree(os.path.join(mig, name), os.path.join(tree, "migrations", name))
+    shadow_reset()
+    extra = {"LITELLM_UPGRADE_SHADOW_URL": shadow_url()}
+    if chosen:
+        done = prisma(["migrate", "deploy", "--schema", os.path.join(tree, "schema.prisma")], extra=extra, timeout=1800)
+        if done.returncode:
+            return 1, "deploying %d migrations into the shadow database failed: %s" % (len(chosen), tail(done.stdout + done.stderr, 4))
+        got = psql("select count(*) from _prisma_migrations where finished_at is not null", db=SHADOW)
+        if got != str(len(chosen)):
+            return 1, "the shadow database holds %s applied migrations, not %d - not diffing an unproven shadow" % (got, len(chosen))
+    done = prisma(["migrate", "diff", "--from-schema-datasource", os.path.join(tree, "schema.prisma"), "--to-schema-datasource", schema,
+                   "--exit-code", "--script"], extra=extra, timeout=600)
+    return (done.returncode, done.stdout) if done.returncode in (0, 2) else (1, tail(done.stdout + done.stderr, 4))
+
+
+def sql_objects(sql, verb):
+    """Tables, types, indexes and table.columns a piece of SQL creates (verb CREATE) or drops (DROP)."""
+    found = set()
+    for stmt in sql.split(";"):
+        for kind in ("TABLE", "TYPE", "INDEX"):
+            pattern = r'%s\s+(?:UNIQUE\s+)?%s\s+(?:IF\s+(?:NOT\s+)?EXISTS\s+)?"([^"]+)"' % (verb, kind)
+            for name in re.findall(pattern, stmt, re.I):
+                found.add((kind.lower(), name))
+        table = re.search(r'ALTER\s+TABLE\s+(?:ONLY\s+)?"([^"]+)"', stmt, re.I)
+        if table:
+            for col in re.findall(r'%s\s+COLUMN\s+(?:IF\s+(?:NOT\s+)?EXISTS\s+)?"([^"]+)"' % ("ADD" if verb == "CREATE" else "DROP"), stmt, re.I):
+                found.add(("column", "%s.%s" % (table.group(1), col)))
+    return found
+
+
+def save_diff(text, what):
+    os.makedirs(backups_dir(), mode=0o700, exist_ok=True)
+    path = os.path.join(backups_dir(), "ledger-diff-%s-%s-%s.sql" % (pgenv()["PGDATABASE"], what, time.strftime("%Y%m%d-%H%M%S")))
+    io.open(path, "w", encoding="utf-8").write(text)
+    return path
+
+
+def record_path():
+    """What the baseline proved, per database: migrate-only applies exactly the migrations it left pending."""
+    return os.path.join(backups_dir(), "ledger-baseline-%s.json" % pgenv()["PGDATABASE"])
+
+
+def read_record():
+    try:
+        return json.load(io.open(record_path(), encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+
+
+def dump_database(stamp, what):
+    """A pg_dump -Fc of the database alone, before a ledger step, named dump-<db>-<what>-<stamp> so it never rotates the upgrade backups out."""
+    db = pgenv()["PGDATABASE"]
+    where = os.path.join(backups_dir(), "dump-%s-%s-%s" % (db, what, stamp))
+    size = int(psql("select pg_database_size(current_database())"))
+    os.makedirs(backups_dir(), mode=0o700, exist_ok=True)
+    free = shutil.disk_usage(backups_dir()).free
+    if free < size + (1 << 30):
+        raise Refuse("%d MB free under %s, the database is %d MB: not enough room for a dump" % (free >> 20, backups_dir(), size >> 20))
+    os.makedirs(where, mode=0o700, exist_ok=True)
+    done = run(["pg_dump", "-Fc", "-f", where + "/db.dump"], extra=pgenv(), timeout=3600)
+    if done.returncode:
+        shutil.rmtree(where, ignore_errors=True)
+        raise Refuse("pg_dump failed: " + tail(done.stderr, 3))
+    listed = run(["pg_restore", "--list", where + "/db.dump"], timeout=300)
+    if listed.returncode or not any(" TABLE DATA " in line for line in listed.stdout.splitlines()):
+        raise Refuse("the dump does not list any table data: " + tail(listed.stderr, 2))
+    for old in sorted(glob.glob(os.path.join(backups_dir(), "dump-%s-*" % db)))[:-3]:
+        shutil.rmtree(old, ignore_errors=True)
+    return where
+
+
+def baseline_ledger():
+    """Give a ledger-less database the ledger its schema has earned - proven, never assumed.
+
+    1. All migrations are deployed into an empty shadow database and `prisma migrate diff` compares that with the live schema.
+       Identical: every migration is resolved as applied.
+    2. Otherwise the diff must point one way only: live LACKS things the migrations build (DROP statements), never HAS things none
+       of them build (CREATE/ADD). Each object live lacks is traced to the migration that creates it; those stay pending.
+    3. Everything else is deployed into a fresh shadow and diffed again. Only an empty diff lets it `prisma migrate resolve
+       --applied` exactly that set; `migrate deploy` applies the rest later.
+    Any other outcome refuses, with the full diff saved beside the backups. (Measured on a gateway whose schema had been pushed:
+    live was not a prefix of the history - 152 of 157 migrations, five from mid-August missing - so a prefix search could only refuse.)
+    -> {baselined, total, pending, record}."""
+    schema, mig, names = extras()
+    if not names:
+        raise Refuse("this litellm has no litellm_proxy_extras migrations to baseline from")
+    work = tempfile.mkdtemp(prefix="baseline-", dir=backups_dir())
+    try:
+        log("building a shadow database from all %d migrations and diffing it against the live schema" % len(names))
+        rc, text = diff_set(schema, mig, names, work)
+        if rc == 1:
+            raise Refuse("could not compare: " + text)
+        chosen, pending = list(names), []
+        if rc == 2:
+            lacks, extra = sql_objects(text, "DROP"), sql_objects(text, "CREATE")
+            path = save_diff(text, "all")
+            if extra or not lacks:
+                raise Refuse("the live schema has objects no migration builds (%s), so no set of migrations reproduces it - saved %s"
+                             % (", ".join("%s %s" % o for o in sorted(extra)[:8]) or "changed columns", path))
+            for name in names:
+                if sql_objects(io.open(os.path.join(mig, name, "migration.sql"), encoding="utf-8", errors="replace").read(), "CREATE") & lacks:
+                    pending.append(name)
+            chosen = [n for n in names if n not in pending]
+            log("live lacks %d object(s) the migrations build; they come from %d migration(s), left pending: %s" % (len(lacks), len(pending), ", ".join(pending)))
+            rc, text = diff_set(schema, mig, chosen, work)
+            if rc != 0:
+                raise Refuse("the other %d migrations still do not reproduce the live schema exactly (%s) - saved %s"
+                             % (len(chosen), "diff failed" if rc == 1 else "%d lines of diff" % len(text.splitlines()), save_diff(text, "chosen")))
+        log("proven: %d migrations build exactly the live schema; resolving them as applied" % len(chosen))
+        for i, name in enumerate(chosen, 1):
+            done = prisma(["migrate", "resolve", "--applied", name, "--schema", schema], timeout=300)
+            if done.returncode and "P3008" not in (done.stdout + done.stderr):
+                raise Refuse("migrate resolve %s failed after %d: %s" % (name, i - 1, tail(done.stdout + done.stderr, 3)))
+        after = ledger()
+        if not (set(chosen) <= set(after["applied"]) and not after["failed"]):
+            raise Refuse("after the resolves the ledger does not list the proven set as applied (failed: %s)" % ", ".join(after["failed"]))
+        os.makedirs(backups_dir(), mode=0o700, exist_ok=True)
+        io.open(record_path(), "w", encoding="utf-8").write(json.dumps({"db": pgenv()["PGDATABASE"], "at": time.strftime("%Y-%m-%dT%H:%M:%S"),
+                                                                        "version": dist("litellm")[0], "baselined": len(chosen), "total": len(names), "pending": pending}, indent=1))
+        return {"baselined": len(chosen), "total": len(names), "pending": pending, "record": record_path()}
+    finally:
+        shadow_drop()
+        shutil.rmtree(work, ignore_errors=True)
+
+
+def cmd_baseline(a):
+    """The migration ledger, established once: dump, hold, the shadow-database proof and `migrate resolve --applied` of the proven set,
+    release. No restart; it writes only _prisma_migrations. Undo: DROP TABLE _prisma_migrations."""
+    info = probe()
+    if not info["has_db"]:
+        raise Refuse("no DATABASE_URL in %s: this gateway has no database to baseline" % env_file())
+    log("litellm %s, extras %s (%d migrations); %s" % (info["version"], info["extras"], info["migrations"],
+                                                       "the ledger already exists (%d applied)" % len(info["ledger"]["applied"]) if info["ledger"].get("exists") else "no ledger"))
+    if info["ledger"].get("exists"):
+        log("nothing to do")
+        return 0
+    refusals = [] if local_db() else ["the database is not on this host, so no shadow database can be made"]
+    plan = ["dump: pg_dump -Fc of %s to %s/dump-<db>-baseline-<stamp>/ (checked with pg_restore --list)" % (pgenv()["PGDATABASE"], backups_dir()),
+            "hold litellm-reload's lock, so no guard restarts the proxy mid-way",
+            "prove: deploy all %d migrations into an empty shadow database (%s) and prisma migrate diff it against the live schema. The live "
+            "schema may only LACK objects the migrations build; the migrations that create what it lacks stay pending; the rest are deployed into "
+            "a fresh shadow and must diff EMPTY, else it REFUSES with the diff saved (each shadow build is slow: about 20 minutes)" % (info["migrations"], SHADOW),
+            "record: prisma migrate resolve --applied of each proven migration (writes only _prisma_migrations); the pending list goes to %s" % record_path(),
+            "no restart, no reinstall. Undo: DROP TABLE _prisma_migrations"]
+    if a.dry_run:
+        print_plan(plan, refusals)
+        return 3 if refusals else 0
+    if refusals:
+        raise Refuse(" / ".join(refusals))
+    with Hold(wait=a.wait):
+        t0 = time.time()
+        log("dump %s" % dump_database(time.strftime("%Y%m%d-%H%M%S"), "baseline"))
+        try:
+            base = baseline_ledger()
+        except Refuse as exc:
+            history("litellm.ledger", "none", "none", "baseline refused: %s" % str(exc)[:200])
+            raise Refuse("the ledger was not baselined (nothing but the shadow proof and the dump were done): %s" % exc)
+        log("baselined %d of %d migrations in %ds; pending (%d): %s" % (base["baselined"], base["total"], time.time() - t0, len(base["pending"]), ", ".join(base["pending"]) or "-"))
+        history("litellm.ledger", "none", "%d/%d applied" % (base["baselined"], base["total"]), "ok, pending %s" % (",".join(base["pending"]) or "-"))
+    return 0
+
+
+def statements(sql):
+    """SQL text -> its statements, comments dropped."""
+    text = "\n".join(line for line in sql.splitlines() if not line.strip().startswith("--"))
+    return [s.strip() for s in re.split(r";\s*(?:\n|$)", text) if s.strip()]
+
+
+def statement_kind(stmt):
+    """What one migration statement does, for the plan; a kind in brackets is not purely additive."""
+    s = " ".join(stmt.split())
+    for pattern, words in ((r"^CREATE TABLE", "create table"), (r"^CREATE UNIQUE INDEX", "[create unique index]"), (r"^CREATE INDEX", "create index"),
+                           (r"^ALTER TABLE .* ALTER COLUMN .* SET NOT NULL", "[set not null]"), (r"^UPDATE ", "update rows")):
+        if re.match(pattern, s, re.I):
+            return words
+    if re.match(r"^ALTER TABLE .* ADD COLUMN", s, re.I):
+        if re.search(r"NOT NULL", s, re.I) and not re.search(r"DEFAULT", s, re.I):
+            return "[add column NOT NULL, no default]"
+        return "add column " + ("with default" if re.search(r"DEFAULT", s, re.I) else "nullable")
+    return "[%s]" % " ".join(s.split()[:3]).lower()
+
+
+def unknown_to_client(sql, schema_text):
+    """Tables and columns a migration creates that the installed generated client does not know (its schema.prisma)."""
+    unknown = []
+    for kind, name in sorted(sql_objects(sql, "CREATE")):
+        if kind == "table" and not re.search(r"(?m)^model\s+%s\s*\{" % re.escape(name), schema_text):
+            unknown.append("table " + name)
+        if kind == "column":
+            table, col = name.split(".", 1)
+            body = re.search(r"(?ms)^model\s+%s\s*\{(.*?)^\}" % re.escape(table), schema_text)
+            if not body or not re.search(r"(?m)^\s*%s\s" % re.escape(col), body.group(1)):
+                unknown.append("column " + name)
+    return unknown
+
+
+def pending_plan():
+    """(ledger, pending names, [{name, statements}], problems) - read-only."""
+    _, mig, names = extras()
+    led = ledger()
+    if not led.get("exists"):
+        return led, [], [], ["no _prisma_migrations ledger in %s: run `litellm-upgrade baseline` first" % pgenv()["PGDATABASE"]]
+    problems = ["failed migrations in the ledger: %s" % ", ".join(led["failed"])] if led.get("failed") else []
+    applied = set(led.get("applied") or [])
+    pending = [n for n in names if n not in applied]
+    record = read_record()
+    if pending and record is None:
+        problems.append("no baseline record %s: the pending set was not proven by `litellm-upgrade baseline`" % record_path())
+    elif pending and sorted(record.get("pending") or []) != sorted(pending):
+        problems.append("pending now %s is not the set the baseline left pending %s" % (pending, record.get("pending")))
+    client = io.open(client_schema(), encoding="utf-8").read()
+    rows = []
+    for name in pending:
+        sql = io.open(os.path.join(mig, name, "migration.sql"), encoding="utf-8", errors="replace").read()
+        unknown = unknown_to_client(sql, client)
+        if unknown:
+            problems.append("%s creates what the installed client does not know: %s" % (name, ", ".join(unknown)))
+        rows.append({"name": name, "statements": [statement_kind(s) for s in statements(sql)]})
+    return led, pending, rows, problems
+
+
+def drift_now(allow):
+    """The schema diff from the live database to the installed client's schema.prisma, minus the pin's `drift_allow` patterns (each a regex a
+    statement may match); what the allowlist drops is listed, not hidden. -> {ok, clean, drift, filtered}."""
+    schema, _, _ = extras()
+    target = client_schema()
+    status = prisma(["migrate", "status", "--schema", schema], timeout=300) if ledger().get("exists") else None
+    done = prisma(["migrate", "diff", "--from-schema-datasource", target, "--to-schema-datamodel", target, "--script"], timeout=300)
+    if done.returncode:
+        return {"ok": False, "error": "migrate diff failed: " + tail(done.stdout + done.stderr, 4)}
+    patterns = [re.compile(x) for x in allow or []]
+    stmts = statements(done.stdout)
+    kept = [s for s in stmts if not any(p.search(s) for p in patterns)]
+    return {"ok": True, "clean": status is not None and status.returncode == 0 and not kept, "drift": [" ".join(s.split())[:240] for s in kept],
+            "filtered": [" ".join(s.split())[:160] for s in stmts if s not in kept]}
+
+
+def cmd_migrate_only(a):
+    """The one-time drift repair at the installed version: dump, hold, `migrate deploy` of exactly the migrations the baseline left
+    pending, then the drift rule. No reinstall, restart or pause; the proxy's PID is read before and after. Nothing is rolled back
+    automatically (that would need the proxy stopped): a failure names the dump and the failed row."""
+    pin = load_pin(release_path(a.release)) or {}
+    allow = list(pin.get("drift_allow") or [])
+    led, pending, rows, problems = pending_plan()
+    log("litellm %s, extras %s; database %s; %d applied, %d pending" % (dist("litellm")[0], dist("litellm_proxy_extras")[0], pgenv()["PGDATABASE"],
+                                                                      len(led.get("applied") or []), len(pending)))
+    for row in rows:
+        log("pending %s: %s" % (row["name"], ", ".join(row["statements"])))
+    if led.get("exists") and not pending and not problems:
+        log("nothing is pending - nothing to do")
+        return 0
+    plan = ["dump: pg_dump -Fc of %s to %s/dump-<db>-migrate-<stamp>/" % (pgenv()["PGDATABASE"], backups_dir()), "hold litellm-reload's lock",
+            "prisma migrate deploy with the installed env's own prisma: exactly %s" % (", ".join(pending) or "the migrations the baseline left pending"),
+            "verify: the ledger lists them applied and none failed; the drift from live to the installed client's schema, after the pin's drift_allow "
+            "(%d pattern(s)), is EMPTY; the proxy's PID and readiness the same before and after" % len(allow),
+            "no reinstall, no restart. A failure names the dump and the failed row (prisma migrate resolve --rolled-back <name>)"]
+    if a.dry_run:
+        print_plan(plan, problems)
+        return 3 if problems else 0
+    if problems:
+        raise Refuse(" / ".join(problems))
+    with Hold(wait=a.wait):
+        dump = dump_database(time.strftime("%Y%m%d-%H%M%S"), "migrate")
+        pid0, ready0 = run(["systemctl", "show", unit(), "-p", "MainPID", "--value"]).stdout.strip(), readiness()[0]
+        done = prisma(["migrate", "deploy", "--schema", extras()[0]], timeout=1800)
+        after = ledger()
+        applied = sorted(set(after.get("applied") or []) - set(led.get("applied") or []))
+        pid1, ready1 = run(["systemctl", "show", unit(), "-p", "MainPID", "--value"]).stdout.strip(), readiness()[0]
+        drift = drift_now(allow)
+        ok = done.returncode == 0 and set(applied) == set(pending) and not after.get("failed") and drift.get("clean") and pid0 == pid1 and ready0 == ready1
+        history("litellm.ledger", "pending %d" % len(pending), "applied %d" % len(applied), "ok" if ok else "FAILED, dump %s" % dump)
+        if not ok:
+            tell("litellm migrate-only FAILED: applied %s of %s, failed %s, drift %s. Dump: %s" % (applied, pending, after.get("failed"), drift.get("drift") or drift.get("error"), dump), urgent=True)
+            raise Refuse("migrate deploy rc %s, applied %s of %s, failed %s, drift %s, pid %s -> %s: %s. The dump is %s"
+                         % (done.returncode, applied, pending, after.get("failed"), drift.get("drift") or drift.get("error") or "none", pid0, pid1,
+                            tail(done.stdout + done.stderr, 5), dump))
+        log("applied %d migration(s); drift %s; the proxy did not restart (pid %s, readiness %s)"
+            % (len(applied), "none" if not drift["drift"] else "allowlisted only", pid1, ready1))
+    return 0
+
+
+# ---------------------------------------------------------------------------------------------- command line
+def parser():
+    top = argparse.ArgumentParser(prog="litellm-upgrade", description=__doc__.split("\n\n")[0], formatter_class=argparse.RawDescriptionHelpFormatter,
+                                  epilog="Run `litellm-upgrade COMMAND --help` for a command's options. Exit 0 done, 1 rolled back, 2 refused, 3 a dry run found a refusal.")
+    top.add_argument("--release", metavar="FILE", help="the release.toml holding [third_party.litellm] (default: FREE_LLM_RELEASE_TOML, the checkout's, {lib}/release.toml)")
+    sub = top.add_subparsers(dest="command", required=True)
+    st = sub.add_parser("status", help="read-only: installed, running, the pin, the latest release, advisories")
+    st.add_argument("--json", action="store_true")
+    st.add_argument("--no-refresh", action="store_true", help="do not ask PyPI (no latest release, no advisories)")
+    st.add_argument("--notify", action="store_true", help="tell the notice hook about an advisory (once per set and installed version)")
+    fl = sub.add_parser("freeze-lock", help="write the full lock of the live environment to FILE (read-only on the gateway)")
+    fl.add_argument("file")
+    up = sub.add_parser("upgrade", help="move LiteLLM to the pin (or VERSION with --off-pin --why): backup, migrate, restart, verify, roll back on failure")
+    up.add_argument("version", nargs="?", help="a final release; default the pin; another version needs --off-pin and --why")
+    up.add_argument("--off-pin", action="store_true", help="install a version that is not the pin, recorded in the history file")
+    up.add_argument("--why", default="", help="why the gateway leaves its pin (required with --off-pin)")
+    up.add_argument("--post-install", action="append", default=[], metavar="CMD",
+                    help="a command run after the install and again after a rollback ({tool} = the tool directory); repeatable. "
+                         "Usually: \"litellm-local-fixes --tool-dir {tool}\"")
+    up.add_argument("--drop-local-patches", action="store_true", help="go ahead though LiteLLM's files are locally patched, and lose the patches")
+    up.add_argument("--allow-downgrade", action="store_true")
+    up.add_argument("--reinstall", action="store_true", help="install even when the installed version is already the target")
+    up.add_argument("--no-stage", action="store_true", help="skip the scratch install")
+    up.add_argument("--no-llm-verify", action="store_true", help="do not compare llm-verify before and after")
+    up.add_argument("--probe-model", default="", help="also verify with a real completion on this alias")
+    up.add_argument("--wait", type=int, default=300, metavar="SECONDS", help="how long to wait for the gateway to be idle, and for the locks (default 300)")
+    up.add_argument("--boot-wait", type=int, default=600, metavar="SECONDS", help="how long the restarted proxy may take to be ready (default 600)")
+    for name, helptext in (("schema-switch", "DISABLE_SCHEMA_UPDATE=true in the gateway's .env"), ("baseline", "establish the migration ledger of a database that has none"),
+                           ("migrate-only", "apply the migrations the baseline left pending, no reinstall, no restart")):
+        one = sub.add_parser(name, help=helptext)
+        one.add_argument("--wait", type=int, default=60, metavar="SECONDS", help="how long to wait for the locks (default 60)")
+    for name, one in sub.choices.items():
+        if name in ("upgrade", "schema-switch", "baseline", "migrate-only"):
+            one.add_argument("--dry-run", action="store_true", help="run the read-only half and print the plan; nothing is changed")
+    return top
+
+
+COMMANDS = {"status": cmd_status, "freeze-lock": cmd_freeze_lock, "upgrade": cmd_upgrade, "schema-switch": cmd_schema_switch,
+            "baseline": cmd_baseline, "migrate-only": cmd_migrate_only}
+
+
+def main(argv=None):
+    args = parser().parse_args(argv)
+    try:
+        return COMMANDS[args.command](args)
+    except Refuse as exc:
+        print("refused: %s" % exc, file=sys.stderr)
+        return 2
+    except KeyboardInterrupt:
+        print("interrupted", file=sys.stderr)
+        return 130
+
+
+if __name__ == "__main__":
+    sys.exit(main())

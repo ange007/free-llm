@@ -118,6 +118,7 @@ python3 tests/tmp-leftovers.py     # the whole core suite, each test alone, also
 bash tests/smoke-install.sh        # install.sh --destdir into a temporary root: every manifest row lands with its mode and bytes
 bash tests/private-refs.sh         # no new reference to a private tree; `--update` after a count falls
 bash tests/install-retired.sh      # when install/retired.tsv changed
+bash tests/install-rebuild.sh      # when install.sh changed: --rebuild, LITELLM_VERSION/--off-pin, run as a stand-in root with stubs
 (cd agent-tools/opencode/fl-orchestrate && npm ci && npm test)   # when the plugin changed
 ```
 

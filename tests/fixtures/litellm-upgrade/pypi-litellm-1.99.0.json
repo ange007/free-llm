@@ -1,0 +1,2 @@
+{"vulnerabilities": [{"id": "GHSA-7hp6-4w63-5g45", "aliases": ["CVE-2026-0001"], "fixed_in": ["1.100.4"], "summary": "an example advisory against 1.99.0", "withdrawn": null},
+ {"id": "GHSA-0000-0000-0000", "aliases": [], "fixed_in": ["1.98.5"], "summary": "withdrawn one", "withdrawn": "2026-02-03T00:00:00Z"}]}

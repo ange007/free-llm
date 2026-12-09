@@ -118,6 +118,7 @@ litellm/litellm-memory-watch	{prefix}/bin/litellm-memory-watch	755	tool	-
 litellm/litellm-reload	{prefix}/bin/litellm-reload	755	tool	-
 litellm/litellm-snapshot	{prefix}/bin/litellm-snapshot	755	tool	-
 litellm/litellm-unpin	{prefix}/bin/litellm-unpin	755	tool	-
+litellm/litellm-upgrade	{prefix}/bin/litellm-upgrade	755	tool	-
 litellm/llm-stats	{prefix}/bin/llm-stats	755	tool	-
 litellm/llm-verify	{prefix}/bin/llm-verify	755	tool	-
 litellm/model-advise	{prefix}/bin/model-advise	755	tool	-
@@ -205,6 +206,7 @@ litellm/rating-set/review.json	{etc}/rating-set/review.json	644	data	-
 litellm/rating-set/set.json	{etc}/rating-set/set.json	644	data	-
 litellm/role_catalogue.json	{etc}/role_catalogue.json	644	data	-
 litellm/litellm.lock	{lib}/litellm.lock	644	data	-
+release.toml	{lib}/release.toml	644	data	-
 
 # seeds: the host's own copy, never overwritten
 policy/providers.example.yaml	{etc}/providers.yaml	644	seed	-

@@ -1,11 +1,12 @@
 # The third-party pins the core installs (4.1 of the third-party updates design).
-# install.sh installs exactly this LiteLLM from the lock beside it; a deployment's updater reads the same table, so a pin has
-# one writer: this file. A pin moves only by a commit here, with a new lock made by the updater's freeze-lock command (never by hand).
+# install.sh installs exactly this LiteLLM from the lock beside it, and `litellm-upgrade upgrade` moves an installed gateway to it, so a
+# pin has one writer: this file. A pin moves only by a commit here, with a new lock made by `litellm-upgrade freeze-lock`
+# (litellm/litellm-upgrade, docs/upgrading.md; never by hand).
 # The release manifest (self-update from release tags): `lib/release.py` reads the keys below and `tools/release` cuts a tag from them.
 # `contract` is the level of docs/contract.md section 0; the tool refuses a cut when the two differ. install.sh and lib/pins.py read only
 # [third_party.*] and ignore every other key, so a key added here moves no pin.
 product      = "free-llm"
-version      = "0.4.0"                          # `tools/release cut` rewrites this one line; a release is the commit that does
+version      = "0.4.1"                          # `tools/release cut` rewrites this one line; a release is the commit that does
 contract     = 1
 engine       = { writes = 1, reads = [1] }
 side_effects = []

@@ -20,6 +20,18 @@
 #                                            enabled or started, and root is not needed (a smoke test, a package)
 #   bash install.sh --retire-only            only retire the paths install/retired.tsv lists (back up, then remove)
 #   bash install.sh --dry-run                say what would be retired, change nothing, and stop
+#   bash install.sh --rebuild                a gateway being restored from a backup: the same LiteLLM install from the pin and its
+#                                            lock, the files, and the (empty, migrated) database - then STOP, before the master key,
+#                                            the provider key, the catalogue, the plan, the routes and before anything is started.
+#                                            Restore the saved /etc/litellm and the database dump next (docs/upgrading.md). Run it with
+#                                            the saved /etc/litellm/.env already in place: the database role gets the password of its
+#                                            DATABASE_URL. Works with --destdir and --dry-run like every mode.
+#   LITELLM_VERSION=1.2.3 bash install.sh --rebuild --off-pin
+#                                            restore onto the release the backup was written by. A version that is not the pin has no
+#                                            lock, so it is refused unless --off-pin says it is meant: it is then installed from its
+#                                            spec alone (not hash-checked, its dependencies the day's newest) with a warning, and
+#                                            the pin's `with` packages (prisma) still apply. LITELLM_VERSION equal to the pin installs
+#                                            from the lock as usual; --off-pin needs LITELLM_VERSION
 #
 # What goes where is install/manifest.tsv: this script holds no list of files. What no longer goes anywhere is
 # install/retired.tsv: a listed path that exists on the host is backed up under
@@ -33,28 +45,49 @@ UNATTENDED=0
 # boot. A first run should produce a working gateway in minutes; the spend log - and the watchdogs that read
 # it - is a deliberate second step.
 WITH_DB=0
-ETC="/etc/litellm"
-SYSTEMD="/etc/systemd/system"
+# FREE_LLM_ETC and FREE_LLM_SYSTEMD move the two directories a real install writes outside the prefix, so a test can run the
+# whole script as a stand-in root without touching the host (FREE_LLM_ETC is the variable every tool already reads).
+ETC="${FREE_LLM_ETC:-/etc/litellm}"
+SYSTEMD="${FREE_LLM_SYSTEMD:-/etc/systemd/system}"
+# The logs of the slow steps; they are named in the message of the step that fails.
+LOGDIR="${TMPDIR:-/tmp}"
 DESTDIR=""
 MANIFEST="$HERE/install/manifest.tsv"
 RETIRED="$HERE/install/retired.tsv"
 RETIRE_ONLY=0
 DRY_RUN=0
+REBUILD=0
+NO_DB=0
+OFF_PIN=0
 
 while [ $# -gt 0 ]; do
     case "$1" in
         --unattended) UNATTENDED=1 ;;
-        --no-db) WITH_DB=0 ;;
+        --no-db) WITH_DB=0; NO_DB=1 ;;
+        --rebuild) REBUILD=1 ;;
+        --off-pin) OFF_PIN=1 ;;
         --with-db) WITH_DB=1 ;;
         --prefix) shift; PREFIX="${1:-/usr/local}" ;;
         --destdir) shift; DESTDIR="${1:-}"; [ -n "$DESTDIR" ] || { echo "--destdir needs a directory"; exit 2; } ;;
         --retire-only) RETIRE_ONLY=1 ;;
         --dry-run) DRY_RUN=1 ;;
-        -h|--help) sed -n '2,26p' "$0" | sed 's/^# \?//'; exit 0 ;;
+        -h|--help) sed -n '2,38p' "$0" | sed 's/^# \?//'; exit 0 ;;
         *) echo "unknown argument: $1"; exit 2 ;;
     esac
     shift
 done
+# A rebuild restores a database: it is never without one.
+if [ "$REBUILD" = 1 ]; then
+    [ "$NO_DB" = 0 ] || { echo "--rebuild restores a database and cannot be combined with --no-db"; exit 2; }
+    WITH_DB=1
+fi
+# The release a restore must come back on; any other than the pin is a deliberate act (see --off-pin).
+LITELLM_VERSION="${LITELLM_VERSION:-}"
+case "$LITELLM_VERSION" in
+    "") ;;
+    *[!0-9.]*|.*|*.|*..*) echo "LITELLM_VERSION must be a final release such as 1.100.4, not '$LITELLM_VERSION'"; exit 2 ;;
+esac
+[ "$OFF_PIN" = 0 ] || [ -n "$LITELLM_VERSION" ] || { echo "--off-pin installs the LiteLLM release named by LITELLM_VERSION, and it is not set"; exit 2; }
 
 step() { printf '\n== %s\n' "$1"; }
 note() { printf '   %s\n' "$1"; }
@@ -167,10 +200,17 @@ lay_planner() {
     rm -rf "$stage"
 }
 
+# What --rebuild does on a real host, said where the run stops short of doing it.
+rebuild_plan() {
+    note "--rebuild: on a host this would also install LiteLLM $( [ -n "$LITELLM_VERSION" ] && echo "$LITELLM_VERSION" || echo "from the pin" ), create and migrate the database,"
+    note "and stop before the master key, the provider key, the catalogue, the plan and the start"
+}
+
 if [ "$DRY_RUN" = 1 ] || [ "$RETIRE_ONLY" = 1 ]; then
     [ -n "$DESTDIR" ] || [ "$DRY_RUN" = 1 ] || [ "$(id -u)" = "0" ] || die "retiring paths on this host needs root (or --destdir)"
     step "retired paths (install/retired.tsv)${DESTDIR:+ under $DESTDIR}"
     retire_files || exit 1
+    [ "$REBUILD" = 1 ] && rebuild_plan
     [ "$DRY_RUN" = 1 ] && note "dry run: nothing was changed"
     exit 0
 fi
@@ -181,18 +221,33 @@ if [ -n "$DESTDIR" ]; then
     lay_planner
     step "retired paths"
     retire_files || note "a retired.tsv row was refused (see above)"
+    [ "$REBUILD" = 1 ] && rebuild_plan
     note "nothing was installed, enabled or started"
     exit 0
 fi
 
 [ "$(id -u)" = "0" ] || die "this needs root: it writes /etc/litellm and installs systemd units"
 
+# Its own directories on the PATH, whatever the caller's is: under `pct exec`, cron or a bare unit the PATH is
+# /sbin:/bin:/usr/sbin:/usr/bin, and a second run did not see the litellm the first had installed and installed it again.
+export PATH="$PREFIX/bin:$HOME/.local/bin:$PATH"
+
 # ---------------------------------------------------------------- 1. what is already here
 step "looking at what is already installed"
 HAVE_LITELLM=0
 PINS="$HERE/release.toml"
 PINPY="$HERE/lib/pins.py"
-command -v litellm >/dev/null 2>&1 && { HAVE_LITELLM=1; note "litellm: $(litellm --version 2>/dev/null | head -1)"; }
+# LITELLM_VERSION other than the pin: refused before anything changes unless --off-pin says it is meant.
+OFF_PIN_ACTIVE=0
+if [ -n "$LITELLM_VERSION" ]; then
+    [ -f "$PINS" ] && [ -f "$PINPY" ] || die "no pin: expected release.toml and lib/pins.py in the tree"
+    PIN_VERSION="$(python3 "$PINPY" version "$PINS" litellm)" || die "the litellm pin in release.toml could not be read"
+    if [ "$LITELLM_VERSION" != "$PIN_VERSION" ]; then
+        [ "$OFF_PIN" = 1 ] || die "LITELLM_VERSION=$LITELLM_VERSION is not the core's pin ($PIN_VERSION), and only the pin has a lock. Run it again with --off-pin to install $LITELLM_VERSION from its spec alone, or unset LITELLM_VERSION for the pin"
+        OFF_PIN_ACTIVE=1
+    fi
+fi
+command -v litellm >/dev/null 2>&1 && { HAVE_LITELLM=1; note "litellm: $(litellm --version 2>/dev/null | grep -m1 .)"; }
 [ -f "$ETC/providers.yaml" ] && note "policy: $ETC/providers.yaml exists and will be kept"
 [ -f "$ETC/.env" ] && note "keys: $ETC/.env exists and will be kept"
 systemctl is-active --quiet litellm 2>/dev/null && note "the service is running; it will be restarted at the end"
@@ -219,29 +274,61 @@ if [ "$HAVE_LITELLM" = "0" ]; then
     # uses for the spend log and is not part of `[proxy]`; the pin's `with` list carries it.
     [ -f "$PINS" ] && [ -f "$PINPY" ] || die "no pin: expected release.toml and lib/pins.py in the tree"
     UV_ARGS="$(python3 "$PINPY" uv-args "$PINS" litellm)" || die "the litellm pin in release.toml could not be read"
+    mapfile -t UV_ARGS <<<"$UV_ARGS"
+    if [ "$OFF_PIN_ACTIVE" = "1" ]; then
+        # --off-pin: a release the backup was written by, which is not the pin. Its lock does not apply (it names the pin's packages),
+        # so the spec alone is installed: the pin's `with` packages and Python stay, `--with-requirements LOCK` goes.
+        OFF_ARGS=("litellm[proxy]==$LITELLM_VERSION")
+        for ((i = 1; i < ${#UV_ARGS[@]}; i++)); do
+            if [ "${UV_ARGS[$i]}" = "--with-requirements" ]; then i=$((i + 1)); else OFF_ARGS+=("${UV_ARGS[$i]}"); fi
+        done
+        note "[!!] OFF THE PIN: installing litellm $LITELLM_VERSION from its spec alone; the core's pin is $PIN_VERSION"
+        note "[!!] its dependencies are the day's newest and are not hash-checked: this is the restore of a recorded release, not a locked install"
+        uv tool install "${OFF_ARGS[@]}" >"$LOGDIR/litellm-install.log" 2>&1 || die "litellm $LITELLM_VERSION could not be installed (see $LOGDIR/litellm-install.log)"
+    else
     LOCK="$(python3 "$PINPY" lock "$PINS" litellm)"
     LOCK_BAD="$(python3 "$PINPY" check-lock "$LOCK" </dev/null)" || die "the litellm lock is not a lock: $LOCK_BAD"
-    mapfile -t UV_ARGS <<<"$UV_ARGS"
     note "installing litellm $(python3 "$PINPY" version "$PINS" litellm) from the lock (this is the slow part)"
-    uv tool install "${UV_ARGS[@]}" >/tmp/litellm-install.log 2>&1 || die "litellm could not be installed (see /tmp/litellm-install.log)"
+    uv tool install "${UV_ARGS[@]}" >"$LOGDIR/litellm-install.log" 2>&1 || die "litellm could not be installed (see $LOGDIR/litellm-install.log)"
     # `uv tool install` takes the lock's versions but does not check its hashes; this pass reinstalls the same packages with
     # --require-hashes, so a file that is not the one the lock names stops the install. Then the environment must equal the lock.
     TOOLPY="$(uv tool dir)/litellm/bin/python"
-    uv pip install --python "$TOOLPY" --reinstall --require-hashes --no-deps -r "$LOCK" >/tmp/litellm-lock.log 2>&1 \
-        || die "the packages do not match the lock's hashes (see /tmp/litellm-lock.log)"
-    LOCK_BAD="$(uv pip freeze --python "$TOOLPY" 2>/dev/null | python3 "$PINPY" diff "$LOCK")" \
-        || die "the installed environment is not the lock: $(printf '%s' "$LOCK_BAD" | head -3 | tr '\n' ';')"
+    uv pip install --python "$TOOLPY" --reinstall --require-hashes --no-deps -r "$LOCK" >"$LOGDIR/litellm-lock.log" 2>&1         || die "the packages do not match the lock's hashes (see $LOGDIR/litellm-lock.log)"
+    LOCK_BAD="$(uv pip freeze --python "$TOOLPY" 2>/dev/null | python3 "$PINPY" diff "$LOCK")"         || die "the installed environment is not the lock: $(printf '%s' "$LOCK_BAD" | head -3 | tr '\n' ';')"
+    fi
     ln -sf "$HOME/.local/bin/litellm" "$PREFIX/bin/litellm" 2>/dev/null || true
+    # The local fixes' probe imports the generated Prisma client, and generating it needs no database: so it is done here, right after the
+    # install and before the fixes, on every path (also --no-db). The database step below reuses it and only migrates.
+    LITELLM_BIN="$(dirname "$(readlink -f "$(command -v litellm 2>/dev/null || echo /usr/local/bin/litellm)")")"
+    SCHEMA="$(find "$LITELLM_BIN/.." -name schema.prisma -path "*litellm/proxy*" 2>/dev/null | head -1)"
+    PRISMA_GENERATED=0
+    if [ -n "$SCHEMA" ] && [ -x "$LITELLM_BIN/prisma" ]; then
+        if PATH="$LITELLM_BIN:$PATH" "$LITELLM_BIN/prisma" generate --schema "$SCHEMA" >"$LOGDIR/prisma-generate.log" 2>&1; then
+            PRISMA_GENERATED=1
+        else
+            # --rebuild must not go on without the database it restores; otherwise the fixes below say what they could not do, and the
+            # database step tries the generation once more and decides about the spend log as it always did.
+            [ "$REBUILD" = "1" ] && die "--rebuild: prisma generate failed (see $LOGDIR/prisma-generate.log), so the database cannot be migrated and the local fixes cannot be applied"
+            note "[!!] prisma generate failed (see $LOGDIR/prisma-generate.log): the local LiteLLM fixes below need the client"
+        fi
+    fi
     # The two local fixes the gateway needs on top of this LiteLLM (litellm/litellm-local-fixes): a fresh install gets them here, the
     # way an upgrade gets them through the update tool's `--post-install` step. Idempotent; it refuses (rc 2) a LiteLLM it does not recognise.
-    python3 "$HERE/litellm/litellm-local-fixes" --tool-dir "$(uv tool dir)/litellm" >/tmp/litellm-local-fixes.log 2>&1 \
-        || die "the local LiteLLM fixes could not be applied (see /tmp/litellm-local-fixes.log)"
-    note "litellm local fixes: $(tail -1 /tmp/litellm-local-fixes.log)"
+    if [ "$OFF_PIN_ACTIVE" = "1" ]; then
+        # The fixes are written for the pin's release and refuse (rc 2) one they do not recognise: for a restore that is a warning to act on, not a reason to stop.
+        python3 "$HERE/litellm/litellm-local-fixes" --tool-dir "$(uv tool dir)/litellm" >"$LOGDIR/litellm-local-fixes.log" 2>&1 \
+            || note "[!!] the local LiteLLM fixes were not applied to $LITELLM_VERSION (see $LOGDIR/litellm-local-fixes.log): the gateway runs without them"
+    else
+    python3 "$HERE/litellm/litellm-local-fixes" --tool-dir "$(uv tool dir)/litellm" >"$LOGDIR/litellm-local-fixes.log" 2>&1 \
+        || die "the local LiteLLM fixes could not be applied (see $LOGDIR/litellm-local-fixes.log)"
+    fi
+    note "litellm local fixes: $(tail -1 "$LOGDIR/litellm-local-fixes.log")"
 else
     note "litellm is already installed and is left as it is; the core's pin is $(python3 "$PINPY" version "$PINS" litellm 2>/dev/null)"
+    [ -z "$LITELLM_VERSION" ] || note "LITELLM_VERSION=$LITELLM_VERSION is not applied: litellm is already installed here (litellm-upgrade moves it)"
 fi
 command -v litellm >/dev/null 2>&1 || die "litellm is still not on the path"
-note "litellm: $(litellm --version 2>/dev/null | head -1)"
+note "litellm: $(litellm --version 2>/dev/null | grep -m1 .)"
 
 # ---------------------------------------------------------------- 3. the database for the spend log
 if [ "$WITH_DB" = "1" ]; then
@@ -250,12 +337,20 @@ if [ "$WITH_DB" = "1" ]; then
     if su - postgres -c "psql -lqt" 2>/dev/null | cut -d'|' -f1 | grep -qw litellm; then
         note "the database litellm already exists"
     else
-        PWORD="$(openssl rand -hex 16)"
+        mkdir -p "$ETC"
+        # A restored `.env` carries the DATABASE_URL, and the role must have its password: a second, freshly generated URL appended
+        # below it would leave two lines and a role that matches only one. Reuse the password that is there; generate one only when there is none.
+        PWORD="$(sed -nE 's/^DATABASE_URL="?postgres(ql)?:\/\/litellm:([^@"]+)@.*/\2/p' "$ETC/.env" 2>/dev/null | tail -1)"
+        NEWURL=0
+        [ -n "$PWORD" ] || { PWORD="$(openssl rand -hex 16)"; NEWURL=1; }
         su - postgres -c "psql -q -c \"CREATE USER litellm WITH PASSWORD '$PWORD';\"" >/dev/null 2>&1
         su - postgres -c "createdb -O litellm litellm" >/dev/null 2>&1 || die "the database could not be created"
-        mkdir -p "$ETC"
-        printf 'DATABASE_URL="postgresql://litellm:%s@127.0.0.1:5432/litellm"\n' "$PWORD" >> "$ETC/.env"
-        note "created, and DATABASE_URL written into $ETC/.env"
+        if [ "$NEWURL" = "1" ]; then
+            printf 'DATABASE_URL="postgresql://litellm:%s@127.0.0.1:5432/litellm"\n' "$PWORD" >> "$ETC/.env"
+            note "created, and DATABASE_URL written into $ETC/.env"
+        else
+            note "created with the password already in $ETC/.env"
+        fi
     fi
 
     # LiteLLM talks to Postgres through Prisma, and Prisma needs two things done once per host: the client
@@ -279,7 +374,9 @@ if [ "$WITH_DB" = "1" ]; then
     if [ -n "$SCHEMA" ] && [ -x "$LITELLM_BIN/prisma" ]; then
         db_ok=1
         db_step=""
-        PATH="$LITELLM_BIN:$PATH" "$LITELLM_BIN/prisma" generate --schema "$SCHEMA"             >/tmp/prisma-generate.log 2>&1 || { db_ok=0; db_step="generate"; }
+        if [ "${PRISMA_GENERATED:-0}" != "1" ]; then   # not already generated for the local fixes
+            PATH="$LITELLM_BIN:$PATH" "$LITELLM_BIN/prisma" generate --schema "$SCHEMA"             >"$LOGDIR/prisma-generate.log" 2>&1 || { db_ok=0; db_step="generate"; }
+        fi
         if [ "$db_ok" = "1" ]; then
             set -a; . "$ETC/.env"; set +a
             if [ -z "${DATABASE_URL:-}" ]; then
@@ -296,7 +393,7 @@ if [ "$WITH_DB" = "1" ]; then
                 HAS_LEDGER="$(psql "$PGURL" -Atc "select to_regclass('public._prisma_migrations') is not null" 2>/dev/null)"
                 TABLES="$(psql "$PGURL" -Atc "select count(*) from information_schema.tables where table_schema = 'public'" 2>/dev/null)"
                 if [ "$HAS_LEDGER" = "t" ] || [ "${TABLES:-x}" = "0" ]; then
-                    PATH="$LITELLM_BIN:$PATH" "$LITELLM_BIN/prisma" migrate deploy --schema "$EXTRAS" >/tmp/prisma-migrate.log 2>&1 \
+                    PATH="$LITELLM_BIN:$PATH" "$LITELLM_BIN/prisma" migrate deploy --schema "$EXTRAS" >"$LOGDIR/prisma-migrate.log" 2>&1 \
                         || { db_ok=0; db_step="migrate deploy"; }
                 else
                     # A schema with no ledger (made by an older `db push`) cannot take `migrate deploy`: it would try to
@@ -312,18 +409,26 @@ if [ "$WITH_DB" = "1" ]; then
         elif [ "$db_ok" = "1" ]; then
             note "prisma client generated and the migrations deployed (the ledger is the database's _prisma_migrations)"
         else
+            if [ "$REBUILD" = "1" ]; then
+                # The restored `.env` is the state being brought back and the database is what it points at: no quiet fallback to a gateway without one.
+                for logfile in "$LOGDIR/prisma-generate.log" "$LOGDIR/prisma-migrate.log"; do
+                    [ -s "$logfile" ] && note "     $(basename "$logfile"): $(grep -iE 'error|not found|refused' "$logfile" | tail -1 | cut -c1-140)"
+                done
+                die "--rebuild: prisma $db_step failed, so the database is not migrated; $ETC/.env was left as it is. Fix it and run --rebuild again"
+            fi
             # A gateway that will not boot is worse than one with no spend log: comment the URL out, say so,
             # and let the rest of the install produce something that answers.
             sed -i 's/^DATABASE_URL=/# DATABASE_URL disabled by install.sh (prisma setup failed): /' \
                 "$ETC/.env"
             WITH_DB=0
             note "[!!] prisma $db_step failed; the spend log is off and the gateway will start without it"
-            for logfile in /tmp/prisma-generate.log /tmp/prisma-migrate.log; do
+            for logfile in "$LOGDIR/prisma-generate.log" "$LOGDIR/prisma-migrate.log"; do
                 [ -s "$logfile" ] && note "     $(basename "$logfile"): $(grep -iE 'error|not found|refused' "$logfile" | tail -1 | cut -c1-140)"
             done
             note "     the watchdogs that read history will say so; fix prisma and re-run with --with-db"
         fi
     else
+        [ "$REBUILD" = "1" ] && die "--rebuild: no prisma CLI or schema found next to litellm, so the database cannot be migrated"
         sed -i 's/^DATABASE_URL=/# DATABASE_URL disabled by install.sh (no prisma found): /' "$ETC/.env"
         WITH_DB=0
         note "[!!] no prisma CLI or schema found next to litellm; continuing without the spend log"
@@ -366,6 +471,24 @@ note "DISABLE_SCHEMA_UPDATE=true in $ETC/.env: the proxy never migrates its own 
 step "the schedule"
 systemctl daemon-reload
 note "$(units_enabled yes | grep -c '\.timer$') timers and $(units_enabled yes | grep -c '\.service$') services will be enabled once the gateway answers"
+
+if [ "$REBUILD" = "1" ]; then
+    # What follows is for a gateway with no past: it generates a master key, asks providers what they serve, and re-plans config.yaml.
+    # On a restore all of that is in the saved state, and doing it first overwrites the state it should be restored from.
+    cat <<REB
+
+== installed, not started (--rebuild)
+
+   LiteLLM, the tools, the units and the migrated, empty database are in place. No master key was made, no provider was asked,
+   no catalogue or plan was built, and nothing was started. Next, in this order (docs/upgrading.md, restoring a gateway):
+     1. restore the rest of the saved state: $ETC (.env, config.yaml, providers.yaml) and the state directories the backup holds
+     2. load the database dump into the database 'litellm' (the role and its password already exist)
+     3. systemctl enable --now litellm, wait for /health/readiness, then the timers install.sh would have
+        started: the units the manifest marks 'yes' in install/manifest.tsv
+
+REB
+    exit 0
+fi
 
 # ---------------------------------------------------------------- 5. the keys
 step "a provider key"

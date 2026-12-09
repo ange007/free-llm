@@ -61,6 +61,7 @@ python3 tests/tmp-leftovers.py     # the whole core suite, one test at a time; a
 bash tests/smoke-install.sh        # install.sh into a temporary root: every manifest row lands with its mode and bytes
 bash tests/private-refs.sh         # no private names, hosts or task ids in the tree
 bash tests/install-retired.sh      # when install/retired.tsv changed
+bash tests/install-rebuild.sh      # when install.sh changed (--rebuild, LITELLM_VERSION, --off-pin)
 bash -n <script>                   # for any shell script you touched
 (cd agent-tools/opencode/fl-orchestrate && npm ci && npm test)   # when the plugin changed (Node 22)
 ```

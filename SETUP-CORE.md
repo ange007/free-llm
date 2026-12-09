@@ -31,7 +31,9 @@ NVIDIA_NIM_API_KEY=nvapi-… bash install.sh --unattended
 Flags: `--unattended` reads keys from the environment and asks nothing; `--with-db` adds Postgres and the spend
 log (see below; `--no-db` is the default); `--prefix` moves the tools (default `/usr/local`); `--destdir DIR`
 lays the files under `DIR` and stops — no packages, no systemd, no root — which is what the smoke test and a
-packager use.
+packager use. `--rebuild` is for a gateway being restored from a backup: it installs LiteLLM, the files and an empty,
+migrated database, and stops before the master key, the catalogue and the plan, which would overwrite the state about to be
+restored (`docs/upgrading.md`, "Restoring a gateway").
 
 ## What the installer does
 
@@ -356,3 +358,6 @@ does within the hour.
 
 `install.sh` keeps an existing `.env`, an existing policy, an existing `hooks.env` and an existing config, and
 says what it kept. It replaces the tools, the modules, the registry and the units: they are the code.
+
+It does not move an installed LiteLLM: that is `litellm-upgrade` (`status`, then `upgrade --dry-run`, then `upgrade`: backup,
+migrate, restart, verify, roll back on failure), described in [docs/upgrading.md](docs/upgrading.md).
