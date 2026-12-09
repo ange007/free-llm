@@ -1,0 +1,108 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""Notice any last-chance provider standing in a lane it must not be in, and have the planner take it out.
+
+`model-plan --apply --write`
+refuses to write a config in which a provider marked last chance (`last_chance:` in providers.yaml) serves
+a lane other than `last-chance`. This is the second line, for whatever puts such a row there without going
+through it: a hand edit, an older model-plan, `provider-apply` registering a provider, a restore from a
+backup. A timer on the gateway (last-chance-scrub.timer, every 10 minutes) runs it.
+
+What it does, when - and only when - the live config has such a deployment:
+
+  1. raises ONE warn notice through the consumer's notice hook (`FREE_LLM_NOTIFY`), naming the lanes and models. The
+     notice text is stable for a given set, so the hook's own duplicate hold keeps a timer from
+     repeating itself;
+  2. asks the planner to re-plan (`gateway_store.request_plan`: `model-plan --apply --write`). The planner takes the
+     rows out of the lanes and ranks each lane again; this script edits no lane, because who leads a lane is the
+     planner's decision and nobody else's (owner, 2026-10-07).
+
+With nothing there it prints nothing and exits 0, so the timer's journal stays empty on a healthy gateway.
+
+    last-chance-scrub             notice and re-plan (the timer's call)
+    last-chance-scrub --check     print what is there, change nothing, exit 1 when there is something
+"""
+import argparse
+import io
+import json
+import os
+import sys
+
+import yaml
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+for _base in (HERE, "/etc/litellm"):
+    if os.path.isfile(os.path.join(_base, "last_chance.py")) and _base not in sys.path:
+        sys.path.insert(0, _base)
+import last_chance                                          # noqa: E402
+import provider_map                                         # noqa: E402
+import lane_policy                                          # noqa: E402
+import gateway_store                                        # noqa: E402  (the only writer of config.yaml and providers.yaml)
+# The consumer's notice hook (`lib/notify.py`): the gateway tells nobody by itself, it runs the hook FREE_LLM_NOTIFY names.
+for _lib in (os.environ.get("FREE_LLM_LIB"), os.path.join(HERE, "lib"), "/usr/local/lib/free-llm"):
+    if _lib and os.path.isfile(os.path.join(_lib, "notify.py")):
+        sys.path.append(_lib)
+        break
+import notify as hook                                       # noqa: E402
+
+POLICY = os.environ.get("LITELLM_POLICY", "/etc/litellm/providers.yaml")
+CONFIG = os.environ.get("LITELLM_CONFIG", "/etc/litellm/config.yaml")
+REGISTRY = os.environ.get("LITELLM_REGISTRY", "/etc/litellm/providers-registry.json")
+
+
+def scrub_file(cfg, pol, registry, request, notify):
+    """Find the marked-provider deployments standing in `cfg` (a loaded config) outside `last-chance`. Returns the
+    `(model_name, model)` pairs.
+
+    Only when there are some: `request(found)` asks for a re-plan and `notify(text)` raises the notice. This edits no
+    lane - which row leads what is the planner's decision, and `model-plan` takes these rows out itself and refuses a
+    write that would leave one.
+    """
+    found = last_chance.violations(cfg, pol, provider_map.names_of_params, registry)
+    if not found:
+        return []
+    request(found)
+    lanes = sorted({last_chance.base_lane(name) for name, _model in found})
+    notify("last-chance-scrub found %d deployment(s) of a last-chance provider in the live config: %s "
+           "(lane(s) %s). Only the `last-chance` lane may serve that provider; the lanes were sent to the planner "
+           "(`model-plan --apply --write`) to rebuild."
+           % (len(found), ", ".join(sorted({model for _n, model in found})[:6]), ", ".join(lanes)))
+    return found
+
+
+def _load_registry():
+    try:
+        return provider_map.read_registry(REGISTRY) or {"providers": []}
+    except Exception:                                         # noqa: BLE001
+        return {"providers": []}
+
+
+def _request(_found):
+    done = gateway_store.request_plan(reload_urgent=True)       # it scrubs a broken route: no waiting
+    print("re-plan:", "ok" if done.returncode == 0 else ((done.stdout or "") + (done.stderr or ""))[-200:])
+
+
+def _notify(text):
+    hook.notify(text, "last-chance-scrub", severity="warning", kind="last-chance-scrub", category="models")
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    ap.add_argument("--check", action="store_true", help="print what is there; change nothing")
+    args = ap.parse_args(argv)
+    pol = lane_policy.normalise(yaml.safe_load(io.open(POLICY, encoding="utf-8")) or {})
+    if not last_chance.baskets(pol):
+        return 0
+    cfg = yaml.safe_load(io.open(CONFIG, encoding="utf-8")) or {}
+    if args.check:
+        stray = last_chance.violations(cfg, pol, provider_map.names_of_params, _load_registry())
+        for lane, model in stray:
+            print("%s serves %s" % (lane, model))
+        return 1 if stray else 0
+    for lane, model in scrub_file(cfg, pol, _load_registry(), _request, _notify):
+        print("%s serves %s" % (lane, model))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

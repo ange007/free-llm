@@ -1,0 +1,132 @@
+#!/usr/bin/env python3
+"""The owner's favours: put one deployment first in some lanes for some days, see them, take one back.
+
+  model-favour set <provider:model> --why "..." [--lanes all|code,review] [--days 1 | --until 2026-11-10T12:00] [--rank 0] [--by owner]
+  model-favour list [--json]
+  model-favour remove <provider:model>
+
+A favour is the owner's decision with an end date (`favours.py`): the planner (`model-plan`) puts the deployment at the head of each named lane it
+passes the hard checks for (context window, tool calls, a free price class, the key, the deny list), ahead of every rated model, until the end;
+where it fails one the plan says so and does not place it. `set` and `remove` write the store (`favours.json`, through `gateway_store`) and then ask
+for a plan, so the lanes change now; `--no-plan` leaves that to the next scheduled plan. The same name set twice replaces the earlier favour.
+Names are `<provider>:<model id>` as the catalogue lists them (`model-catalog`), or the public name the gateway gives one deployment.
+
+Exit 0 done, 1 the store could not be read or written, 2 the favour was refused (the sentence says why).
+"""
+import argparse
+import calendar
+import json
+import os
+import sys
+import time
+
+for _base in (os.path.dirname(os.path.abspath(__file__)), "/usr/local/lib/free-llm", "/etc/litellm"):
+    if os.path.isfile(os.path.join(_base, "gateway_store.py")):
+        sys.path.insert(0, _base)
+        break
+import gateway_store                                               # noqa: E402  (the one door to every JSON store and to the plan)
+import favours                                                     # noqa: E402
+
+
+def catalogue_rows():
+    """Every catalogue row (`model-catalog`'s `models`: a list per provider)."""
+    data = gateway_store.read_json("model-catalog", {}) or {}
+    models = data.get("models") if isinstance(data, dict) else None
+    groups = models.values() if isinstance(models, dict) else [models or ()]
+    return [row for group in groups for row in (group or ()) if isinstance(row, dict)]
+
+
+def end_of(args, now):
+    if args.until:
+        try:
+            stamp = args.until.replace("Z", "").replace("T", " ")
+            return calendar.timegm(time.strptime(stamp, "%Y-%m-%d %H:%M" if ":" in stamp else "%Y-%m-%d"))
+        except ValueError:
+            raise favours.Refused("--until reads as 2026-11-10 or 2026-11-10T12:00 (UTC)")
+    if args.days is None:
+        raise favours.Refused("say how long: --days N or --until DATE")
+    return now + args.days * 86400
+
+
+def plan_now(lanes, args):
+    """Ask for a plan so the change takes effect; the lines about favours are shown."""
+    if args.no_plan:
+        print("not planned: the next scheduled plan applies it")
+        return 0
+    done = gateway_store.request_plan(lanes=() if favours.ALL in lanes else lanes, verify=False)
+    for line in (done.stdout or "").splitlines():
+        if "favour" in line:
+            print(line)
+    if done.returncode:
+        print("plan exited %d: %s" % (done.returncode, (done.stderr or done.stdout or "")[-300:].strip()), file=sys.stderr)
+    return done.returncode
+
+
+def cmd_set(args):
+    now = time.time()
+    try:
+        name, found = favours.canonical(args.name, catalogue_rows())
+        if not found and not args.force:
+            raise favours.Refused("the catalogue lists no deployment named %s (--force stores it anyway)" % args.name)
+        lanes = [part.strip() for part in args.lanes.split(",") if part.strip()]
+        mine = favours.set_favour(name, end_of(args, now), args.why, lanes, args.rank, args.by, now)
+    except favours.Refused as why:
+        print("refused: %s" % why, file=sys.stderr)
+        return 2
+    print("favour set: %s, lanes %s, rank %g, until %s, by %s - %s" % (mine["name"], ",".join(mine["lanes"]), mine["rank"], favours.until_text(mine["until"]),
+                                                                     mine["by"], mine["why"]))
+    return plan_now(mine["lanes"], args)
+
+
+def cmd_list(args):
+    now = time.time()
+    rows = favours.stored()
+    if args.json:
+        print(json.dumps([dict(row, live=row["until"] > now) for row in rows], indent=1))
+        return 0
+    if not rows:
+        print("no favours")
+    for row in sorted(rows, key=lambda r: (r["until"] <= now, r["rank"], r["set_at"])):
+        print("%-6s %-44s lanes %-12s rank %-3g until %s by %s - %s" % ("live" if row["until"] > now else "ended", row["name"], ",".join(row["lanes"]), row["rank"],
+                                                                      favours.until_text(row["until"]), row["by"], row["why"]))
+    return 0
+
+
+def cmd_remove(args):
+    name, _found = favours.canonical(args.name, catalogue_rows())
+    lanes = next((row["lanes"] for row in favours.stored() if row["name"] == name), [favours.ALL])
+    if not favours.remove(name):
+        print("no favour named %s" % name, file=sys.stderr)
+        return 2
+    print("favour removed: %s" % name)
+    return plan_now(lanes, args)
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__.split("\n")[0])
+    sub = parser.add_subparsers(dest="cmd", required=True)
+    one = sub.add_parser("set", help="favour a deployment")
+    one.add_argument("name", help="<provider>:<model id>")
+    one.add_argument("--lanes", default=favours.ALL, help="`all` (default) or lane names, comma separated")
+    one.add_argument("--days", type=float, help="for this many days from now")
+    one.add_argument("--until", help="until this UTC date or time (2026-11-10 or 2026-11-10T12:00)")
+    one.add_argument("--rank", type=float, default=0, help="smaller leads first among the favours of a lane (default 0)")
+    one.add_argument("--by", default="owner")
+    one.add_argument("--why", required=True, help="the reason, kept with the favour and said in the plan")
+    one.add_argument("--force", action="store_true", help="store a name the catalogue does not list")
+    one.add_argument("--no-plan", action="store_true")
+    two = sub.add_parser("list", help="the favours, live and ended")
+    two.add_argument("--json", action="store_true")
+    three = sub.add_parser("remove", help="take a favour back")
+    three.add_argument("name")
+    three.add_argument("--no-plan", action="store_true")
+    args = parser.parse_args(argv)
+    try:
+        return {"set": cmd_set, "list": cmd_list, "remove": cmd_remove}[args.cmd](args)
+    except OSError as error:
+        print("the favours store could not be read or written: %s" % error, file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

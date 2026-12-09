@@ -1,0 +1,38 @@
+{
+  "brief": "plan",
+  "recordedAt": "2026-11-20T00:00:00.000Z",
+  "_note": "Synthetic: shaped from the plugin's run-record schema to exercise the offline expectations. Replace it with a live recording: node eval/run.js --live --only <id> --save-records eval/recorded",
+  "run": {
+    "runId": "fl-plan",
+    "mode": "read",
+    "paidDispatches": 0,
+    "costUsd": 0,
+    "diagnostics": [],
+    "state": "done",
+    "taskInfo": {
+      "kind": "plan",
+      "writes": false,
+      "difficulty": "normal",
+      "classifiedBy": "model",
+      "confidence": "high",
+      "reason": "r",
+      "needsInput": false
+    },
+    "childSessions": 3,
+    "stages": [
+      {
+        "id": "plan",
+        "role": "planner",
+        "status": "passed",
+        "band": "free",
+        "lane": "plan-free",
+        "result": {
+          "stageId": "plan",
+          "status": "pass",
+          "summary": "planner done"
+        }
+      }
+    ],
+    "task": "Plan how to add a power(a, b) function and a small command line entry (cli.js) to this project. Only produce the plan; do not change any file."
+  }
+}

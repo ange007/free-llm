@@ -1,0 +1,209 @@
+#!/usr/bin/env python3
+"""Import OpenRouter's own declaration of which models accept a `tools` parameter.
+
+Measured live 2026-09-15: `https://openrouter.ai/api/v1/models` returns 446 models, 377 of which list
+`tools` in `supported_parameters` and 69 of which do not. Against this gateway's own store on the same day, 49
+of the 51 `openrouter|*` / `openrouter-free|*` bench rows are present in that catalogue; 29 of those rows
+have no tool-call verdict of any kind, and 28 of the 29 match, 27 of them declaring tool support. That is a
+large, free expansion of what we know about the pool, bought with one unauthenticated HTTP request and no
+provider quota at all.
+
+It is a *declaration*, not a measurement, and the difference is the whole design of this tool.
+
+`tools_ok`, `tools_ok_direct` and `tools_ok_guard` are observations: this gateway's own `edit_file` fixture,
+sent through this gateway's own proxy (or straight at the provider), judged by this gateway's own acceptance check.
+A vendor saying a model takes a `tools` parameter is a capability claim about an API surface - it says
+nothing about whether the model emits a usable call for our schema, through our `strip_thinking` hook, at
+our output floor. Ten rows in this store already hold `tools_ok_direct: false` for models that any vendor
+would have declared tool-capable.
+
+So the declaration is written into its own namespace and nowhere else:
+
+    tools_declared        true/false - what the vendor says
+    tools_declared_by     who said it, e.g. "openrouter /api/v1/models"
+    tools_declared_id     the id it was said about, so a bad match is visible rather than silent
+    tools_declared_when   when it was read
+
+Nothing here ever writes `tools_ok*`. That is what keeps the two apart, and it is why a later real
+measurement always wins: there is no field a declaration can overwrite, and every reader that decides
+whether a model may lead a tier (`model-plan`, `chain-audit`, health checks) tests `tools_ok is True` and
+cannot see these fields at all. `model-widen` reads them, below the measurement and only as an ordering
+prior: a declared model is tried first, a model declared *without* tools is not spent on - and because
+that skip is re-derived from the store every run, re-importing a changed declaration clears it with no
+clock to wait out.
+
+It writes into `bench-big.json` rather than a file of its own for the reason `tool_probe` already gives
+about the three verdicts: a fact in a file the planner does not read is not evidence, it is a note.
+"""
+import argparse
+import collections
+import datetime
+import io
+import json
+import os
+import sys
+import urllib.request
+
+sys.path.insert(0, "/usr/local/lib/free-llm")
+for _base in (os.path.dirname(os.path.abspath(__file__)), "/etc/litellm"):   # the gateway's modules sit beside a checkout's tools, in /etc/litellm on a host
+    if os.path.isfile(os.path.join(_base, "provider_map.py")):
+        sys.path.insert(0, _base)
+        break
+import tool_probe                                                # noqa: E402
+import provider_map                                              # noqa: E402
+
+CATALOG = tool_probe.gateway_store.store_path("model-catalog")
+BENCH_BIG = tool_probe.BENCH_STORE
+SOURCE = "https://openrouter.ai/api/v1/models"
+SOURCE_NAME = "openrouter /api/v1/models"
+
+# Only the baskets that are actually served by OpenRouter (one account; a store not yet moved to its current name has the old one). The same declaration exists for models we
+# reach through other providers, and matching it across them would be a guess about whether the weights
+# behind `groq|openai/gpt-oss-20b` are the ones behind `openai/gpt-oss-20b` on OpenRouter - a different
+# deployment, a different quantisation, a different tool-call templating. Out of scope here on purpose.
+BASKETS = tuple(sorted(provider_map.names_of("openrouter")))     # the account, under its own name and any former one the registry lists
+
+# Endpoint/pricing variants of one model id. OpenRouter serves `:free` and the paid id from one catalogue
+# entry family, and `model-plan` strips `:free` when it writes a route.
+VARIANT_SUFFIXES = (":free", ":extended", ":nitro", ":online", ":thinking", ":beta", ":floor", ":exacto")
+
+
+def normalise(model_id):
+    text = str(model_id or "").lower().strip()
+    for suffix in VARIANT_SUFFIXES:
+        text = text.replace(suffix, "")
+    return text
+
+
+def fetch(url=SOURCE, timeout=40):
+    """{normalised id: (declares tools, the id it was declared under)} from the public catalogue."""
+    request = urllib.request.Request(url, headers={
+        "User-Agent": "free-llm/1.0 (+https://github.com/free-llm; model routing gateway)"})
+    with urllib.request.urlopen(request, timeout=timeout) as response:
+        payload = json.load(response)
+    rows = payload.get("data") or []
+    if not rows:
+        raise SystemExit("REFUSING: %s returned no models - nothing to import" % url)
+    declared = {}
+    for row in rows:
+        model_id = row.get("id")
+        if not model_id:
+            continue
+        # A model that lists no parameters at all is not a model declaring "no tools" - it is a catalogue
+        # entry with nothing said about it. Only an explicit parameter list counts as a declaration.
+        params = row.get("supported_parameters")
+        if not params:
+            continue
+        declared.setdefault(normalise(model_id), ("tools" in params, model_id))
+    return declared, len(rows)
+
+
+def targets(catalog, store):
+    """Every `provider|model` in the two baskets, from the store and from the catalogue both.
+
+    The store holds rows for routes the gateway has met; the catalogue holds what `model-widen` draws its
+    queue from. A declaration is only useful to the queue if it is filed under the key the queue uses, so
+    both sources are taken.
+    """
+    keys = {key for key in store if key.split("|", 1)[0] in BASKETS}
+    for provider in BASKETS:
+        for item in (catalog.get("models") or {}).get(provider) or []:
+            model_id = str(item.get("id") or "")
+            if model_id:
+                keys.add("%s|%s" % (provider, model_id))
+    return sorted(keys)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument("--dry-run", action="store_true",
+                        help="fetch and report, write nothing")
+    parser.add_argument("--show", type=int, default=0, metavar="N",
+                        help="print N rows that gained a declaration")
+    args = parser.parse_args()
+
+    declared, total = fetch()
+    print("%s: %d models, %d declare tools, %d declare a parameter list without tools"
+          % (SOURCE_NAME, total, sum(1 for yes, _id in declared.values() if yes),
+             sum(1 for yes, _id in declared.values() if not yes)))
+
+    catalog = tool_probe.gateway_store.read_json(CATALOG, {})
+    store = tool_probe.load_store(BENCH_BIG)
+    keys = targets(catalog, store)
+    stamp = tool_probe.stamp()
+
+    plan, misses = {}, []
+    for key in keys:
+        model_id = key.split("|", 1)[1]
+        hit = declared.get(normalise(model_id))
+        if hit is None:
+            misses.append(key)
+            continue
+        plan[key] = hit
+
+    before = collections.Counter()
+    for key in keys:
+        row = store.get(key) or {}
+        before[repr(row.get("tools_declared"))] += 1
+    measured_before = sum(1 for row in store.values()
+                          if isinstance(row, dict) and row.get("tools_ok") is True)
+
+    changed, new_rows = 0, 0
+    for key, (yes, source_id) in plan.items():
+        row = store.get(key) or {}
+        if (row.get("tools_declared") == yes and row.get("tools_declared_id") == source_id
+                and row.get("tools_declared_by") == SOURCE_NAME):
+            continue
+        changed += 1
+        if key not in store:
+            new_rows += 1
+
+    print("in scope: %d routes across %s" % (len(keys), "/".join(BASKETS)))
+    print("  matched in the public catalogue : %d (%d declare tools, %d declare none)"
+          % (len(plan), sum(1 for yes, _ in plan.values() if yes),
+             sum(1 for yes, _ in plan.values() if not yes)))
+    print("  no entry under that id          : %d %s" % (len(misses), misses[:6]))
+    print("  rows whose declaration changes  : %d (of them %d are new rows)" % (changed, new_rows))
+    print("  tools_declared before           : %s" % dict(before))
+    print("  measured tools_ok=true (untouched by this tool): %d" % measured_before)
+
+    if args.dry_run:
+        print("\n--dry-run: nothing written")
+        return 0
+
+    def mutate(current):
+        written = 0
+        for key, (yes, source_id) in plan.items():
+            row = dict(current.get(key) or {})
+            row["tools_declared"] = yes
+            row["tools_declared_by"] = SOURCE_NAME
+            row["tools_declared_id"] = source_id
+            row["tools_declared_when"] = stamp
+            current[key] = row
+            written += 1
+        return written
+
+    written = tool_probe.update_store(mutate, path=BENCH_BIG)
+    after = tool_probe.load_store(BENCH_BIG)
+    measured_after = sum(1 for row in after.values()
+                         if isinstance(row, dict) and row.get("tools_ok") is True)
+    if measured_after != measured_before:
+        raise SystemExit("REFUSING to call this a success: tools_ok=true went %d -> %d, and this tool must"
+                         " never touch a measurement" % (measured_before, measured_after))
+    holding = sum(1 for row in after.values() if isinstance(row, dict) and "tools_declared" in row)
+    print("\nwrote %d declarations into %s (%d rows now carry one), read %s"
+          % (written, BENCH_BIG, holding, datetime.date.today().isoformat()))
+    if args.show:
+        shown = 0
+        for key in sorted(plan):
+            row = after.get(key) or {}
+            print("  %-46s declared=%-5s measured tools_ok=%s"
+                  % (key[:46], row.get("tools_declared"), row.get("tools_ok", "<none>")))
+            shown += 1
+            if shown >= args.show:
+                break
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

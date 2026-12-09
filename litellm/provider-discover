@@ -1,0 +1,721 @@
+#!/usr/bin/env python3
+"""Ask a provider what it serves, and write that into the catalogue. One GET, no completions.
+
+Fourteen providers were described by hand; the list worth having is closer to fifty, and most of the
+difference is an OpenAI-shaped endpoint that will list its own models if asked. So a basket stops being prose
+and becomes an answer:
+
+    provider-discover llm7            what it serves, printed, nothing written
+    provider-discover llm7 --write    the same, written into model-catalog.json as a basket
+    provider-discover --all           every discoverable provider that has a key (or needs none)
+
+Three rules keep it honest:
+
+* **discovery does not enroll.** A discovered model is a candidate. It enters a tier only through
+  `model-plan`, against the same quality floor, the same capacity accounting and the same `agent_unfit` list
+  as everything else. Nothing here decides that a model is good.
+* **only the provider's own claims are recorded** - id, context length, whether it advertises tools, the
+  price if the endpoint states one - and each is marked as claimed rather than measured. What a model
+  actually does is `model-guard`'s business, and it costs tokens to find out.
+* **a provider whose class is not discoverable is left alone**, loudly. Not every door opens, and pretending
+  otherwise writes a basket of guesses.
+"""
+import argparse
+import io
+import json
+import os
+import sys
+import time
+import urllib.error
+import urllib.request
+
+# One identity for every outbound request in this process. `urllib` otherwise announces
+# `Python-urllib/3.x`, which a CDN in front of a provider's API answers with 403 - Cerebras did, with a key
+# that works. Installed as the default opener so helper functions get it too.
+def _install_user_agent():
+    opener = urllib.request.build_opener()
+    opener.addheaders = [("User-Agent", "free-llm/1.0 (+https://github.com/free-llm; model routing gateway)")]
+    urllib.request.install_opener(opener)
+
+
+_install_user_agent()
+
+# The shared modules: `rating_match` (the name matcher), `capability_carry` and `provider_map` (beside the gateway's other files).
+for _base in ("/etc/litellm", "/usr/local/lib/free-llm", os.path.dirname(os.path.abspath(__file__))):
+    if _base not in sys.path:
+        sys.path.insert(0, _base)
+import lane_policy                                              # noqa: E402  (`paid:` may be implied by `lanes:`)
+import provider_map                                            # noqa: E402  (the one reader of the provider registry, the host overlay included)
+import identity                                                # noqa: E402  (what a model costs: the one rule the planner reads too)
+import gateway_store                                            # noqa: E402  (the one door to every JSON store: read, lock, atomic write)
+import catalogue_stamp                                         # noqa: E402  (who each row is and what it costs, written beside it)
+import listing_price                                           # noqa: E402  (what a listing says a model costs, in either of its shapes)
+try:
+    import rating_match                                        # noqa: E402
+except ImportError:                                            # discovery then lists and fills, and rates nothing
+    rating_match = None
+
+REGISTRY = os.environ.get("PROVIDER_REGISTRY", "/etc/litellm/providers-registry.json")
+# How many models to keep from an unauthenticated listing. Featherless answers with 21,920 of them, and a
+# catalogue nobody can read is worse than a short one.
+KEYLESS_CAP = 200
+CATALOGUE = gateway_store.store_path("model-catalog")
+QUALITY_INDEX = gateway_store.store_path("quality-index")
+BENCH_STORE = gateway_store.store_path("bench-big")         # the gateway bench: `tools_ok`, the measured tool verdicts
+ENV_FILE = "/etc/litellm/.env"
+PATIENCE = 45
+
+
+def say(text):
+    print(text)
+    sys.stdout.flush()
+
+
+def env(name):
+    try:
+        for line in io.open(ENV_FILE, encoding="utf-8"):
+            if line.strip().startswith(name + "="):
+                return line.split("=", 1)[1].strip().strip('"')
+    except OSError:
+        pass
+    return os.environ.get(name, "")
+
+
+def registry():
+    data = provider_map.read_registry(REGISTRY)
+    return ({item["id"]: item for item in data.get("providers") or []},
+            data.get("classes") or {})
+
+
+def ask(base, path, key):
+    url = base.rstrip("/") + path
+    request = urllib.request.Request(url)
+    # A CDN in front of an API answers 403 to `Python-urllib/3.x`: Cerebras did, with a key that works.
+    request.add_header("User-Agent", "free-llm/1.0 (+https://github.com/free-llm) python-urllib")
+    request.add_header("Accept", "application/json")
+    if key:
+        request.add_header("Authorization", "Bearer " + key)
+    with urllib.request.urlopen(request, timeout=PATIENCE) as response:
+        return json.load(response)
+
+
+def normalise(payload, provider, spec=None):
+    """Whatever the endpoint answered, into the shape the catalogue uses.
+
+    Which models the payload lists is `listing_price.listed_items` - the one reading of a listing, by the registry's description of the
+    provider's listing where it has one (`provider_map.listing`: OpenAI's `{"data": [{"id": …}]}` and Ollama's `{"models": [{"name": …}]}`
+    without one). Anything else is reported rather than guessed at.
+    """
+    rows = []
+    items = listing_price.listed_items(payload, spec)
+    if items is None:
+        return None
+    for model_id, item in items:
+        row = {"id": model_id, "claimed": True, "provider": provider}
+        if isinstance((spec or {}).get("context"), str) and isinstance(item.get(spec["context"]), (int, float)):
+            row["context"] = int(item[spec["context"]])
+        # The window, under any of the names providers use for it. LLM7 nests it as
+        # `context_window: {tokens: 400000}`, which the flat lookup missed entirely.
+        for source in ("context_length", "max_context_length", "max_model_len", "context"):
+            if isinstance(item.get(source), (int, float)):
+                row["context"] = int(item[source])
+                break
+        else:
+            window = item.get("context_window")
+            if isinstance(window, dict) and isinstance(window.get("tokens"), (int, float)):
+                row["context"] = int(window["tokens"])
+            elif isinstance(window, (int, float)):
+                row["context"] = int(window)
+
+        # What the provider says about the model's own terms. `usage_based_only` is the 402 in one field:
+        # 41 of LLM7's 44 models cannot answer on a free token, and we were enrolling all of them.
+        if item.get("tier"):
+            row["tier"] = str(item["tier"])
+        if item.get("usage_based_only") is not None:
+            row["usage_based_only"] = bool(item["usage_based_only"])
+        availability = item.get("availability")
+        if isinstance(availability, dict) and isinstance(availability.get("recent"), (int, float)):
+            row["availability_recent"] = float(availability["recent"])
+        # Some endpoints nest the useful parts.
+        top = item.get("top_provider") if isinstance(item.get("top_provider"), dict) else {}
+        if "context" not in row and isinstance(top.get("context_length"), (int, float)):
+            row["context"] = int(top["context_length"])
+        # The output limit and the input modalities, where the listing states them (OpenRouter nests both). What it does not state
+        # is filled from the same model elsewhere (`capability_carry`), never guessed here.
+        for source in (item.get("max_completion_tokens"), item.get("max_output_tokens"), top.get("max_completion_tokens")):
+            if isinstance(source, (int, float)) and not isinstance(source, bool) and source > 0:
+                row["max_output"] = int(source)
+                break
+        architecture = item.get("architecture") if isinstance(item.get("architecture"), dict) else {}
+        modes = architecture.get("input_modalities") or item.get("input_modalities")
+        if isinstance(modes, list) and modes:
+            row["input_modalities"] = sorted({str(mode).lower() for mode in modes})
+        pricing = item.get("pricing") if isinstance(item.get("pricing"), dict) else {}
+        if pricing:
+            # Providers disagree about both the field names and the unit: OpenRouter says
+            # `prompt`/`completion` per token, LLM7 says `input`/`output` per 1M tokens. Keep the unit or
+            # the number means nothing.
+            row["price_claimed"] = {key: pricing[key] for key in
+                                    ("prompt", "completion", "input", "output", "unit", "currency")
+                                    if key in pricing}
+        elif isinstance(item.get("pricings"), dict):
+            # The tiered shape (`pricings.prompt` a list of `{value, unit, ...}`): read as USD per 1M tokens, so a zero is a stated zero.
+            pin, pout = listing_price.listing_prices(item)
+            claimed = {key: value for key, value in (("input", pin), ("output", pout)) if value is not None}
+            if claimed:
+                row["price_claimed"] = dict(claimed, unit="USD per 1M tokens")
+            if pin is not None and pout is not None:
+                row["price_in"], row["price_out"] = round(pin, 4), round(pout, 4)
+                row["price_source"] = "the provider's own listing"
+        supported = item.get("supported_parameters")
+        if isinstance(supported, list):
+            row["tools_claimed"] = any("tool" in str(name).lower() for name in supported)
+        elif item.get("tools_calling") is not None:
+            row["tools_claimed"] = bool(item["tools_calling"])
+        elif isinstance(item.get("capabilities"), dict):
+            row["tools_claimed"] = bool(item["capabilities"].get("tools")
+                                        or item["capabilities"].get("function_calling"))
+        rows.append(row)
+    return rows
+
+
+def canonical(model_id):
+    """One spelling for one model, so a rating can be found across providers.
+
+    Providers disagree about dashes, dots and the `-it` / `-instruct` suffix: Cerebras says
+    `qwen-3.8-27b`, our catalogue says `qwen/qwen3.8-27b`, Google says `gemma-4-31b-it`. The canonical form
+    drops the provider prefix, the `:free`-style variant suffix, every non-alphanumeric character and the
+    instruct markers - and nothing else. It either matches or it does not; there is no fuzzy fallback,
+    because a wrong match hands a model somebody else's score.
+    """
+    name = str(model_id or "").split("/")[-1].split(":")[0].lower()
+    for suffix in ("-it", "-instruct", "-inst", "-chat", "-turbo"):
+        if name.endswith(suffix):
+            name = name[: -len(suffix)]
+    return "".join(ch for ch in name if ch.isalnum())
+
+
+def rating_matcher():
+    """The quality index's own name matcher (`rating_match.Matcher`) - the one every identity in the catalogue goes through - or None."""
+    index = gateway_store.read_json(QUALITY_INDEX)
+    try:
+        if not isinstance(index, dict) or not index:
+            raise ValueError("no quality index at %s" % QUALITY_INDEX)
+        return rating_match.Matcher(index)
+    except Exception as error:                                    # noqa: BLE001 - then inherit only
+        say("      (no rating matcher: %s)" % str(error)[:80])
+        return None
+
+
+def carry_over(catalogue):
+    """Fill the capabilities each provider left empty from the same model elsewhere (`capability_carry`) and write what was carried per
+    basket beside the enrichment record (`enriched.<basket>.inherited`). Returns the counts, or None when the matcher or the module is missing."""
+    catalogue_stamp.stamp(catalogue.get("models") or {}, host_policy().get("free_providers"))      # a row this run adds or fills is stamped with the rest
+    matcher = rating_matcher()
+    if matcher is None:
+        return None
+    try:
+        import capability_carry
+    except ImportError as error:
+        say("      (capabilities are not carried across providers: %s)" % str(error)[:80])
+        return None
+    counts = capability_carry.carry(catalogue.get("models") or {}, matcher,
+                                    capability_carry.bench_verdict(gateway_store.read_json(BENCH_STORE, {})))
+    enriched = catalogue.setdefault("enriched", {})
+    for basket in set(counts) | set(enriched):
+        if counts.get(basket):
+            enriched.setdefault(basket, {})["inherited"] = counts[basket]
+        elif isinstance(enriched.get(basket), dict):
+            enriched[basket].pop("inherited", None)
+    total = {}
+    for fields in counts.values():
+        for field, n in fields.items():
+            total[field] = total.get(field, 0) + n
+    if total:
+        say("      carried from the same model under another provider: %s"
+            % ", ".join("%s %d" % item for item in sorted(total.items())))
+    return counts
+
+
+def carry_catalogue():
+    """`--carry`: `carry_over` on the catalogue as it is, written back (a copy of the old one beside it). Exit 1 when it cannot."""
+    outcome = []
+
+    def carry(catalogue):
+        if not catalogue.get("models"):
+            outcome.append("the catalogue could not be read: %s" % CATALOGUE)
+        elif carry_over(catalogue) is None:
+            outcome.append("")
+        else:
+            return catalogue
+        return None
+    gateway_store.update_json(CATALOGUE, carry, {}, backup=".bak-carry")
+    if outcome:
+        if outcome[0]:
+            say(outcome[0])
+        return 1
+    return 0
+
+
+def inherit_quality(rows):
+    """Give a discovered model the quality the ratings index already gave that model elsewhere.
+
+    The same id is the same weights - the assumption the planner's twin-fallback already relies on - so a
+    number the index produced for `gpt-oss-120b` through Groq is the number for `gpt-oss-120b` through
+    Cerebras. It is marked as inherited, with the basket it came from, and nothing **measured** is copied:
+    latency and tool-call rate belong to the route, not to the model.
+    """
+    if not rows:
+        return rows
+    catalogue = gateway_store.read_json(CATALOGUE, {})
+
+    known = {}
+    for basket, items in (catalogue.get("models") or {}).items():
+        if not isinstance(items, list):
+            continue
+        for item in items:
+            if not isinstance(item, dict):
+                continue
+            key = canonical(item.get("id"))
+            if not key or key in known:
+                continue
+            known[key] = (float(item.get("quality") or 0) or None, basket)
+
+    # A discovered row is matched against the quality index itself, through the
+    # matcher `model-catalog` uses. Copying `overall` from an identical id in another basket left 210
+    # BenchLM-rated deployments unrated (zenmux `anthropic/claude-opus-5`, deepinfra
+    # `deepseek-ai/DeepSeek-V4-Pro-0813`, ollama_cloud `deepseek-v4-flash:0731` ...), and carried no
+    # categories, so a tier ranked on `agentic` could not rank them at all. Inheriting stays the fallback.
+    # The window and the other capabilities do not travel here: `carry_over` (below) takes them from the
+    # same model elsewhere, through the same matcher.
+    rated = 0
+    matcher = rating_matcher()
+    if matcher is not None:
+        for row in rows:
+            if row.get("quality"):
+                continue
+            if rating_match.rate(row, matcher):
+                rated += 1
+        if rated:
+            say("      %d of them are rated from the quality index" % rated)
+
+    taken = 0
+    for row in rows:
+        if row.get("quality"):
+            continue
+        hit = known.get(canonical(row.get("id")))
+        if hit and hit[0]:
+            row["quality"], row["quality_inherited_from"] = hit
+            taken += 1
+    if taken:
+        say("      %d of them inherit a rating from the same model under another provider" % taken)
+    return rows
+
+
+# --------------------------------------------------------------------------------------- GitHub Copilot
+# Copilot has no key to ask with: LiteLLM's own `Authenticator`
+# holds the signed-in token and refreshes it, so the listing goes through `copilot_quota.credentials()` and
+# the account's own `/models` endpoint. The plan and what is left of it are `quota-watch`'s (quota-state.json), not
+# recorded here.
+def copilot_module(name="copilot_quota"):
+    """The module `name` (the registry's `adapter.signin.listing`), or None when it is not installed beside this script or in /etc/litellm."""
+    try:
+        import importlib
+        for base in (os.path.dirname(os.path.abspath(__file__)), "/etc/litellm"):
+            if base not in sys.path:
+                sys.path.insert(0, base)
+        return importlib.import_module(name)
+    except Exception:                                             # noqa: BLE001
+        return None
+
+
+def copilot_fetch(quota):
+    """`(payload, api_base)` from the signed-in account's own `/models`."""
+    key, base, headers = quota.credentials()
+    request = urllib.request.Request(base.rstrip("/") + "/models")
+    request.add_header("Accept", "application/json")
+    for name, value in headers.items():
+        request.add_header(name, value)
+    if "Authorization" not in headers:
+        request.add_header("Authorization", "Bearer " + key)
+    with urllib.request.urlopen(request, timeout=PATIENCE) as response:
+        return json.load(response), base
+
+
+def copilot_rows(payload, provider="github_copilot"):
+    """The catalogue rows of what Copilot lists and the orchestrator can use: a chat model that states tool calls, is
+    not switched off for this account (`policy.state: disabled` would answer a policy error) and takes
+    `/chat/completions` (some are `/responses` only). The context is the window the account states; the
+    premium multiplier and the premium flag are `billing`'s, kept because a model that costs three requests a
+    call spends the month three times as fast."""
+    items = payload.get("data") if isinstance(payload, dict) else payload
+    rows = []
+    for item in items if isinstance(items, list) else []:
+        if not isinstance(item, dict) or not item.get("id"):
+            continue
+        caps = item.get("capabilities") if isinstance(item.get("capabilities"), dict) else {}
+        if caps.get("type") != "chat" or not (caps.get("supports") or {}).get("tool_calls"):
+            continue
+        if (item.get("policy") or {}).get("state") == "disabled":
+            continue
+        endpoints = item.get("supported_endpoints")
+        if isinstance(endpoints, list) and endpoints and "/chat/completions" not in endpoints:
+            continue
+        limits = caps.get("limits") if isinstance(caps.get("limits"), dict) else {}
+        context = limits.get("max_context_window_tokens")
+        if not isinstance(context, (int, float)):
+            context = (limits.get("max_prompt_tokens") or 0) + (limits.get("max_output_tokens") or 0)
+        row = {"id": str(item["id"]), "claimed": True, "provider": provider, "tools_claimed": True,
+               "tool_call": True}
+        if context:
+            row["context"] = int(context)
+        billing = item.get("billing") if isinstance(item.get("billing"), dict) else {}
+        if isinstance(billing.get("multiplier"), (int, float)):
+            row["premium_multiplier"] = billing["multiplier"]
+        if billing.get("is_premium") is not None:
+            row["premium"] = bool(billing["is_premium"])
+        if item.get("vendor"):
+            row["vendor"] = str(item["vendor"])
+        if item.get("preview"):
+            row["preview"] = True
+        rows.append(row)
+    return sorted(rows, key=lambda row: row["id"])
+
+
+
+
+def stated_free(row):
+    """True only when the listing states a price for the model and EVERY stated figure is exactly zero. A negative figure is not a zero
+    (a router's variable price is printed `-1`: it spends credit), a figure that is not a number says nothing, and no figure at all
+    says nothing - all of them leave the model's price unknown, which the planner counts as paid."""
+    price = row.get("price_claimed") or {}
+    numbers = [price.get(name) for name in ("prompt", "completion", "input", "output") if price.get(name) not in (None, "")]
+    try:
+        return bool(numbers) and all(float(value) == 0 for value in numbers)
+    except (TypeError, ValueError):
+        return False
+
+
+def host_policy():
+    """The host's policy (`providers.yaml`, normalised), or {} when it cannot be read: then no paid switch is on and no account is free."""
+    try:
+        import yaml
+        return lane_policy.normalise(yaml.safe_load(io.open(gateway_store.POLICY, encoding="utf-8").read()) or {})
+    except Exception:                                             # noqa: BLE001 - assume nothing
+        return {}
+
+
+def paid_is_on(item, pol=None):
+    """Does the policy have paid requests switched on for this provider?"""
+    basket = item.get("allowance") or item["id"]
+    return bool(lane_policy.paid_switches(host_policy() if pol is None else pol).get(basket))
+
+
+def free_account(item, pol=None):
+    """Does a model of this provider cost nothing when nothing priced it? The identity layer's answer (`identity.price_class` of an unpriced row:
+    the owner lists the account in `free_providers` and the registry does not call it metered, or a dollar budget, or a local runtime), so the
+    planner and discovery read one rule. On such an account a listing's price is the list price of the paid tier the same key is not on."""
+    try:
+        who = identity.of_row(provider_map.load().registry, {"provider": item["id"]})
+        free = {str(name) for name in ((host_policy() if pol is None else pol).get("free_providers") or ())}
+        return identity.price_class("", who, {}, free_accounts=free)[0] == identity.FREE
+    except Exception:                                             # noqa: BLE001 - an account that cannot be judged is not a free one
+        return False
+
+
+def reachable_rows(rows, item, paid_on, free=False):
+    """Only what can actually answer: a usage-based or priced model needs paid requests switched on.
+
+    Enrolling what cannot answer is worse than not having the provider: the planner counts it, the guard
+    measures a route that will always 402, and the dashboard shows capacity that does not exist.
+
+    `free`: the account is a free one (`free_account`). Its listing's price is then no gate: measured 2026-09-22, a free-tier key's
+    listing started carrying `pricing` (the paid tier's list price) and 8 of 11 models were dropped as "need paid requests" while three of
+    them answered 200 on that key in the same minute; a `--write` then replaced the basket with the 3 left (two speech models and a 4k one).
+    A row the provider itself marks `usage_based_only: true` is still dropped: that is the 402 in one field, free account or not.
+    """
+    if paid_on:
+        return rows, 0, "paid requests are on, so everything it lists is a candidate"
+    keep, dropped = [], 0
+    for row in rows:
+        if row.get("usage_based_only"):
+            dropped += 1
+            continue
+        price = row.get("price_claimed") or {}
+        # A price above zero with a per-token unit is a paid model whatever else it says.
+        numbers = [price.get(key) for key in ("prompt", "completion", "input", "output")]
+        try:
+            paid = any(float(value) > 0 for value in numbers if value not in (None, ""))
+        except (TypeError, ValueError):
+            paid = False
+        if paid and row.get("usage_based_only") is None and not free:
+            # LLM7 prices its free-tier models too (0.01 per 1M) - the marker that decides is
+            # `usage_based_only`, so a price alone only excludes when there is no marker at all and the account is not a free one.
+            dropped += 1
+            continue
+        keep.append(row)
+    note = ("%d of %d are reachable without paid requests" % (len(keep), len(rows))) if dropped else ""
+    return keep, dropped, note
+
+
+# The fields discovery is allowed to fill in. Everything else in a catalogue row was either measured by us
+# or written by `model-catalog`, and a listing must not overwrite a measurement.
+FILLABLE = ("context", "tools_claimed", "tier", "usage_based_only", "price_claimed",
+            # the price a listing states for the model and what follows from it (`free`: a stated zero), where the row has none yet
+            "price_in", "price_out", "price_source", "free",
+            "availability_recent", "quality", "quality_inherited_from", "context_inherited_from",
+            # a published rating and how it was matched; a claim, not a measurement
+            "categories", "matched_as", "matched_by", "rating_source", "rating_weight", "quality_published",
+            # Copilot's own statements about a model
+            "tool_call", "premium_multiplier", "premium", "vendor", "preview",
+            # the output limit and input modalities the listing states itself (what it leaves out is `capability_carry`'s)
+            "max_output", "input_modalities")
+
+
+def merge_into_basket(basket, rows):
+    """Fill the blanks in an existing basket from a fresh listing. Returns (filled, added, kept).
+
+    Three rules, in order of how much they matter:
+      * a value we measured is never replaced - `tools_ok`, latency and bench results outrank any claim;
+      * a model already in the basket keeps its row and gains only the fields that were empty;
+      * a model the listing does not mention stays. Providers omit models from their own catalogues
+        temporarily, and dropping ours on that basis would lose a working route.
+    """
+    outcome = {}
+
+    def merge(catalogue):
+        if not catalogue:
+            outcome["error"] = "the catalogue could not be read: %s" % CATALOGUE
+            return None
+        existing = (catalogue.get("models") or {}).get(basket) or []
+        by_key = {}
+        for item in existing:
+            if isinstance(item, dict) and item.get("id"):
+                by_key[canonical(item["id"])] = item
+
+        filled, added = 0, 0
+        for row in rows:
+            key = canonical(row.get("id"))
+            target = by_key.get(key)
+            if target is None:
+                existing.append(row)
+                by_key[key] = row
+                added += 1
+                continue
+            for field in FILLABLE:
+                if row.get(field) in (None, "", [], {}):
+                    continue
+                if target.get(field) in (None, "", [], {}):
+                    target[field] = row[field]
+                    filled += 1
+
+        catalogue.setdefault("models", {})[basket] = existing
+        catalogue.setdefault("enriched", {})[basket] = {
+            "at": int(time.time()), "filled": filled, "added": added, "listed": len(rows),
+            "note": "claims from the provider's own listing, filling blanks only; measurements untouched",
+        }
+        carry_over(catalogue)
+        outcome["counts"] = (filled, added, len(existing))
+        return catalogue
+
+    # One locked read-modify-write: a rebuild by `model-catalog` (also a store write) and this merge never lose each other.
+    gateway_store.update_json(CATALOGUE, merge, {}, backup=".bak-merge")
+    if "error" in outcome:
+        return 0, 0, 0, outcome["error"]
+    return outcome["counts"] + ("",)
+
+
+def discover(item, classes, write, write_all=False, merge=False):
+    # An account that is connected by a sign-in (the registry's `adapter.signin`) lists through it when the sign-in names the module that holds
+    # its credentials (`adapter.signin.listing`): no key to ask with (see above). A sign-in with no `listing` is listed as its class says.
+    listing_module = str(provider_map.signin(item).get("listing") or "")
+    copilot = bool(listing_module)
+    quota = copilot_module(listing_module) if copilot else None
+    if copilot and quota is None:
+        return None, "%s.py is not installed beside provider-discover or in /etc/litellm" % listing_module
+    kind = classes.get(item.get("class") or "", {})
+    if not kind and not copilot:
+        return None, "the class `%s` is not in the registry" % item.get("class")
+    # A provider whose class is not discoverable names its models by hand: the registry entry carries a
+    # `models` list, and that list goes through the same steps a listing does (normalise, rate, write).
+    hand = [row for row in item.get("models") or [] if isinstance(row, dict) and row.get("id")]
+    if not kind.get("discoverable") and not hand and not copilot:
+        return None, "class `%s` is not discoverable - its models are named by hand" % item["class"]
+    base = item.get("api_base")
+    if not base and not hand and not copilot:
+        return None, "no api_base in the registry"
+    key = ""
+    keyless = False
+    if hand or copilot:
+        pass
+    elif kind.get("needs_key") and item.get("secret") is not False:
+        for name in item.get("env") or []:
+            key = env(name)
+            if key:
+                break
+        if not key:
+            # Ask anyway: eleven providers we hold no key for answer their models path unauthenticated,
+            # and that answer is what the panel needs before anybody creates a key. The rows are marked
+            # and capped below; nothing here enables anything.
+            keyless = True
+
+    path = kind.get("models_path") or "/models"
+    # A provider whose listing does not sit beside its chat endpoint names it in the registry (`adapter.catalog.url`, the same
+    # field measured_rating reads): a subscription served under `/openai/v1` lists its models at `/v1/models`, and asking
+    # `<api_base>/models` there answered 404, so its catalogue came from a third-party table only.
+    listing = str((((item.get("adapter") or {}).get("catalog") or {}).get("url") or ""))
+    if listing and not hand and not copilot:
+        base, path = listing, ""
+    if hand:
+        # Named tool-capable in the provider's own listing; whether one earns a lane is the tool-call probe's
+        # decision, not this list's. Context travels, so `min_context` sees it before any rating does.
+        payload = {"data": [{"id": row["id"], "context_length": row.get("context"), "tools_calling": True}
+                            for row in hand]}
+        base, path = "the registry", " models list"
+    else:
+        try:
+            if copilot:
+                payload, base = copilot_fetch(quota)
+            else:
+                payload = ask(base, path, key)
+        except urllib.error.HTTPError as error:
+            return None, "HTTP %s from %s%s" % (error.code, base, path)
+        except Exception as error:                                # noqa: BLE001 - the failure is the answer
+            return None, str(error)[:110]
+
+    if copilot:
+        rows = copilot_rows(payload, item.get("allowance") or item["id"])
+    else:
+        rows = normalise(payload, item["id"], provider_map.listing(item["id"]))
+    rows = inherit_quality(rows)
+
+    if keyless:
+        # An unauthenticated listing is a catalogue, not a measurement: say so on every row, and keep the
+        # list to a size a human can read. Featherless offers 21,920 models; the first few hundred is
+        # already more than the planner will ever consider.
+        dropped = max(0, len(rows) - KEYLESS_CAP)
+        rows = rows[:KEYLESS_CAP]
+        for row in rows:
+            row["keyless"] = True
+        note = ("listed %d model(s) without a key - unauthenticated, so nothing is enabled by it%s"
+                % (len(rows), (" (%d more were dropped)" % dropped) if dropped else ""))
+        print("   %-16s %s" % (item.get("id"), note))
+
+    # Say whether a model is free, rather than leaving the planner to guess from a price. LLM7 prints
+    # 0.01 per 1M tokens next to models that answer on a free token, and a planner that reads the price
+    # concludes "paid provider with paid requests off" and drops the whole basket - which is exactly what
+    # happened: three models, every check passed, no route.
+    # A model's `free` comes from what the provider states about THAT model - a price of zero - never from the
+    # provider as a whole. A row with no stated price carries no `free`; the planner then asks the account (`free_providers`,
+    # the allowance kind a refusal named) and treats it as paid otherwise.
+    for row in rows:
+        if stated_free(row):
+            row.setdefault("free", True)
+
+    if not write_all:
+        pol = host_policy()
+        rows, dropped, note = reachable_rows(rows, item, paid_is_on(item, pol), free_account(item, pol))
+        if dropped:
+            # Name the tiers too: at LLM7 two of the five `turbo` models need a balance, and a reader
+            # who only sees a count will assume the tier decides access. It does not.
+            tiers = sorted({str(row.get("tier")) for row in rows if row.get("tier")})
+            say("  %-14s %d of its models need paid requests - not enrolled (%s)%s"
+                % (item["id"], dropped, note,
+                   ("; reachable tiers: " + ", ".join(tiers)) if tiers else ""))
+        if not rows:
+            return None, ("every model it lists needs paid requests; switch them on for this provider "
+                          "or leave it out")
+    if rows is None:
+        return None, "the answer is not a model list (%s)" % str(payload)[:80]
+    if not rows:
+        return None, "the endpoint lists no models"
+
+    with_context = len([row for row in rows if row.get("context")])
+    with_tools = len([row for row in rows if row.get("tools_claimed")])
+    say("  %-14s %3d models, %d state a context length, %d claim tools"
+        % (item["id"], len(rows), with_context, with_tools))
+    shown = len(rows) if copilot else 5          # a short, account-specific list is read whole
+    for row in rows[:shown]:
+        say("      %-46s %-8s %s" % (row["id"][:46],
+                                     ("%dk ctx" % (row["context"] // 1000)) if row.get("context") else "",
+                                     ("x%s premium" % row["premium_multiplier"])
+                                     if row.get("premium_multiplier") is not None else ""))
+    if len(rows) > shown:
+        say("      … and %d more" % (len(rows) - shown))
+
+    if not write and not merge:
+        return rows, None
+
+    basket = item.get("allowance") or item["id"]
+
+    if merge:
+        filled, added, total, error = merge_into_basket(basket, rows)
+        if error:
+            return None, error
+        say("      merged into `%s`: %d blank field(s) filled, %d model(s) added, %d in the basket"
+            % (basket, filled, added, total))
+        return rows, None
+    unreadable = []
+
+    def file_basket(catalogue):
+        if not catalogue:
+            unreadable.append(True)
+            return None
+        catalogue.setdefault("models", {})[basket] = rows
+        catalogue.setdefault("discovered", {})[basket] = {
+            "at": int(time.time()), "from": base.rstrip("/") + path, "count": len(rows),
+            "note": "claimed by the provider, not measured; a tier is still earned through model-plan",
+        }
+        carry_over(catalogue)
+        return catalogue
+    gateway_store.update_json(CATALOGUE, file_basket, {}, backup=".bak-discover")
+    if unreadable:
+        return None, "the catalogue could not be read: %s" % CATALOGUE
+    say("      written into the catalogue as basket `%s`" % basket)
+    return rows, None
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument("provider", nargs="?", help="which one; omit with --all")
+    parser.add_argument("--all", action="store_true", help="every discoverable provider that can be asked")
+    parser.add_argument("--write", action="store_true", help="write the basket into the catalogue")
+    parser.add_argument("--merge", action="store_true",
+                        help="fill the blanks in the existing basket instead of replacing it")
+    parser.add_argument("--include-paid", dest="every", action="store_true",
+                        help="write every model it lists, including the ones that need paid requests")
+    parser.add_argument("--carry", action="store_true",
+                        help="no network: only carry capabilities across the providers already in the catalogue, and write it")
+    args = parser.parse_args()
+    if args.carry:
+        return carry_catalogue()
+
+    try:
+        known, classes = registry()
+    except Exception as error:                                    # noqa: BLE001
+        say("the registry could not be read: %s" % str(error)[:120])
+        return 1
+
+    if args.all:
+        targets = [item for item in known.values()
+                   if (classes.get(item.get("class") or "", {}) or {}).get("discoverable")
+                   or item.get("models") or item.get("discover")]
+    elif args.provider in known:
+        targets = [known[args.provider]]
+    else:
+        say("no provider `%s`. Known: %s" % (args.provider, ", ".join(sorted(known))))
+        return 1
+
+    failures = 0
+    for item in sorted(targets, key=lambda row: row["id"]):
+        rows, error = discover(item, classes, args.write, args.every, args.merge)
+        if error:
+            say("  %-14s -- %s" % (item["id"], error))
+            failures += 1
+    if args.all:
+        say("  %d of %d answered" % (len(targets) - failures, len(targets)))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

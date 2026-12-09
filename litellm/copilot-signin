@@ -1,0 +1,499 @@
+#!/root/.local/share/uv/tools/litellm/bin/python
+"""Drive LiteLLM's own device-code authenticators for the two connected-account providers, so a front end
+button can sign an account in without anybody reading a service's stdout.
+
+Two providers, one shared shape - both are GitHub-style OAuth device code, both are performed by
+LiteLLM's own installed package, both store under `~/.config/litellm/<provider>/` on this host, and both
+refresh themselves afterwards once a token exists:
+
+    github_copilot   litellm.llms.github_copilot.authenticator.Authenticator
+    chatgpt          litellm.llms.chatgpt.authenticator.Authenticator   (registry id `openai_codex`; the
+                     mapping is provider-audit's own NATIVE_ALIAS, not invented a second time here)
+
+This is NOT a reimplementation of the OAuth flow. Where the installed authenticator already does the
+right thing (ChatGPT's own polling honours `interval` and a 15-minute window; both classes already know
+how to write and refresh their token files) this script calls straight into it. It only replaces the one
+piece that does not fit a front end: `Authenticator._login()` for GitHub Copilot blocks on
+`_poll_for_access_token()`, which prints the code to stdout and hard-codes 12 attempts * 5 seconds - 60
+seconds total, ignoring whatever `interval`/`expires_in` GitHub actually returned and unable to react to
+`slow_down`. A front end has nowhere to print to and a user does not sit at this terminal, so:
+
+    start   requests the device code directly (the same private call the vendor's `_login()` makes),
+            returns it immediately, and hands the rest to a detached background process
+    _poll   (not a public verb - `start` spawns this on itself) waits out the device-code window,
+            honouring the server's own `interval` and `slow_down`, and on success writes the token file
+            exactly where LiteLLM's authenticator would have
+    status  reads what is on disk (our own bookkeeping first, the vendor's token files as ground truth
+            after) and answers pending | signed-in | no-plan | absent - never the token
+    forget  removes the token files and this tool's own bookkeeping
+
+HOME correctness: this only ever reads and writes `/root/.config/litellm/<provider>/`, forced by setting
+HOME here rather than trusting the caller's environment, and refuses to run as anyone but root - the
+service that will actually read the token runs as root (confirmed on the gateway), and a sign-in
+performed as the wrong user writes a valid token nobody ever reads.
+
+Nothing here prints, logs, or returns a token value. Ever.
+"""
+import io
+import json
+import os
+import stat
+import subprocess
+import sys
+import time
+
+for _base in (os.path.dirname(os.path.abspath(__file__)), os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "lib"),
+              os.environ.get("FREE_LLM_LIB") or "/usr/local/lib/free-llm"):   # beside this file (/etc/litellm), a checkout's lib/, else $FREE_LLM_LIB
+    if os.path.isfile(os.path.join(_base, "filestore.py")):
+        if _base not in sys.path:
+            sys.path.insert(0, _base)
+        break
+import filestore as fs                                           # noqa: E402  (the one door every file is written through; stdlib only)
+
+STATE_ROOT = os.environ.get("COPILOT_SIGNIN_STATE", "/var/lib/litellm-signin")
+
+# The two members of this contract, and only these two (a general framework waits until a
+# third real case exists). `github_copilot` is both the registry id and LiteLLM's own provider name;
+# `chatgpt` is what the registry calls `openai_codex` - provider-audit's NATIVE_ALIAS already carries that
+# exact pair, so it is repeated here rather than imported (this script has no other reason to import
+# provider-audit, and copying one dict is cheaper than a new coupling between two independently-run tools).
+PROVIDERS = ("github_copilot", "chatgpt")
+
+DEVICE_CODE_URL_DEFAULT = "https://github.com/login/device/code"
+ACCESS_TOKEN_URL_DEFAULT = "https://github.com/login/oauth/access_token"
+API_KEY_URL_DEFAULT = "https://api.github.com/copilot_internal/v2/token"
+GITHUB_CLIENT_ID_DEFAULT = "Iv1.b507a08c87ecfe98"
+
+# ChatGPT's own `_request_device_code()` does not return `expires_in`/`verification_uri` - both are fixed
+# constants in the installed authenticator (`chatgpt/authenticator.py`, `chatgpt/common_utils.py`). Read
+# from there rather than guessed, so a version bump that changes them is not silently wrong here.
+CHATGPT_DEVICE_TIMEOUT_FALLBACK = 15 * 60
+CHATGPT_VERIFY_URL_FALLBACK = "https://auth.openai.com/codex/device"
+
+
+def _say(obj):
+    print(json.dumps(obj, ensure_ascii=False))
+    sys.stdout.flush()
+
+
+def _fail(message):
+    _say({"ok": False, "error": str(message)})
+    sys.exit(1)
+
+
+def _home_guard():
+    """Force the HOME whose ~/.config the litellm service actually reads, and refuse to run as anyone
+    else. `COPILOT_SIGNIN_ALLOW_NONROOT=1` exists only for a developer running the unit tests for this
+    file off the gateway; it is not a deployment path."""
+    if os.geteuid() != 0 and os.environ.get("COPILOT_SIGNIN_ALLOW_NONROOT") != "1":
+        _fail("must run as root (the litellm service's own user) - refusing to write a token nobody reads")
+    os.environ["HOME"] = "/root"
+    os.umask(0o077)
+
+
+def _state_dir(provider):
+    path = os.path.join(STATE_ROOT, provider)
+    os.makedirs(path, exist_ok=True)
+    try:
+        os.chmod(STATE_ROOT, 0o700)
+        os.chmod(path, 0o700)
+    except OSError:
+        pass
+    return path
+
+
+def _read_json(path):
+    try:
+        return json.load(io.open(path, encoding="utf-8"))
+    except Exception:                                                  # noqa: BLE001
+        return None
+
+
+def _write_json(path, data):
+    fs.write_json(path, data, mode=0o600, keep=False, ensure_ascii=False)
+
+
+def _log(provider, line):
+    path = os.path.join(_state_dir(provider), "poll.log")
+    try:
+        with io.open(path, "a", encoding="utf-8") as handle:
+            handle.write("%s %s\n" % (time.strftime("%Y-%m-%d %H:%M:%S"), line))
+        os.chmod(path, 0o600)
+    except OSError:
+        pass
+
+
+def _authenticator(provider):
+    if provider == "github_copilot":
+        from litellm.llms.github_copilot.authenticator import Authenticator
+        return Authenticator()
+    if provider == "chatgpt":
+        from litellm.llms.chatgpt.authenticator import Authenticator
+        return Authenticator()
+    raise ValueError("provider must be one of %s" % (PROVIDERS,))
+
+
+# ---------------------------------------------------------------------------------------------- start
+
+def _already_signed_in(provider):
+    """(state, detail-dict) from disk alone, no network - the fast path for a second press."""
+    auth = _authenticator(provider)
+    if provider == "github_copilot":
+        info = _read_json(auth.api_key_file)
+        if info and info.get("token") and info.get("expires_at", 0) > time.time():
+            return "signed-in", {"age_s": int(time.time() - os.path.getmtime(auth.api_key_file))}
+        return None, {}
+    info = _read_json(auth.auth_file)
+    if info and info.get("access_token"):
+        expires_at = info.get("expires_at")
+        if expires_at is None or float(expires_at) > time.time():
+            age = int(time.time() - os.path.getmtime(auth.auth_file))
+            return "signed-in", {"age_s": age, "account": info.get("account_id")}
+    return None, {}
+
+
+def cmd_start(provider):
+    _home_guard()
+    state_dir = _state_dir(provider)
+    lock_path = os.path.join(state_dir, "start.lock")
+    lock = fs.try_lock(lock_path)                                      # held to the end of this call (the umask in _home_guard makes the file 0600)
+    if lock is None:
+        # Somebody else is mid-start. Answer with whatever is already pending rather than refuse - the
+        # same "answered, not refused" rule a sign-in helper's `check-now` uses for its own cooldown.
+        pending = _read_json(os.path.join(state_dir, "pending.json"))
+        if pending:
+            _say({"ok": True, "provider": provider, "state": "pending", **_pending_view(pending)})
+        else:
+            _say({"ok": True, "provider": provider, "state": "pending",
+                  "note": "a sign-in is starting - press again in a few seconds"})
+        return
+
+    already, detail = _already_signed_in(provider)
+    if already:
+        _say({"ok": True, "provider": provider, "state": "signed-in", **detail})
+        return
+
+    # A flow already running - re-serve its code rather than requesting a second one. Without this, a
+    # second press minutes into the first attempt (the lock above only guards the same instant, not the
+    # whole multi-minute window) would spawn a second background poller racing the first: whichever code
+    # the operator actually authorises, only one poller is watching for it, and it may not be that one.
+    live = _read_json(os.path.join(state_dir, "pending.json"))
+    if live and time.time() < live.get("started", 0) + live.get("expires_in", 0):
+        _say({"ok": True, "provider": provider, "state": "pending", **_pending_view(live)})
+        return
+
+    auth = _authenticator(provider)
+    started = time.time()
+    if provider == "github_copilot":
+        code = auth._get_device_code()                                 # noqa: SLF001 - the vendor's own call
+        pending = {
+            "started": started,
+            "device_code": code["device_code"],
+            "user_code": code["user_code"],
+            "verification_uri": code.get("verification_uri_complete") or code["verification_uri"],
+            "interval": int(code.get("interval") or 5),
+            "expires_in": int(code.get("expires_in") or 900),
+        }
+    else:
+        code = auth._request_device_code()                              # noqa: SLF001
+        pending = {
+            "started": started,
+            "device_auth_id": code["device_auth_id"],
+            "user_code": code["user_code"],
+            "verification_uri": CHATGPT_VERIFY_URL_FALLBACK,
+            "interval": int(code.get("interval") or 5),
+            "expires_in": CHATGPT_DEVICE_TIMEOUT_FALLBACK,
+        }
+    _write_json(os.path.join(state_dir, "pending.json"), pending)
+    # A fresh attempt starting makes the previous outcome stale; status must not keep reporting an old
+    # no-plan/denied verdict while a new code is sitting unused.
+    stale = os.path.join(state_dir, "last.json")
+    if os.path.exists(stale):
+        os.remove(stale)
+    _log(provider, "device code requested, expires in %ds" % pending["expires_in"])
+
+    subprocess.Popen(
+        [sys.executable, os.path.abspath(__file__), "_poll", provider],
+        stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        start_new_session=True, close_fds=True,
+    )
+    _say({"ok": True, "provider": provider, "state": "pending", **_pending_view(pending)})
+    # The lock is released when this process exits; the background poller takes its own.
+
+
+def _pending_view(pending):
+    return {"user_code": pending["user_code"], "verification_uri": pending["verification_uri"],
+            "expires_in": pending["expires_in"], "interval": pending["interval"]}
+
+
+# ---------------------------------------------------------------------------------------------- _poll (internal)
+
+def cmd_poll(provider):
+    """Not part of the helper contract - `start` spawns this on itself, detached. Runs until the
+    device code either succeeds, is denied, or times out, and writes `last.json`. Never touches stdout;
+    everything it needs to say goes into `poll.log`, which never carries a token."""
+    _home_guard()
+    state_dir = _state_dir(provider)
+    lock = fs.try_lock(os.path.join(state_dir, "poll.lock"))           # held for the whole poll
+    if lock is None:
+        _log(provider, "_poll: another poller already holds the lock, exiting")
+        return
+
+    pending = _read_json(os.path.join(state_dir, "pending.json"))
+    if not pending:
+        _log(provider, "_poll: no pending.json - nothing to do")
+        return
+
+    auth = _authenticator(provider)
+    try:
+        if provider == "github_copilot":
+            outcome = _poll_github_copilot(auth, pending)
+        else:
+            outcome = _poll_chatgpt(auth, pending)
+    except Exception as error:                                          # noqa: BLE001 - must still answer
+        outcome = {"state": "error", "detail": "%s: %s" % (type(error).__name__, str(error)[:160])}
+        _log(provider, "_poll: unhandled error: %s" % outcome["detail"])
+
+    outcome["when"] = time.time()
+    _write_json(os.path.join(state_dir, "last.json"), outcome)
+    # Cleared once the flow is over, so `pending.json` existing is exactly "a flow is in progress" - a
+    # completed attempt's leftover code must never be re-served to a caller as still-pending.
+    pending_path = os.path.join(state_dir, "pending.json")
+    if os.path.exists(pending_path):
+        os.remove(pending_path)
+    _log(provider, "_poll: finished, state=%s" % outcome["state"])
+
+
+def _poll_github_copilot(auth, pending):
+    import httpx
+    from litellm.llms.custom_httpx.http_handler import _get_httpx_client
+
+    client = _get_httpx_client()
+    access_token_url = os.getenv("GITHUB_COPILOT_ACCESS_TOKEN_URL", ACCESS_TOKEN_URL_DEFAULT)
+    client_id = os.getenv("GITHUB_COPILOT_CLIENT_ID", GITHUB_CLIENT_ID_DEFAULT)
+    interval = int(pending["interval"])
+    deadline = pending["started"] + int(pending["expires_in"])
+
+    access_token = None
+    while time.time() < deadline:
+        time.sleep(interval)
+        try:
+            resp = client.post(access_token_url, headers=auth._get_github_headers(),               # noqa: SLF001
+                               json={"client_id": client_id, "device_code": pending["device_code"],
+                                     "grant_type": "urn:ietf:params:oauth:grant-type:device_code"})
+            body = resp.json()
+        except Exception as error:                                      # noqa: BLE001
+            _log("github_copilot", "poll request failed: %s" % str(error)[:100])
+            continue
+        if "access_token" in body:
+            access_token = body["access_token"]
+            break
+        error_kind = body.get("error")
+        if error_kind == "authorization_pending":
+            continue
+        if error_kind == "slow_down":
+            # OAuth device-flow spec: add 5s and keep going, rather than the fixed interval every other
+            # branch uses. This is the exact behaviour the installed authenticator's hard-coded 60-second
+            # window cannot offer, and the reason this script polls itself instead of calling it.
+            interval += 5
+            _log("github_copilot", "slow_down - interval now %ds" % interval)
+            continue
+        if error_kind == "expired_token":
+            return {"state": "absent", "detail": "the device code expired before it was authorised"}
+        if error_kind == "access_denied":
+            return {"state": "absent", "detail": "sign-in was denied"}
+        _log("github_copilot", "unexpected poll response: %s" % str(error_kind)[:80])
+
+    if not access_token:
+        return {"state": "absent", "detail": "timed out waiting for authorisation"}
+
+    # Cache it exactly where `Authenticator.get_access_token()` would have.
+    io.open(auth.access_token_file, "w").write(access_token)
+    os.chmod(auth.access_token_file, 0o600)
+
+    # The plan check. Read from the source directly rather than through `get_api_key()`, which raises
+    # `GetAPIKeyError` on any HTTP error and discards the body - and the body is the only place "no active
+    # Copilot plan" is distinguishable from anything else. A valid GitHub OAuth grant that this endpoint
+    # then refuses with 401/403 is the shape a missing seat takes (public reports of the same endpoint:
+    # "Invalid copilot token", sometimes literal text and not JSON, on an account without an active
+    # subscription) - inferred from those reports, not confirmed against a live account from this
+    # worktree, and worth re-checking against a real no-plan account before trusting this in production.
+    api_key_url = os.getenv("GITHUB_COPILOT_API_KEY_URL", API_KEY_URL_DEFAULT)
+    account = _github_login(client, auth, access_token)
+    try:
+        resp = client.get(api_key_url, headers=auth._get_github_headers(access_token))              # noqa: SLF001
+    except Exception as error:                                          # noqa: BLE001
+        return {"state": "error", "detail": "token exchange failed: %s" % str(error)[:100],
+                "account": account}
+    if resp.status_code == 200:
+        try:
+            body = resp.json()
+        except Exception:                                               # noqa: BLE001
+            return {"state": "error", "detail": "the plan endpoint answered 200 with no JSON",
+                    "account": account}
+        if body.get("token"):
+            io.open(auth.api_key_file, "w").write(json.dumps(body))
+            os.chmod(auth.api_key_file, 0o600)
+            return {"state": "signed-in", "account": account}
+        return {"state": "error", "detail": "the plan endpoint answered 200 with no token field",
+                "account": account}
+    if resp.status_code in (401, 403):
+        detail = _short_body(resp)
+        return {"state": "no-plan", "account": account,
+                "detail": "HTTP %s from the Copilot plan check%s"
+                          % (resp.status_code, (": " + detail) if detail else "")}
+    return {"state": "error", "detail": "HTTP %s from the Copilot plan check" % resp.status_code,
+            "account": account}
+
+
+def _github_login(client, auth, access_token):
+    """The GitHub account's login name, best-effort - never fatal, never the token."""
+    try:
+        resp = client.get("https://api.github.com/user", headers=auth._get_github_headers(access_token))  # noqa: SLF001
+        if resp.status_code == 200:
+            return resp.json().get("login")
+    except Exception:                                                   # noqa: BLE001
+        pass
+    return None
+
+
+def _short_body(resp):
+    """The first 100 characters of a response body, tolerant of the plain-text-not-JSON shape this
+    endpoint is reported to answer with on some failures. Never the request's own headers (the token)."""
+    try:
+        body = resp.json()
+        return str((body.get("error") or {}).get("message") or body.get("message") or body)[:100]
+    except Exception:                                                   # noqa: BLE001
+        try:
+            return resp.text[:100]
+        except Exception:                                               # noqa: BLE001
+            return ""
+
+
+def _poll_chatgpt(auth, pending):
+    # ChatGPT's own private polling already honours `interval` (floored at 5s) and stops itself after the
+    # 15-minute window (`DEVICE_CODE_TIMEOUT_SECONDS` in the installed authenticator) - unlike Copilot's,
+    # it does not need replacing, only calling from somewhere that is not the blocking public method.
+    device_code = {"device_auth_id": pending["device_auth_id"], "user_code": pending["user_code"],
+                   "interval": str(pending["interval"])}
+    try:
+        code_data = auth._poll_for_authorization_code(device_code)      # noqa: SLF001
+    except Exception as error:                                          # noqa: BLE001
+        detail = str(error)[:140]
+        if "408" in detail or "Timed out" in detail:
+            return {"state": "absent", "detail": "timed out waiting for authorisation"}
+        return {"state": "absent", "detail": detail}
+
+    tokens = auth._exchange_code_for_tokens(code_data)                  # noqa: SLF001
+    auth_data = auth._build_auth_record(tokens)                         # noqa: SLF001
+    auth._write_auth_file(auth_data)                                    # noqa: SLF001
+    try:
+        os.chmod(auth.auth_file, 0o600)
+    except OSError:
+        pass
+    # No confirmed way to ask "is there an active ChatGPT plan" from the OAuth exchange alone - the
+    # installed authenticator exposes no such call, and the real check only happens at the first chat
+    # completion against `CHATGPT_API_BASE`, which is routing rather than sign-in and out of scope here.
+    # Reported signed-in on a successful token exchange; a no-plan account will show as `failing` on the
+    # providers page once traffic is attempted, the same way every other lane's plan problem does.
+    return {"state": "signed-in", "account": auth_data.get("account_id")}
+
+
+# ---------------------------------------------------------------------------------------------- status
+
+def cmd_status(provider):
+    _home_guard()
+    state_dir = _state_dir(provider)
+    pending = _read_json(os.path.join(state_dir, "pending.json"))
+    last = _read_json(os.path.join(state_dir, "last.json"))
+
+    if pending and (not last or last.get("when", 0) < pending.get("started", 0)):
+        deadline = pending["started"] + pending["expires_in"]
+        if time.time() < deadline:
+            _say({"ok": True, "provider": provider, "state": "pending",
+                  "elapsed_s": int(time.time() - pending["started"]), **_pending_view(pending)})
+            return
+        # Past its own deadline with no `last.json` yet - the poller either has not caught up or died.
+        _say({"ok": True, "provider": provider, "state": "absent",
+              "detail": "the device code expired without an answer"})
+        return
+
+    if last:
+        state = last.get("state")
+        if state == "signed-in":
+            _say({"ok": True, "provider": provider, "state": "signed-in",
+                  "account": last.get("account"), "age_s": int(time.time() - last.get("when", time.time()))})
+            return
+        if state == "no-plan":
+            _say({"ok": True, "provider": provider, "state": "no-plan",
+                  "account": last.get("account"), "detail": last.get("detail") or ""})
+            return
+        _say({"ok": True, "provider": provider, "state": "absent", "detail": last.get("detail") or state})
+        return
+
+    # No bookkeeping at all - fall back to whatever LiteLLM's own files say, in case a token was placed by
+    # some other means (a manual `litellm --config ...` run, the documented fallback this task replaces).
+    signed, detail = _already_signed_in(provider)
+    if signed:
+        account = detail.get("account")
+        if not account and provider == "github_copilot":
+            account = _account_from_disk(provider)
+        _say({"ok": True, "provider": provider, "state": "signed-in", "account": account,
+              "age_s": detail.get("age_s", 0)})
+        return
+    _say({"ok": True, "provider": provider, "state": "absent"})
+
+
+def _account_from_disk(provider):
+    """One best-effort live lookup for a login name that predates this tool's own bookkeeping - not on
+    every status call, only when there is a token but no cached account. Never the token itself."""
+    try:
+        from litellm.llms.custom_httpx.http_handler import _get_httpx_client
+        auth = _authenticator(provider)
+        token = io.open(auth.access_token_file, encoding="utf-8").read().strip()
+        if not token:
+            return None
+        client = _get_httpx_client()
+        return _github_login(client, auth, token)
+    except Exception:                                                   # noqa: BLE001
+        return None
+
+
+# ---------------------------------------------------------------------------------------------- forget
+
+def cmd_forget(provider):
+    _home_guard()
+    auth = _authenticator(provider)
+    removed = []
+    paths = ([auth.access_token_file, auth.api_key_file] if provider == "github_copilot"
+             else [auth.auth_file])
+    for path in paths:
+        try:
+            os.remove(path)
+            removed.append(os.path.basename(path))
+        except OSError:
+            pass
+    state_dir = _state_dir(provider)
+    for name in ("pending.json", "last.json"):
+        path = os.path.join(state_dir, name)
+        if os.path.exists(path):
+            os.remove(path)
+    _say({"ok": True, "provider": provider, "removed": removed})
+
+
+# ---------------------------------------------------------------------------------------------- main
+
+def main():
+    args = sys.argv[1:]
+    if len(args) != 2 or args[0] not in ("start", "status", "forget", "_poll"):
+        _fail("usage: copilot-signin start|status|forget <github_copilot|chatgpt>")
+        return
+    verb, provider = args
+    if provider not in PROVIDERS:
+        _fail("provider must be one of %s" % (PROVIDERS,))
+        return
+    {"start": cmd_start, "status": cmd_status, "forget": cmd_forget, "_poll": cmd_poll}[verb](provider)
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,640 @@
+#!/usr/bin/env python3
+"""Ask every provider what it offers, rank it, and say what our policy allows.
+
+`oh-model-audit` answers "what changed since last time"; this answers "what could we route to, and how good
+is it". The difference matters when picking models for a tier: the audit knows 556 model ids exist, but not
+which of them are worth a rung, affordable, or even large enough for one step of agent work (~22k tokens of
+input, so anything under ~25k context is unusable no matter how clever).
+
+Three inputs are merged:
+
+  provider catalogs   live, from each provider's own API — ids, context, price
+  quality index       /etc/litellm/quality-index.json, built by quality-index-build from BenchLM, EvalPlus
+                      and LMArena, matched to our ids through OpenRouter's listing (rating_match)
+  our own bench       /etc/litellm/bench.json, written by oh-model-bench: 0-4 on checkable tasks + latency
+
+and one policy decides what may be used at all:
+
+  /etc/litellm/providers.yaml   which services are enabled, whether paid is allowed, minimum context
+
+Output: /etc/litellm/model-catalog.json for tooling, and a readable ranking on stdout. Nothing is changed —
+`model-plan` is what turns this into config.
+"""
+import argparse
+import json
+import os
+import re
+import subprocess
+import sys
+import time
+import urllib.error
+import urllib.request
+
+# One identity for every outbound request in this process. `urllib` otherwise announces
+# `Python-urllib/3.x`, which a CDN in front of a provider's API answers with 403 - Cerebras did, with a key
+# that works. Installed as the default opener so helper functions get it too.
+def _install_user_agent():
+    opener = urllib.request.build_opener()
+    opener.addheaders = [("User-Agent", "free-llm/1.0 (+https://github.com/free-llm; model routing gateway)")]
+    urllib.request.install_opener(opener)
+
+
+_install_user_agent()
+
+# The one name matcher, shared with quality-index-build and provider-discover
+sys.path.insert(0, "/usr/local/lib/free-llm")
+import listing_price                                               # noqa: E402  (what a listing holds and costs; shared with provider-discover)
+from listing_price import per_million                              # noqa: E402
+for _base in (os.path.dirname(os.path.abspath(__file__)), "/etc/litellm"):
+    if os.path.isfile(os.path.join(_base, "lane_policy.py")):
+        sys.path.insert(0, _base)
+        break
+import rating_match                                               # noqa: E402  (the one name matcher; in the gateway's modules directory, found by the loop above)
+import lane_policy                                                # noqa: E402  (`paid:` may be implied by `lanes:`)
+import provider_map                                               # noqa: E402  (which headers an endpoint requires: `serving_headers`)
+import gateway_store                                               # noqa: E402  (the one door to every JSON store: read, lock, atomic write)
+import catalogue_stamp                                           # noqa: E402  (who each row is and what it costs, written beside it)
+# The gateway's env-file reader (`lib/env.py`): the one place a key or an address is read from `.env`.
+for _lib in (os.environ.get("FREE_LLM_LIB"), os.path.join(os.path.dirname(os.path.abspath(__file__)), "lib"),
+             "/usr/local/lib/free-llm"):
+    if _lib and os.path.isfile(os.path.join(_lib, "env.py")):
+        sys.path.append(_lib)
+        break
+import env                                                         # noqa: E402
+import filestore as fs                                              # noqa: E402  (gateway_store has put it on the path: the one door every file is written through)
+
+ENV ="/etc/litellm/.env"
+POLICY = os.environ.get("LITELLM_POLICY", "/etc/litellm/providers.yaml")
+QUALITY = gateway_store.store_path("quality-index")
+BENCH = gateway_store.store_path("bench")
+OUT = gateway_store.store_path("model-catalog")
+
+# The one answer to "where is Ollama" is `env.local_base` (lib/env.py): the env file first - the panel's "set endpoint" writes it - then the
+# process environment, then the registry's `api_base`, then the loopback address Ollama listens on by default. `OLLAMA_API_BASE` is
+# LiteLLM's own name, accepted as an alias. Asked when needed (a run that never probes the local runtime reads nothing).
+OLLAMA_ENV_FILE = "/etc/litellm/.env"
+OLLAMA_REGISTRY = provider_map.registry_path()          # the registry file every tool reads (`PROVIDER_REGISTRY`, else /etc/litellm on a gateway)
+OLLAMA_DEFAULT = "http://127.0.0.1:11434"
+OLLAMA_NAMES = ("OLLAMA_BASE_URL", "OLLAMA_API_BASE")
+
+
+DEFAULT_POLICY = {
+    "enabled": ["google", "mistral", "nim", "ollama", "openrouter"],
+    "paid": {},                          # no account is paid: a priced model is left out
+    "min_context": 25000,
+}
+
+
+PROBE_FILE = gateway_store.store_path("probe")
+PROBE_MAX_AGE = 14 * 24 * 3600           # a stale measurement is not a measurement
+
+
+def _probe_store():
+    """Probe results by `provider|id`, read once. Absent file means nothing has been measured yet."""
+    if not hasattr(_probe_store, "cache"):
+        _probe_store.cache = gateway_store.read_json(PROBE_FILE, {}) or {}
+    return _probe_store.cache
+
+
+def _probe_for(provider, model_id):
+    """What we know about this model's speed: measured, too slow, or not served at all."""
+    entry = _probe_store().get("%s|%s" % (provider, model_id))
+    if not isinstance(entry, dict):
+        return {}
+    stamp = entry.get("ts")
+    if stamp:
+        try:
+            if (time.time() - float(stamp)) > PROBE_MAX_AGE:
+                return {}
+        except (TypeError, ValueError):
+            pass
+    error = str(entry.get("error") or "")
+    return {
+        "ok": bool(entry.get("ok")),
+        "latency": entry.get("latency"),
+        "slow": bool(entry.get("slow")),
+        "missing": ("404" in error) or ("not found" in error.lower()),
+        "when": entry.get("when"),
+    }
+
+
+def key(name):
+    """A provider key out of the proxy's env file, without importing it into this process's environment."""
+    try:
+        out = subprocess.check_output(
+            ["bash", "-c", "grep -m1 -E '^%s=' %s | cut -d= -f2- | tr -d '\"'" % (name, ENV)])
+        return out.decode().strip()
+    except subprocess.CalledProcessError:
+        return ""
+
+
+def get(url, headers=()):
+    # Groq sits behind Cloudflare, which answers 403 (error 1010) to a request with no User-Agent.
+    # That looked like an auth failure for weeks, and the whole provider was missing from the catalog.
+    head = {"User-Agent": "model-catalog/1.0", "Accept": "application/json"}
+    head.update(dict(headers))
+    req = urllib.request.Request(url, headers=head)
+    try:
+        with urllib.request.urlopen(req, timeout=60) as resp:
+            return json.loads(resp.read().decode())
+    except (urllib.error.HTTPError, urllib.error.URLError, ValueError, TimeoutError) as e:
+        return {"__error__": str(e)[:120]}
+
+
+def rec(provider, mid, context=0, price_in=None, price_out=None, free=None):
+    """One catalogue row. There is no default price and no default `free`: a price the provider did not state is None (unknown), and
+    `free` is True only for a stated price of zero (or where the caller knows it), False for a stated price above zero, and None
+    when nothing was stated. The planner treats None as paid unless the ACCOUNT's allowance kind says free (`model-plan`'s
+    `settled_free`) - a model is never free just because nobody gave it a price."""
+    if free is None and price_in is not None and price_out is not None:
+        free = not (price_in or price_out)
+    return {"provider": provider, "id": mid, "context": int(context or 0),
+            "price_in": None if price_in is None else round(float(price_in), 4),
+            "price_out": None if price_out is None else round(float(price_out), 4),
+            "free": None if free is None else bool(free)}
+
+
+# ---------------------------------------------------------------- providers
+
+def ollama():
+    base = env.local_base(OLLAMA_NAMES, OLLAMA_ENV_FILE,
+                          provider_map.registry_api_base("ollama", OLLAMA_REGISTRY) or OLLAMA_DEFAULT)
+    sys.stderr.write("ollama: tags read from %s\n" % base)
+    d = get(base + "/api/tags")
+    if "__error__" in d:
+        return d
+    out = []
+    for m in (d.get("models") or []):
+        name = m.get("name") or ""
+        if not name:
+            continue
+        ctx = 0
+        # /api/show knows the context length; the tag list does not
+        try:
+            req = urllib.request.Request(base + "/api/show",
+                                         data=json.dumps({"name": name}).encode(),
+                                         headers={"Content-Type": "application/json"})
+            with urllib.request.urlopen(req, timeout=20) as resp:
+                info = (json.loads(resp.read().decode()) or {}).get("model_info") or {}
+            for k, v in info.items():
+                if k.endswith("context_length") and isinstance(v, int):
+                    ctx = v
+                    break
+        except Exception:
+            pass
+        out.append(rec("ollama", name, ctx))
+    return out
+
+
+def catalog_spec(basket):
+    """`(registry entry, adapter.catalog)` of the account `basket` names, else `({}, {})`.
+
+    A provider whose entry carries `adapter.catalog` is listed by `registry_listing` from what the entry says, not by a function
+    written for it: `url` (its model listing), `auth` (`bearer`: the entry's first key), `free_marker` (the vendor's own
+    naming for a free model, a suffix of the id), `models_dev` (the provider's key in models.dev, the table of the prices it
+    publishes - the listing itself carries none). Plans of one vendor with different billing are separate entries (a metered one
+    with free models, a subscription): each is read from its own listing and priced on its own terms."""
+    try:
+        entries = (provider_map.read_registry(OLLAMA_REGISTRY) or {}).get("providers") or []
+    except (OSError, ValueError):
+        return {}, {}
+    for entry in entries:
+        if (entry.get("allowance") or entry.get("id")) == basket:
+            spec = (entry.get("adapter") or {}).get("catalog")
+            return entry, (spec if isinstance(spec, dict) else {})
+    return {}, {}
+
+
+def registry_listing(basket):
+    """The models an account lists, read as its registry entry describes the listing (`provider_map.listing`: where, with which key, how the
+    payload reads - `listing_price.listed_items`); no provider has a parser of its own here. A price the listing prints (`pricing.prompt` /
+    `.completion`, USD a token as text, or tiers) is the provider's own figure, and a model it prices above zero is priced whatever the account is;
+    a stated zero is free. Without one the row has no price yet (`apply_external` may find the provider's table; unknown is treated as paid). A
+    flat plan's rows are `included`: prepaid by the subscription, which is not the same as free (2026-10-05, owner). A model named with the
+    vendor's free marker is free."""
+    entry, _spec = catalog_spec(basket)
+    spec = provider_map.listing(entry) if entry else None
+    registry = provider_map.read_registry(OLLAMA_REGISTRY) if spec is not None else None      # the registry this tool reads (the same file on a gateway)
+    if spec is None:
+        return {"__error__": "no catalog in the registry"}
+    request = provider_map.listing_request(entry, key((entry.get("env") or [""])[0]))
+    if request is None:
+        return {"__error__": "no key"}
+    d = get(*request)
+    if "__error__" in d:
+        return d
+    items = listing_price.listed_items(d, spec)
+    if items is None:
+        return {"__error__": "the listing is no list of models"}
+    flat = ((entry.get("adapter") or {}).get("quota") or {}).get("billing") == "flat"
+    out = []
+    for mid, m in items:
+        pin, pout = listing_price.listing_prices(m) if spec.get("prices", True) else (None, None)      # `prices: false`: a price not this account's
+        stated = pin is not None and pout is not None
+        row = rec(basket, mid, listing_price.listed_context(m, spec), pin if stated else None, pout if stated else None)
+        if stated:
+            row["price_source"] = "the provider's own listing"
+        if flat:
+            row["included"] = True
+        klass, source = provider_map.row_price_class(dict(row, provider=entry.get("allowance") or entry.get("id")), registry)
+        if klass == provider_map.FREE and source in ("marker", "tag"):         # the vendor's own word in the id: its free marker, a free band's tag
+            row["free"], row["price_source"] = True, "the vendor's free marker" if source == "marker" else "a free band's tag"
+        out.append(row)
+    return out
+
+
+PROVIDERS = {"ollama": ollama}       # a local runtime: its tags, then each model's own context (`/api/show`); every other account is the registry's
+
+
+def carry_discovered(catalog, previous):
+    """Keep the baskets `provider-discover` filed in the catalogue this run does not list itself (a provider with no listing function
+    here: its models are found by discovery and merged in). Rewriting the file from the listers alone used to drop them, and a plan
+    written from that catalogue lost them from every lane until `provider-discover --all --merge` ran again - so no caller can leave a
+    previously present provider out by forgetting the second command. Mutates `catalog`; returns the `discovered` and `enriched`
+    records to keep.
+
+    Both records count: `--write` files a basket under `discovered`, `--merge` (what the timers run) under `enriched` only. Reading
+    `discovered` alone kept two of eleven discovered baskets (measured on 104, 2026-10-05: cloudflare, cohere, llm7 and sambanova
+    left every lane after one plain `model-catalog`)."""
+    previous = previous or {}
+    records, merged = previous.get("discovered") or {}, previous.get("enriched") or {}
+    old_models = previous.get("models") or {}
+    kept, enriched = {}, {}
+    for basket in sorted(set(records) | set(merged)):
+        if basket in catalog:
+            continue                                   # listed afresh this run: the fresh rows stand
+        if isinstance(old_models.get(basket), list) and old_models[basket]:
+            catalog[basket] = old_models[basket]
+            if basket in records:
+                kept[basket] = records[basket]
+            if basket in merged:
+                enriched[basket] = merged[basket]
+    return kept, enriched
+
+
+def registry_listings():
+    """`{basket: lister}` for every account the registry describes a listing for (`provider_map.listed_accounts`): a provider added with a
+    listing description needs no function here."""
+    try:
+        entries = (provider_map.read_registry(OLLAMA_REGISTRY) or {}).get("providers") or []
+    except (OSError, ValueError):
+        return {}
+    return {basket: (lambda b=basket: registry_listing(b)) for basket in provider_map.listed_accounts(entries)}
+
+
+# ---------------------------------------------------------------- scoring
+
+CACHE_DIR = "/etc/litellm/cache"
+MODELS_DEV = "https://models.dev/api.json"
+LITELLM_PRICES = ("https://raw.githubusercontent.com/BerriAI/litellm/main/"
+                  "model_prices_and_context_window.json")
+
+
+def cached_json(url, name, max_age=86400):
+    """Fetch once a day. Both catalogs are megabytes and neither changes hourly."""
+    path = os.path.join(CACHE_DIR, name)
+    try:
+        age = time.time() - os.path.getmtime(path)
+        if age < max_age:
+            with open(path, encoding="utf-8") as fh:
+                return json.load(fh)
+    except Exception:
+        pass
+    d = get(url)
+    if isinstance(d, dict) and "__error__" in d:
+        try:                                    # stale beats nothing when the network is down
+            with open(path, encoding="utf-8") as fh:
+                return json.load(fh)
+        except Exception:
+            return {}
+    try:
+        fs.write_json(path, d)
+    except Exception:
+        pass
+    return d
+
+
+def external_index():
+    """(by_norm, by_exact) records merged from models.dev and the LiteLLM price list."""
+    by_norm, by_exact = {}, {}
+    md = cached_json(MODELS_DEV, "models.dev.json")
+    for prov, pdata in (md or {}).items():
+        for mid, m in ((pdata or {}).get("models") or {}).items():
+            limit = m.get("limit") or {}
+            cost = m.get("cost") or {}
+            r = {"context": limit.get("context") or 0,
+                 "max_output": limit.get("output") or 0,
+                 "price_in": cost.get("input"),
+                 "price_out": cost.get("output"),
+                 "tool_call": m.get("tool_call"),
+                 "reasoning": m.get("reasoning"),
+                 "released": m.get("release_date"),
+                 "source": "models.dev"}
+            by_exact["%s/%s" % (prov, mid)] = r
+            by_norm.setdefault(normalise(mid), r)
+
+    lp = cached_json(LITELLM_PRICES, "litellm-prices.json")
+    for mid, m in (lp or {}).items():
+        if not isinstance(m, dict):
+            continue
+        r = {"context": m.get("max_input_tokens") or 0,
+             "max_output": m.get("max_output_tokens") or 0,
+             "price_in": per_million(m.get("input_cost_per_token")),     # absent is unknown, not zero
+             "price_out": per_million(m.get("output_cost_per_token")),
+             "tool_call": m.get("supports_function_calling"),
+             "rpm": m.get("rpm"),
+             "deprecated": m.get("deprecation_date"),
+             "source": "litellm"}
+        key_exact = mid
+        by_exact.setdefault(key_exact, r)
+        norm = normalise(mid)
+        prev = by_norm.get(norm)
+        if not prev:
+            by_norm[norm] = r
+        else:                                    # keep what models.dev said, fill only the gaps
+            for k, v in r.items():
+                if prev.get(k) in (None, 0, "") and v not in (None, 0, ""):
+                    prev[k] = v
+    return by_norm, by_exact
+
+
+def apply_external(catalog):
+    """Fill context, price, tool-calling and rpm from the open catalogs. Returns what was filled."""
+    by_norm, by_exact = external_index()
+    if not by_norm:
+        return {}
+    stats = {"context": 0, "tool_call": 0, "price": 0, "rpm": 0}
+    for prov, items in catalog.items():
+        entry, spec = catalog_spec(prov)
+        flat = ((entry.get("adapter") or {}).get("quota") or {}).get("billing") == "flat"
+        for it in items:
+            bare = provider_map.without_free_tag(it["id"])
+            # The provider's own published price table, where its registry entry names one (`adapter.catalog.models_dev`): a price
+            # there - zero included - is the provider's, and prices the row. Any other source below can only say "priced".
+            own = by_exact.get("%s/%s" % (spec["models_dev"], it["id"])) if spec.get("models_dev") else None
+            if own and own.get("price_in") is not None and it.get("price_in") is None:
+                price_in, price_out = round(own["price_in"], 4), round(own.get("price_out") or 0, 4)
+                it["price_in"], it["price_out"], it["price_source"] = price_in, price_out, "models.dev (the provider's table)"
+                it["free"] = not (price_in or price_out)    # free is the provider's stated zero, on a plan as anywhere
+                if flat:                                    # the plan costs nothing per call; the purse is spent at the published price
+                    it["purse_in"], it["purse_out"] = price_in, price_out
+                stats["price"] += 1
+            elif flat and own is None:
+                it["purse_unknown"] = True                  # no published price: the purse is spent at an unknown rate, not at none
+            ext = (own or by_exact.get("%s/%s" % (prov, bare))
+                   or by_exact.get(bare) or by_norm.get(normalise(bare)) or {})
+            if not ext:
+                continue
+            if not it["context"] and ext.get("context"):
+                it["context"] = ext["context"]
+                stats["context"] += 1
+            if it.get("tool_call") is None and ext.get("tool_call") is not None:
+                it["tool_call"] = ext["tool_call"]
+                stats["tool_call"] += 1
+            if it["free"] is False and not it.get("price_in") and ext.get("price_in"):
+                # a model the provider calls priced but gave no figure for: another listing's figure for the same name fills it
+                # (a price found elsewhere is never evidence that a model with NO stated price here is free, or priced)
+                it["price_in"] = round(ext["price_in"], 4)
+                it["price_out"] = round(ext.get("price_out") or 0, 4)
+                it["price_source"] = "another provider's price for the same model"
+                stats["price"] += 1
+            if ext.get("rpm") and not it.get("rpm"):
+                it["rpm"] = ext["rpm"]
+                stats["rpm"] += 1
+            for extra in ("max_output", "released", "deprecated", "reasoning"):
+                if ext.get(extra) is not None and it.get(extra) is None:
+                    it[extra] = ext[extra]
+    return stats
+
+
+def policy():
+    try:
+        import yaml
+        with open(POLICY, encoding="utf-8") as fh:
+            p = lane_policy.normalise(yaml.safe_load(fh) or {})
+    except Exception:
+        return dict(DEFAULT_POLICY), False
+    merged = dict(DEFAULT_POLICY)
+    merged.update(p)
+    return merged, True
+
+
+def normalise(mid):
+    """Model ids differ per provider for the same model; compare on the distinctive part."""
+    s = provider_map.without_free_tag(mid).lower()                  # a free band's tag is registry data (`provider_map.free_tags`)
+    s = s.split("/")[-1]
+    s = re.sub(r"-latest$|-instruct$|-it$", "", s)
+    s = re.sub(r"[^a-z0-9.]+", "-", s)
+    return s.strip("-")
+
+
+def alias_map():
+    """alias -> provider model id, from the live config: the bench measures aliases, not ids."""
+    try:
+        import yaml
+        with open("/etc/litellm/config.yaml", encoding="utf-8") as fh:
+            cfg = yaml.safe_load(fh) or {}
+    except Exception:
+        return {}
+    out = {}
+    for entry in (cfg.get("model_list") or []):
+        alias = entry.get("model_name")
+        model = ((entry.get("litellm_params") or {}).get("model") or "")
+        if alias and model:
+            out.setdefault(alias, model.split("/", 1)[-1] if "/" in model else model)
+    return out
+
+
+def resolve_bench(bench):
+    """Rewrite alias-keyed bench results onto the model ids those aliases point at."""
+    amap = alias_map()
+    out = dict(bench)
+    for alias, data in bench.items():
+        target = amap.get(alias)
+        if target:
+            out.setdefault(normalise(target), dict(data, via=alias))
+    return out
+
+
+def _matcher(quality):
+    """One `rating_match.Matcher` per index per run: it indexes ~1,500 names and every basket asks it."""
+    cache = getattr(_matcher, "cache", None)
+    if cache is None or cache[0] is not quality:
+        _matcher.cache = cache = (quality, rating_match.Matcher(quality))
+    return cache[1]
+
+
+def enrich(items, quality, bench, provider_name=""):
+    """Attach the quality index and our own bench score to every model we can match.
+
+    The name matching lives in `rating_match`, shared with `provider-discover`.
+    The prefix fallback that was here gave `gemini-3.5-flash-lite` the score of `gemini-3.5-flash` when
+    the tail was a qualifier; the matcher never crosses one, marks every match `exact` or `family`, and
+    discounts a family match (another snapshot of the same line) by 0.85 on the row itself.
+    """
+    matcher = _matcher(quality)
+    for it in items:
+        norm = normalise(it["id"])
+        it["quality"] = None
+        it["categories"] = {}
+        # whatever happens here, the bench lookup below still runs — it used to be skipped by a
+        # `continue`, which cost the plan its own data
+        rating_match.rate(it, matcher)
+        # a score measured against this very model at this very provider beats anything alias-derived
+        b = (bench.get("%s|%s" % (provider_name, it["id"]))
+             or bench.get(it["id"]) or bench.get(norm) or {})
+        it["bench"] = b.get("score")
+        # how many tasks that score is out of: the set grew from four to seven, and a ratio computed
+        # against a hardcoded four produced "bench 175%" and a rating above 100
+        it["checked"] = b.get("checked")
+        # a bench run times four tasks; that total is not the latency of one step, so it keeps its own name
+        it["bench_latency"] = b.get("latency")
+        # One step's latency comes from the prober, not from the bench: a probe with a slow verdict is
+        # evidence about speed, and the planner cannot weigh what the catalog does not carry.
+        probe = _probe_for(it.get("provider"), it.get("id"))
+        it["latency"] = probe.get("latency") if probe.get("ok") else None
+        it["probe_slow"] = bool(probe.get("slow"))
+        it["probe_missing"] = probe.get("missing", False)
+        it["probe_when"] = probe.get("when")
+    return items
+
+
+def rank_key(it):
+    """Best first: measured beats claimed, claimed beats unknown, cheap breaks ties."""
+    return (-(it.get("bench") if it.get("bench") is not None else -1),
+            -(it.get("quality") or 0),
+            it.get("price_in") or 0,
+            it["id"])
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    ap.add_argument("--all", action="store_true", help="show the services the policy disables too")
+    ap.add_argument("--provider", help="one service only")
+    ap.add_argument("--top", type=int, default=12, help="how many models per service to show")
+    ap.add_argument("--json", action="store_true", help="JSON on stdout only")
+    args = ap.parse_args()
+
+    pol, have_policy = policy()
+    quality = gateway_store.read_json(QUALITY, {})
+    bench = resolve_bench(gateway_store.read_json(BENCH, {}))
+    enabled = set(pol.get("enabled") or []) | lane_policy.paid_accounts(pol)
+
+    listers = dict(PROVIDERS, **registry_listings())
+    wanted = [args.provider] if args.provider else list(listers)
+    catalog, errors = {}, {}
+    for name in wanted:
+        fn = listers.get(name)
+        if not fn:
+            errors[name] = "unknown service"
+            continue
+        if not args.all and not args.provider and name not in enabled:
+            continue
+        got = fn()
+        if isinstance(got, dict) and "__error__" in got:
+            errors[name] = got["__error__"]
+            continue
+        catalog[name] = enrich(got, quality, bench, provider_name=name)
+
+    # What one provider leaves out and another states about the same model (context, output limit, modalities, tool
+    # calling) is filled by `provider-discover`'s last step (`capability_carry`), through the quality index's matcher.
+    ext_stats = apply_external(catalog)
+
+    rerated = {}
+
+    def build(previous):
+        listed = set(catalog)
+        discovered, enriched = carry_discovered(catalog, previous)
+        # a basket carried from the last catalogue was rated when it was filed: rate it again with today's index and matcher
+        for basket in sorted(set(catalog) - listed):
+            rerated[basket] = rating_match.rerate(catalog[basket], _matcher(quality))
+        catalogue_stamp.stamp(catalog, pol.get("free_providers"))
+        built = {"policy": pol, "errors": errors,
+                 "counts": {k: len(v) for k, v in catalog.items()},
+                 "models": catalog}
+        if discovered:
+            built["discovered"] = discovered
+        if enriched:
+            built["enriched"] = enriched
+        return built
+
+    # a narrowed run is a look, not a snapshot: writing it would leave the planner with one service
+    if args.provider:
+        payload = build(gateway_store.read_json(OUT, {}))
+        print("(--provider: showing %s only, the shared catalogue is left alone)\n" % args.provider)
+    else:
+        # One locked read-modify-write through the store: what `provider-discover` merged in since this run began is carried by
+        # `carry_discovered` from the file as it is NOW, and a half-written catalogue never reaches a reader (the planner
+        # builds every tier from it; the store's `default=str` removes a date from YAML, which killed a plain dump mid-write).
+        built = []
+        try:
+            gateway_store.update_json(OUT, lambda current: built.append(build(current)) or built[0], {})
+        except Exception as e:                                          # noqa: BLE001
+            print("  [!!] could not write %s: %s — the previous catalogue is intact" % (OUT, e),
+                  file=sys.stderr)
+        payload = built[0] if built else build(gateway_store.read_json(OUT, {}))
+
+    if args.json:
+        print(json.dumps(payload, ensure_ascii=False, indent=1))
+        return 0
+
+    if not have_policy:
+        print("No policy at %s — using the default: %s\n" % (POLICY, ", ".join(pol["enabled"])))
+    print("Policy: enabled %s | paid: %s | minimum context %d" % (
+        ", ".join(sorted(enabled)) or "nothing",
+        ", ".join(sorted(lane_policy.paid_accounts(pol))) or "nothing",
+        pol.get("min_context", 0)))
+    print()
+
+    small = 0
+    allowed_local = set(pol.get("local_models") or [])
+    for name in sorted(catalog):
+        items = catalog[name]
+        if name == "ollama" and allowed_local:
+            skipped = [i for i in items if i["id"] not in allowed_local]
+            items = [i for i in items if i["id"] in allowed_local]
+            if skipped:
+                print("   (not selected in model-setup: %s)" % ", ".join(i["id"] for i in skipped))
+        usable = [i for i in items if not i.get("context") or i["context"] >= pol.get("min_context", 0)]
+        small += len(items) - len(usable)
+        mark = "" if name in enabled else "  (disabled by the policy)"
+        print("== %s — %d models, %d of them usable by context%s" % (name, len(items), len(usable), mark))
+        for it in sorted(usable, key=rank_key)[:args.top]:
+            q = "%2d" % it["quality"] if it.get("quality") is not None else " ?"
+            b = "%d/4" % it["bench"] if it.get("bench") is not None else "  —"   # a carried discovery row has no bench
+            price = ("free" if it.get("free") else "included in the plan" if it.get("included") and it.get("price_in") is None
+                     else "no price stated" if it.get("price_in") is None
+                     else "$%.2f/$%.2f per 1M" % (it["price_in"], it["price_out"] or 0))
+            tools = {True: "yes", False: "NO ", None: " ? "}[it.get("tool_call")]
+            print("   quality %s  bench %s  tools %s  %-46s %8s  %s" % (
+                q, b, tools, it["id"][:46],
+                (str(it["context"] // 1000) + "k") if it.get("context") else "?", price))
+        print()
+
+    if any(any(v) for v in rerated.values()):
+        print("Rated again with today's index (carried baskets): %s" % "; ".join(
+            "%s +%d rated, %d moved a point or more, %d lost" % ((b,) + v) for b, v in sorted(rerated.items()) if any(v)))
+    if ext_stats:
+        print("From the open catalogues (models.dev, LiteLLM): context for %d, tool calling for %d, "
+              "prices for %d, a request limit for %d models." % (
+                  ext_stats.get("context", 0), ext_stats.get("tool_call", 0),
+                  ext_stats.get("price", 0), ext_stats.get("rpm", 0)))
+    notools = sum(1 for items in catalog.values() for i in items if i.get("tool_call") is False)
+    if notools:
+        print("Without tool calling: %d models — unusable for an agent step." % notools)
+    if small:
+        print("Rejected on context (<%dk): %d models — one agent step is ~22k input tokens." % (
+            pol.get("min_context", 0) // 1000, small))
+    for name, err in errors.items():
+        print("  [!!] %-16s %s" % (name, err))
+    if not quality:
+        print("  [i] no %s — the \"quality\" column is empty" % QUALITY)
+    if not bench:
+        print("  [i] no %s — run oh-model-bench so our benchmark appears" % BENCH)
+    if not args.provider:
+        print("\nWrote: %s" % OUT)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

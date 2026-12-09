@@ -1,0 +1,89 @@
+# The smallest routing that works: four tiers, each with a fallback on a different provider.
+#
+# A full install derives all of this from measurements: `model-plan` builds every lane's chain from the catalogue and the evidence.
+# This file is the hand-written starting point — enough to run, small enough to read. Delete the
+# entries whose keys you do not have; a missing key makes the deployment fail on use, not on startup.
+#
+# The tier names matter: clients and skills ask for `plan`, `code`, `review`, `reasoning`,
+# never for a model. That indirection is what lets a model disappear without breaking anything.
+
+model_list:
+
+  # plan — the thinking tier. Few calls, worth the strongest model you can reach.
+  - model_name: plan
+    litellm_params:
+      model: gemini/gemini-3.5-flash
+      api_key: os.environ/GEMINI_API_KEY
+      timeout: 120
+  - model_name: plan-fb1
+    litellm_params:
+      model: nvidia_nim/nvidia/nemotron-3-nano-omni-30b-a3b-reasoning
+      api_key: os.environ/NVIDIA_NIM_API_KEY
+      timeout: 120
+
+  # code — edits files and calls tools all day. Volume matters more than brilliance here.
+  - model_name: code
+    litellm_params:
+      model: nvidia_nim/nvidia/nemotron-3-nano-omni-30b-a3b-reasoning
+      api_key: os.environ/NVIDIA_NIM_API_KEY
+      timeout: 120
+  - model_name: code-fb1
+    litellm_params:
+      model: mistral/mistral-medium-latest
+      api_key: os.environ/MISTRAL_API_KEY
+      timeout: 120
+
+  # review — judges the work. One call, so quality over speed.
+  - model_name: review
+    litellm_params:
+      model: gemini/gemini-3.5-flash
+      api_key: os.environ/GEMINI_API_KEY
+      timeout: 120
+  - model_name: review-fb1
+    litellm_params:
+      model: openrouter/minimax/minimax-m3:free
+      api_key: os.environ/OPENROUTER_API_KEY
+      timeout: 120
+
+  # reasoning — the agent loop: many steps, each a tool call. Judge it on agentic ability.
+  - model_name: reasoning
+    litellm_params:
+      model: nvidia_nim/minimaxai/minimax-m3
+      api_key: os.environ/NVIDIA_NIM_API_KEY
+      timeout: 120
+  - model_name: reasoning-fb1
+    litellm_params:
+      model: openrouter/minimax/minimax-m3:free
+      api_key: os.environ/OPENROUTER_API_KEY
+      timeout: 120
+
+router_settings:
+  # Two links in a row never share a provider — that is the whole point of a fallback.
+  fallbacks:
+    - plan: [plan-fb1]
+    - code: [code-fb1]
+    - review: [review-fb1]
+    - reasoning: [reasoning-fb1]
+
+  # Refuse a deployment whose context window cannot hold the request instead of failing mid-call.
+  enable_pre_call_checks: true
+
+  # A rate limit means "not now" and the route is fine; an internal error means it is not.
+  allowed_fails_policy:
+    RateLimitErrorAllowedFails: 100
+    InternalServerErrorAllowedFails: 2
+    TimeoutErrorAllowedFails: 3
+    AuthenticationErrorAllowedFails: 0
+
+  # A cold third-party model can hang for minutes. If nothing started in half a minute it will not.
+  cooldown_time: 45
+  num_retries: 2
+
+litellm_settings:
+  # Providers disagree about which parameters they accept; drop the unsupported ones rather than
+  # failing the call.
+  drop_params: true
+  modify_params: true
+
+general_settings:
+  master_key: os.environ/LITELLM_MASTER_KEY

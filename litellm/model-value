@@ -1,0 +1,110 @@
+#!/usr/bin/env python3
+"""Rank models by what a smart-but-slow model actually costs: seconds per solved task.
+
+Weighing "intelligence" against "speed" has no answer in the abstract — the two are in different units. It has an
+answer in ours, because `oh-model-bench` runs the same four checkable tasks against every model and records both
+the score and the total time. Divide one by the other and the units become comparable: **seconds per task the model
+got right**. A model twice as slow but twice as reliable comes out level, which is exactly the trade the ratio is
+supposed to express.
+
+Two numbers per row, deliberately not merged into one:
+
+  s/task     — measured: bench latency divided by tasks solved. Empty when the model has never been benched.
+  smarts     — the agentic score from the quality index, for the part the bench is too small to see: whether the
+               model can hold a twenty-step task together at all.
+
+They answer different questions. The ratio says how long you wait per unit of work done on small tasks; the
+agentic score predicts how many steps the whole job will take. A report only: the planner judges speed on real traffic
+(`modelplan.ordering.read_p95` against a lane's bound), not on these four tasks.
+
+Usage:
+  model-value              every benched model, best ratio first
+"""
+import argparse
+import json
+import os
+import sys
+
+for _base in (os.path.dirname(os.path.abspath(__file__)), "/usr/local/lib/free-llm", "/etc/litellm"):
+    if os.path.isfile(os.path.join(_base, "gateway_store.py")):
+        sys.path.insert(0, _base)
+        break
+import gateway_store                                               # noqa: E402  (the one reader of every JSON store)
+
+BENCH = "bench"                    # store names: `gateway_store` knows where they live
+CATALOG = "model-catalog"
+INDEX = "quality-index"
+
+
+def load(where, default):
+    return gateway_store.read_json(where, default)
+
+
+def normalise(name):
+    """Quality-index keys are lowercase and stripped of separators."""
+    return "".join(c for c in name.lower() if c.isalnum() or c == ".")
+
+
+def agentic_of(index, model_id):
+    tail = normalise(model_id.split("/")[-1])
+    if tail in index:
+        entry = index[tail]
+        return entry.get("agentic"), entry.get("overall")
+    for key, entry in index.items():
+        if key in tail or tail in key:
+            return entry.get("agentic"), entry.get("overall")
+    return None, None
+
+
+def main():
+    argparse.ArgumentParser(description="Rank benched models by seconds per solved task.").parse_args()
+
+    bench = load(BENCH, {})
+    index = load(INDEX, {})
+    catalog = load(CATALOG, {})
+
+    rows = []
+    for key, entry in bench.items():
+        if not isinstance(entry, dict) or "|" not in key:
+            continue                                         # tier-level rows, not models
+        score = entry.get("score")
+        latency = entry.get("latency")
+        checked = entry.get("checked") or 4
+        if not score or not latency:
+            continue
+        provider, model_id = key.split("|", 1)
+        per_solved = (latency / 1000.0) / score
+        agentic, overall = agentic_of(index, model_id)
+        rows.append({
+            "model": model_id, "provider": provider, "per_solved": per_solved,
+            "score": score, "checked": checked, "agentic": agentic, "overall": overall,
+            "when": entry.get("when", ""),
+        })
+
+    rows.sort(key=lambda r: r["per_solved"])
+
+    print("%-42s %-10s %9s %8s %7s %7s %s" % ("model", "service", "s/task", "score", "smarts", "overall", "when"))
+    for r in rows:
+        print("%-42s %-10s %8.1f %5d/%-2d %7s %7s %s"
+              % (r["model"][:42], r["provider"], r["per_solved"], r["score"], r["checked"],
+                 r["agentic"] if r["agentic"] else "—", r["overall"] if r["overall"] else "—",
+                 r["when"][:10]))
+
+    benched = {"%s|%s" % (r["provider"], r["model"]) for r in rows}
+    missing = []
+    for provider, models in (catalog.get("models") or {}).items():
+        for m in models if isinstance(models, list) else []:
+            key = "%s|%s" % (provider, m.get("id"))
+            cats = m.get("categories") or {}
+            agentic = cats.get("agentic") if isinstance(cats, dict) else None
+            if key not in benched and (agentic or 0) >= 55 and m.get("tool_call"):
+                missing.append((agentic, key))
+    if missing:
+        print()
+        print("smart (55+) and never seen by the bench — these are the ones worth measuring:")
+        for agentic, key in sorted(missing, reverse=True)[:10]:
+            print("   smarts %-5s %s" % (agentic, key))
+
+
+if __name__ == "__main__":
+    main()

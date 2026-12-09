@@ -1,0 +1,10 @@
+[Unit]
+Description=Hourly: measure new free models that have no public rating
+
+[Timer]
+OnCalendar=hourly
+Persistent=true
+RandomizedDelaySec=300
+
+[Install]
+WantedBy=timers.target

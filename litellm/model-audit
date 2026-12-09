@@ -1,0 +1,144 @@
+#!/usr/bin/env python3
+"""List what each provider offers today, diff it against last time, and check our config still holds.
+
+Models disappear without notice — we already hit `imagen-4.0-*` ("no longer available to new users") and
+`gemini-2.5-flash-lite` ("no longer available") — and new free ones appear that would be worth a rung.
+Neither shows up in any log, so this asks the providers directly and compares with the previous snapshot.
+
+Run on the proxy host, where the provider keys live. Output is a report on stdout; the snapshot is kept in
+/etc/litellm/model-snapshot.json.
+"""
+import json
+import os
+import subprocess
+import sys
+import urllib.error
+import urllib.request
+
+for _base in (os.path.dirname(os.path.abspath(__file__)), "/usr/local/lib/free-llm", "/etc/litellm"):
+    if os.path.isfile(os.path.join(_base, "provider_map.py")):
+        sys.path.insert(0, _base)
+        break
+import provider_map                                                # noqa: E402  (which accounts list, where and with which key; which account a route is)
+import listing_price                                               # noqa: E402  (how a listing reads: one reader; provider_map put the library on the path)
+
+ENV = "/etc/litellm/.env"
+CONFIG = "/etc/litellm/config.yaml"
+SNAPSHOT = "/etc/litellm/model-snapshot.json"
+
+
+def key(name):
+    try:
+        return subprocess.check_output(
+            ["bash", "-c", "grep -m1 -E '^%s=' %s | cut -d= -f2- | tr -d '\"'" % (name, ENV)]
+        ).decode().strip()
+    except subprocess.CalledProcessError:
+        return ""
+
+
+def get(url, headers=()):
+    r = urllib.request.Request(url, headers=dict(headers))
+    try:
+        with urllib.request.urlopen(r, timeout=60) as resp:
+            return json.loads(resp.read().decode())
+    except (urllib.error.HTTPError, urllib.error.URLError, ValueError) as e:
+        return {"__error": str(e)[:80]}
+
+
+def listed(basket):
+    """`(sorted ids, error)` of what account `basket` lists today, read as its registry entry describes the listing (`provider_map.listing`,
+    `listing_price.listed_items`): the reading `model-catalog` makes, no parser of one provider here."""
+    entry = provider_map.entry_of(basket) or {}
+    request = provider_map.listing_request(basket, key((entry.get("env") or [""])[0]))
+    if request is None:
+        return None, "no key"
+    d = get(*request)
+    if d.get("__error"):
+        return None, d["__error"]
+    items = listing_price.listed_items(d, provider_map.listing(basket))
+    if items is None:
+        return None, "the listing is no list of models"
+    return sorted(mid for mid, _item in items), None
+
+
+def providers():
+    """`{basket: lister}` for every account whose listing the registry describes (`adapter.listing`)."""
+    return {basket: (lambda b=basket: listed(b)) for basket in provider_map.listed_accounts()
+            if isinstance(((provider_map.entry_of(basket) or {}).get("adapter") or {}).get("listing"), dict)}
+
+
+def configured_models():
+    """`(alias, account, provider-side model id)` of every deployment of our config: the account its endpoint and route prove
+    (`provider_map.basket_of_params`), the id it is asked for (`provider_map.upstream_id`)."""
+    import yaml
+    with open(CONFIG, encoding="utf-8") as handle:
+        cfg = yaml.safe_load(handle) or {}
+    out = []
+    for entry in cfg.get("model_list") or []:
+        params = (entry or {}).get("litellm_params") or {}
+        if params.get("model"):
+            out.append((str(entry.get("model_name")), provider_map.basket_of_params(params), provider_map.upstream_id(params)))
+    return out
+
+
+def main():
+    previous = {}
+    if os.path.exists(SNAPSHOT):
+        try:
+            previous = json.load(open(SNAPSHOT, encoding="utf-8"))
+        except ValueError:
+            previous = {}
+
+    current, problems = {}, []
+    print("# Model audit")
+    print()
+    for name, fn in providers().items():
+        models, err = fn()
+        if err:
+            problems.append("%s: %s" % (name, err))
+            print("## %s — NOT POLLED (%s)" % (name, err))
+            print()
+            continue
+        current[name] = models
+        was = set(previous.get(name) or [])
+        now = set(models)
+        added, removed = sorted(now - was), sorted(was - now)
+        print("## %s — %d models" % (name, len(models)))
+        if not was:
+            print("  the first snapshot, nothing to compare with")
+        else:
+            print("  appeared:    %s" % (", ".join(added) if added else "—"))
+            print("  disappeared: %s" % (", ".join(removed) if removed else "—"))
+        print()
+
+    print("## Our config against reality")
+    missing = []
+    for alias, prov, mid in configured_models():
+        if not prov or prov not in current:
+            continue
+        pool = current[prov]
+        # OpenRouter and Google list ids differently from how litellm addresses them
+        if mid not in pool and not any(p.endswith(mid) or mid.endswith(p) for p in pool):
+            missing.append("%s -> %s (%s)" % (alias, mid, prov))
+    if missing:
+        print("  ⚠️ the provider no longer has:")
+        for m in missing:
+            print("     " + m)
+    else:
+        print("  every model in the config is still there")
+    print()
+
+    if current:
+        with open(SNAPSHOT, "w", encoding="utf-8") as fh:
+            json.dump({**previous, **current}, fh, ensure_ascii=False, indent=1)
+
+    print("## What to do next")
+    print("  - run new free models through `model-score <names>` before adding them;")
+    print("  - remove what disappeared from the config, or it eats time at every fallback;")
+    print("  - check a new model's limits in the provider's console: a TPM below ~25k makes it")
+    print("    unusable for an agent step (our request is ~22k tokens).")
+    return 2 if missing else (1 if problems else 0)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

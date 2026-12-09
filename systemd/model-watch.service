@@ -1,0 +1,9 @@
+[Unit]
+Description=Check that the chosen models answer (and whether a fallback is already carrying the load)
+After=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/model-watch
+# no restart policy on purpose: a missed check is reported by the next one, and a retry loop
+# against the proxy is exactly the traffic this is meant to notice

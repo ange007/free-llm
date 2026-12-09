@@ -1,0 +1,43 @@
+#!/bin/bash
+# Ollama wedge watchdog.
+# Observed failure: the server stayed `active`, the model stayed loaded, CPU sat at ~20%,
+# and /api/chat never answered (90-140s+). Even the small 4b model hung, so it was not a
+# cold start. A restart cleared it instantly (7s response). Because local models are the
+# last-resort floor of every LiteLLM chain, a silent wedge here breaks every fallback.
+#
+# Where ollama-floor sits in front of Ollama, a 503 carrying `X-Ollama-Floor: refused` means the host
+# is short of memory - a restart would change nothing and cost a reload, so it is logged, not acted on.
+# The probe model can be set with OLLAMA_WATCHDOG_MODEL in /etc/default/ollama-watchdog.
+LOG=/var/log/ollama-watchdog.log
+PROBE_TIMEOUT=90
+[ -r /etc/default/ollama-watchdog ] && . /etc/default/ollama-watchdog
+MODEL="${OLLAMA_WATCHDOG_MODEL:-qwen3:4b}"
+# The probe must ask for the model at the context the gateway's rows use. Ollama reloads a model whenever
+# num_ctx changes, and a probe with none loads at 4096: measured 2026-09-24, the probe's qwen3:4b at 4096
+# evicted the lanes' granite4:tiny-h at 8192 every ten minutes.
+CTX="${OLLAMA_WATCHDOG_CTX:-8192}"
+URL="${OLLAMA_WATCHDOG_URL:-http://localhost:11434}"
+HDR=$(mktemp)
+trap 'rm -f "$HDR"' EXIT
+
+probe() {
+  curl -s -m "$PROBE_TIMEOUT" -o /dev/null -D "$HDR" -w '%{http_code}' \
+    "$URL/api/chat" \
+    -d '{"model":"'"$MODEL"'","messages":[{"role":"user","content":"ok"}],"stream":false,"think":false,"options":{"num_ctx":'"$CTX"'}}'
+}
+
+code=$(probe)
+
+if [ "$code" = "200" ]; then
+  exit 0
+fi
+if [ "$code" = "503" ] && grep -qi '^x-ollama-floor: refused' "$HDR"; then
+  echo "$(date -Is) probe refused by ollama-floor (host short of memory) - not a wedge, not restarting" >> "$LOG"
+  exit 0
+fi
+
+echo "$(date -Is) probe returned '$code' after ${PROBE_TIMEOUT}s - restarting ollama" >> "$LOG"
+systemctl restart ollama
+sleep 15
+after=$(probe)
+echo "$(date -Is) after restart: '$after'" >> "$LOG"

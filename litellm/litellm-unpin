@@ -1,0 +1,180 @@
+#!/usr/bin/env python3
+"""Take a pin off a role alias when the model's free window has closed.
+
+`code` was pinned to `openrouter/stealth/ox-alpha`, free through 2026-08-24, with `input_cost_per_token: 0` written into the config. The two together are the danger: after
+the window the model is billed and the declared price stays zero, so a daily cap, a budget report and every cost guard keep reading green while the spend is real. The date
+was recorded in `model_info.free_until` and nothing read it.
+
+This runs on the host where the config actually lives - the equivalent code in `model-watch` on 109 could never work, because that host has no /etc/litellm/config.yaml and
+the function silently returned «nothing to do».
+
+What it does: an alias whose window has passed has its model denied in the policy (the date and the reason beside it) and the planner is asked to re-plan - it alone decides who
+leads the lane now. This script edits no lane: it records the fact and requests the plan (`gateway_store`). The change is announced rather than left to be discovered in a bill.
+"""
+import io
+import json
+import os
+import sys
+import time
+import urllib.parse
+import urllib.request
+
+import yaml
+
+for _base in (os.path.dirname(os.path.abspath(__file__)), "/usr/local/lib/free-llm", "/etc/litellm"):
+    if os.path.isfile(os.path.join(_base, "gateway_store.py")):
+        sys.path.insert(0, _base)
+        break
+import gateway_store as store                                      # noqa: E402  (the only writer of config.yaml and providers.yaml)
+import day_window                                                   # noqa: E402  (one calendar for every date a record carries)
+# The consumer's notice hook (`lib/notify.py`): the gateway tells nobody by itself, it runs the hook FREE_LLM_NOTIFY names.
+for _lib in (os.environ.get("FREE_LLM_LIB"), os.path.join(os.path.dirname(os.path.abspath(__file__)), "lib"),
+             "/usr/local/lib/free-llm"):
+    if _lib and os.path.isfile(os.path.join(_lib, "notify.py")):
+        sys.path.append(_lib)
+        break
+import notify as hook                                              # noqa: E402
+
+
+# One identity for every outbound request in this process. `urllib` otherwise announces
+# `Python-urllib/3.x`, which a CDN in front of a provider's API answers with 403 - Cerebras did, with a key
+# that works. Installed as the default opener so helper functions get it too.
+def _install_user_agent():
+    opener = urllib.request.build_opener()
+    opener.addheaders = [("User-Agent", "free-llm/1.0 (+https://github.com/free-llm; model routing gateway)")]
+    urllib.request.install_opener(opener)
+
+
+_install_user_agent()
+
+NL = chr(10)
+CONFIG = os.environ.get("LITELLM_CONFIG", "/etc/litellm/config.yaml")
+ENV = os.environ.get("LITELLM_ENV", "/etc/litellm/.env")
+STATE = "/var/lib/litellm-unpin/state.json"
+
+
+def tell(text):
+    """Say it through the consumer's notice hook. A silent routing change is worse than one that was announced.
+
+    This used to post to Telegram itself and, with no token, print "nobody to tell". The hook keeps the notice
+    in the host's notices file first; with no hook it is recorded locally.
+    """
+    if not hook.notify(text, "litellm-unpin", markdown=True, no_hold=True, kind="litellm-unpin/pins-lifted",
+                       category="routing"):
+        print("(the notice hook did not run)")
+
+
+def load():
+    with open(CONFIG, encoding="utf-8") as fh:
+        return yaml.safe_load(fh) or {}
+
+
+POLICY = os.environ.get("LITELLM_POLICY", "/etc/litellm/providers.yaml")
+
+
+def ensure_block_deny(text):
+    """Turn a fresh install's flow-style `deny: {}` into the block-style `deny:` this file splices after.
+
+    `deny: {}` (or `deny: null` / `deny: ~`) is the same empty mapping as a bare `deny:` to every reader
+    in this gateway - they all do `.get("deny") or {}`. But the anchor below only exists in the block form,
+    and a fresh install (free-llm's own example policy) ships flow-style - normalise it first so the
+    check that follows is a real "no deny section" refusal, not one caused by formatting alone.
+    """
+    for empty in (NL + "deny: {}" + NL, NL + "deny: null" + NL, NL + "deny: ~" + NL):
+        if empty in text:
+            return text.replace(empty, NL + "deny:" + NL, 1)
+    return text
+
+
+def deny_in_policy(model, until, alias):
+    """Append the model to the policy's `deny`, so the planner does not bring it back.
+
+    As text, not through yaml.safe_dump: every line in that file carries a comment with its reason, and a
+    dump would quietly throw them all away. The comments are what outlives us.
+    """
+    try:
+        original = io.open(POLICY, encoding="utf-8").read()
+    except OSError as e:
+        print("  the policy could not be read: %s" % str(e)[:80])
+        return False
+    bare = str(model).split("/", 1)[-1] if "/" in str(model) else str(model)
+    if bare in original:
+        print("  %s is already mentioned in the policy" % bare)
+        return False
+    anchor = NL + "deny:" + NL
+    if anchor not in ensure_block_deny(original):
+        print("  the policy has no deny section — leaving it alone")
+        return False
+    entry = NL.join([
+        "  # The free window closed on %s. After that it is paid, and there are no credits for it:" % until,
+        "  # without this line the weekly `model-autoroute` would see it in the catalogue as free",
+        "  # and put it back on the `%s` tier — a stream of 402s on the busiest tier." % alias,
+        "  %s: the free window closed on %s" % (bare, until),
+        "",
+    ])
+
+    def splice(current):
+        """The policy as it is now, read again under the plan lock, so a write made since is kept."""
+        current = ensure_block_deny(current)
+        return None if bare in current or anchor not in current else current.replace(anchor, anchor + entry, 1)
+    refusal = store.update_policy(splice, "litellm-unpin", path=POLICY)
+    if refusal:
+        print("  " + refusal)
+        return False
+    print("  %s was added to the policy's deny" % bare)
+    return True
+
+
+def main():
+    today = day_window.key_in(None, time.time())      # a deployment's `free_until` is a date; one calendar, not the host clock's
+    if "--as-of" in sys.argv:
+        today = sys.argv[sys.argv.index("--as-of") + 1]
+    dry = "--dry" in sys.argv
+
+    cfg = load()
+    expired = []
+    for item in cfg.get("model_list") or []:
+        until = str((item.get("model_info") or {}).get("free_until") or "").strip()
+        if not until:
+            continue
+        alias = item.get("model_name")
+        if until >= today:
+            print("%-12s the window is still open (until %s)" % (alias, until))
+            continue
+        was = (item.get("litellm_params") or {}).get("model")
+        expired.append((alias, was, until))
+        print("%-12s %s: the window closed %s" % (alias, was, until))
+
+    if not expired:
+        print("nothing has expired")
+        return 0
+    if dry:
+        print("(a dry run — nothing is changed)")
+        return 0
+
+    # Who leads a lane is the planner's decision. This records the fact it needs - the model is paid now, a deny with the
+    # date and why - and asks for a re-plan; the lane's order is not edited here.
+    for alias, was, until in expired:
+        deny_in_policy(was, until, alias)
+    out = store.request_plan()
+    ok = out.returncode == 0
+    print("the lanes were re-planned" if ok else "the re-plan did not finish: %s" % ((out.stdout or "") + (out.stderr or ""))[-160:])
+
+    try:
+        store.write_json(STATE, {"when": today, "expired": [list(row) for row in expired]})
+    except Exception:                                            # noqa: BLE001
+        pass
+
+    lines = ["Pins lifted — the free window has closed:"]
+    for alias, was, until in expired:
+        lines.append("• `%s`: `%s` (until %s) is denied; the planner chose who leads now" % (alias, was, until))
+    lines.append("")
+    lines.append("A denied model leaves the config at the plan; lift the deny in providers.yaml to use it deliberately.")
+    if not ok:
+        lines.append("WARNING: the re-plan did not finish, the change is not in force yet.")
+    tell(chr(10).join(lines))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

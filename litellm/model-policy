@@ -1,0 +1,437 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""One loop for the gateway's policy: the policy writers run as stages of one process, in a fixed order, on one timer.
+
+Why. Until 2026-11 nine timers each ran one writer of `providers.yaml` and each asked the planner on its own clock
+(quota-watch and quota-replan every 5 minutes, model-refusals and last-chance-scrub every 10, model-daily-cap every 30,
+model-guard every 45, model-repair every 2 hours, litellm-unpin, model-deny-recheck and model-guard-sweep once a night):
+every decision was its own write, its own planner run and its own proxy restart, in whatever order the clocks fell.
+The lock made the writes safe (`gateway_store.plan_lock`); this makes them one: one timer, one order, one write, one plan.
+
+What a run does (model-policy.timer, every 5 minutes):
+
+  1. picks the stages that are due. Each keeps the cadence its own timer had: `every` seconds since it last ran, or once a
+     day at a clock time of the host (`at`). A stage that covers another (the nightly sweep covers the rotating guard pass,
+     the nightly re-check covers the daily-cap pass: each is the same tool doing more) runs instead of it.
+  2. the deciders, in this order: quota-watch, quota-replan, model-daily-cap, model-refusals, litellm-unpin,
+     last-chance-scrub. Each is the tool's own `main()`, loaded from its file and run in a thread of its own, one at a time,
+     with the arguments, environment files and time budget its unit had.
+  3. when every one of them has ended or waits for a plan, ONE write of the policy and ONE planner run. A stage's
+     `update_policy` / `write_policy` went through the door `gateway_store` keeps for this loop: checked against the policy
+     as the earlier stages leave it, kept, and now applied again in stage order to the file as it is under the plan lock.
+     Its `request_plan` waited; every waiting stage now gets the planner's real result (exit code, output) and goes on.
+  4. the measurers, model-guard and model-repair: they ask the lanes a real request and repair what answers wrong. A repair
+     is a deny and a re-plan they then measure, so their plan request is answered the same way, after 3, by a planner run
+     of its own: a run plans once, and once more for each repair a measurer has to verify.
+  5. writes when each stage ran and what it answered (`policy-loop.json`).
+
+A stage that raises, exits non-zero or outruns its budget is said in the journal (`<stage>: exit N`) and the others go on;
+the run then exits 1 so the unit's failure hook tells someone. Outside this process the tools are unchanged: run by hand,
+from the panel or from `systemd-run`, each writes and plans by itself as before.
+
+    model-policy                  the timer's call
+    model-policy --status         each stage: last run, its exit, next due
+    model-policy --only a,b       run these stages now, due or not (a check by hand)
+    model-policy --dry-run        say which stages are due; run nothing
+
+State: /etc/litellm/policy-loop.json {stages: {name: {at, exit, took}}, last: {at, took, writes, plans, failed}}.
+"""
+import argparse
+import atexit
+import collections
+import importlib.machinery
+import importlib.util
+import os
+import sys
+import threading
+import time
+import traceback
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+for _lib in (os.environ.get("FREE_LLM_LIB"), os.path.join(HERE, "..", "lib"), "/usr/local/lib/free-llm"):
+    if _lib and os.path.isfile(os.path.join(_lib, "envfile.py")):
+        sys.path.append(_lib)
+        break
+import env                                                         # noqa: E402  (a setting: empty is unset)
+import envfile                                                     # noqa: E402  (the stages' environment files, read the one way)
+ETC = env.environ("MODEL_POLICY_DIR", "/etc/litellm")              # the gateway's directory: its modules and the stages' environment files
+for _base in (HERE, ETC):                                          # a checkout's own first: never an installed copy over it
+    if os.path.isfile(os.path.join(_base, "gateway_store.py")):
+        if _base not in sys.path:
+            sys.path.insert(0, _base)
+        break
+import gateway_store                                               # noqa: E402  (the one writer of providers.yaml; it holds the door)
+import filestore as fs                                             # noqa: E402  (gateway_store has put it on the path)
+
+TOOLS = env.environ("MODEL_POLICY_TOOLS", HERE)                    # where the stages' tools are: beside this one
+LOCK = env.environ("MODEL_POLICY_LOCK", "/run/model-policy.lock")
+SLACK = 60                     # a stage due every N s is due at N - SLACK: the loop's own timer fires a few seconds late or early
+DECIDERS, MEASURERS = 1, 2
+WRITE_WAIT = 1800              # the one policy write waits this long for the plan lock (a planner run is minutes)
+
+# name, tool, its arguments, its environment files (in ETC), `every` seconds or `at` HH:MM (host time), the stages it covers,
+# its group, its time budget in seconds (running time; a wait for the plan does not count). The cadences, arguments and
+# environments are the ones each tool's own unit had; the budgets are the old units' TimeoutStartSec, capped so that one stuck
+# decider cannot hold the run past two of its own periods (measured 2026-11-07..10 on a live gateway: the deciders ran
+# 1-4 s at the median, 192 s at most with their planner run; guard 79 s, repair 208 s at most).
+Stage = collections.namedtuple("Stage", "name tool argv env every at covers group budget")
+STAGES = (
+    Stage("quota-watch", "quota-watch", (), (), 300, None, (), DECIDERS, 600),
+    Stage("quota-replan", "quota-replan", (), ("hooks.env",), 300, None, (), DECIDERS, 600),
+    Stage("deny-recheck", "model-daily-cap", ("--recheck", "--recheck-max", "3"), (".env",), None, "03:50", ("daily-cap",), DECIDERS, 1800),
+    Stage("daily-cap", "model-daily-cap", (), (".env",), 1800, None, (), DECIDERS, 600),
+    Stage("refusals", "model-refusals", (), (".env",), 600, None, (), DECIDERS, 900),
+    Stage("unpin", "litellm-unpin", (), (), None, "04:20", (), DECIDERS, 600),
+    Stage("last-chance-scrub", "last-chance-scrub", (), ("hooks.env",), 600, None, (), DECIDERS, 600),
+    Stage("guard-sweep", "model-guard", (), (".env",), None, "04:55", ("guard",), MEASURERS, 2400),
+    Stage("guard", "model-guard", ("--rotate",), (".env",), 2700, None, (), MEASURERS, 1800),
+    Stage("repair", "model-repair", (), (), 7200, None, (), MEASURERS, 3600),
+)
+
+
+def say(text):
+    print("model-policy: %s" % text, flush=True)
+
+
+# ------------------------------------------------------------------------------------------------ when a stage is due
+def last_slot(at, now):
+    """The most recent moment at or before `now` that the host clock read `at` (HH:MM)."""
+    hour, minute = (int(part) for part in at.split(":"))
+    local = time.localtime(now)
+    slot = time.mktime((local.tm_year, local.tm_mon, local.tm_mday, hour, minute, 0, 0, 0, -1))
+    return slot if slot <= now else time.mktime((local.tm_year, local.tm_mon, local.tm_mday - 1, hour, minute, 0, 0, 0, -1))
+
+
+def is_due(stage, last, now):
+    """`every`: SLACK short of its period since it last ran (never run: due). `at`: it has not run since the last time the
+    clock read `at` (never run: not due until the next one - a first run is not a reason to run a nightly pass by day)."""
+    if stage.every:
+        return last is None or now - float(last) >= stage.every - SLACK
+    if last is None:
+        return False
+    return float(last) < last_slot(stage.at, now)
+
+
+def due_stages(stages, state, now, only=None):
+    """The stages to run now, in table order, and the ones they cover (skipped, stamped as run)."""
+    rows = (state or {}).get("stages") or {}
+    if only:
+        chosen = [s for s in stages if s.name in only]
+    else:
+        chosen = [s for s in stages if is_due(s, (rows.get(s.name) or {}).get("at"), now)]
+    covered = {name for s in chosen for name in s.covers}
+    return [s for s in chosen if s.name not in covered], sorted(covered)
+
+
+def first_state(stages, state, now):
+    """A stage of a clock time never seen before counts as run at its last slot, so it waits for the next one."""
+    rows = dict((state or {}).get("stages") or {})
+    for stage in stages:
+        if stage.at and stage.name not in rows:
+            rows[stage.name] = {"at": int(last_slot(stage.at, now)), "exit": None, "took": 0, "seeded": True}
+    return dict(state or {}, stages=rows)
+
+
+# ------------------------------------------------------------------------------------------------ the journal, per stage
+class Lines(object):
+    """sys.stdout / sys.stderr while the stages run: each whole line a stage's thread writes is prefixed with the stage's name,
+    so `journalctl -u model-policy | grep guard:` reads one stage. Other threads write as they are."""
+
+    def __init__(self, stream, names):
+        self.stream, self.names, self.parts = stream, names, {}
+
+    def write(self, text):
+        ident = threading.get_ident()
+        buffered = self.parts.get(ident, "") + str(text)
+        lines = buffered.split("\n")
+        name = getattr(self.names, "name", None)
+        for line in lines[:-1]:
+            self.stream.write(("%s: %s\n" % (name, line)) if name else line + "\n")
+        self.parts[ident] = lines[-1]
+        return len(text)
+
+    def end(self):
+        """Put out what this thread left without a newline."""
+        rest = self.parts.pop(threading.get_ident(), "")
+        if rest:
+            self.write(rest + "\n")
+
+    def flush(self):
+        self.stream.flush()
+
+    def __getattr__(self, name):
+        return getattr(self.stream, name)
+
+
+# ------------------------------------------------------------------------------------------------ one stage
+class Run(object):
+    """One stage in its thread. The loop lets it go (`step`) until it ends or waits for the plan (`park`)."""
+
+    def __init__(self, stage, door, names):
+        self.stage, self.door, self.names = stage, door, names
+        self.state = "new"                     # new, running, waiting, done, stuck
+        self.code, self.took, self.ask, self.answer = None, 0.0, None, None
+        self._go, self._back = threading.Event(), threading.Event()
+        self.thread = threading.Thread(target=self._body, name="stage-" + stage.name, daemon=True)
+
+    def path(self):
+        return os.path.join(TOOLS, self.stage.tool)
+
+    def _body(self):
+        self.door.local.run = self
+        self.names.name = self.stage.name
+        module = None
+        try:
+            loader = importlib.machinery.SourceFileLoader("policy_stage_" + self.stage.name.replace("-", "_"), self.path())
+            module = importlib.util.module_from_spec(importlib.util.spec_from_loader(loader.name, loader))
+            sys.modules[loader.name] = module                          # as an import would: a module that looks itself up finds itself
+            loader.exec_module(module)
+            code = module.main()
+        except SystemExit as stop:
+            code = stop.code
+        except BaseException:                                     # noqa: BLE001 - a stage that raises is its own failure, not the loop's
+            traceback.print_exc()
+            code = 1
+        tell = getattr(module, "_tell_a_human", None)               # the tools' one notice per run, sent by atexit when they are processes
+        if callable(tell):
+            atexit.unregister(tell)
+            try:
+                tell()
+            except Exception:                                     # noqa: BLE001
+                traceback.print_exc()
+        for stream in (sys.stdout, sys.stderr):
+            if isinstance(stream, Lines):
+                stream.end()
+        if code is None:
+            code = 0
+        elif not isinstance(code, int):
+            print(code)
+            code = 1
+        if self.state != "stuck":                                  # a stage left behind keeps the verdict it was left with
+            self.code, self.state = code, "done"
+        self._back.set()
+
+    def park(self):
+        """Called from the stage's thread by the door: wait for the loop's planner run, then go on with its result."""
+        self.state = "waiting"
+        self._back.set()
+        self._go.wait()
+        self._go.clear()
+        self.state = "running"
+        answer, self.answer, self.ask = self.answer, None, None
+        if isinstance(answer, BaseException):
+            raise answer
+        return answer
+
+    def step(self):
+        """Let the stage go until it ends, waits, or spends its budget (then it is left behind: `stuck`)."""
+        saved_argv, saved_env = sys.argv, dict(os.environ)
+        sys.argv = [self.path()] + list(self.stage.argv)
+        for name in self.stage.env:
+            path = os.path.join(ETC, name)
+            if os.path.isfile(path):
+                os.environ.update({k: str(v) for k, v in envfile.read(path).items()})
+        try:
+            self._back.clear()
+            if self.state == "new":
+                self.state = "running"
+                self.thread.start()
+            else:
+                self._go.set()
+            started = time.monotonic()
+            back = self._back.wait(max(1.0, self.stage.budget - self.took))
+            self.took += time.monotonic() - started
+            if not back:
+                self.state, self.code = "stuck", 124
+                say("[!!] %s ran past its budget of %d s - left behind, the run goes on without it" % (self.stage.name, self.stage.budget))
+        finally:
+            sys.argv = saved_argv
+            os.environ.clear()
+            os.environ.update(saved_env)
+
+
+# ------------------------------------------------------------------------------------------------ the door
+class Door(object):
+    """What `gateway_store` hands a stage's policy writes and plan requests to while the loop runs (`gateway_store.open_door`)."""
+
+    def __init__(self, policy):
+        self.policy_path = os.path.realpath(policy)
+        self.local = threading.local()
+        self.kept = []                        # [(stage, change, why, checks)] in the order the stages made them
+        self.text = None                      # the policy as the kept changes leave it (None: read the file)
+        self.writes = self.plans = 0
+
+    def takes(self, path):
+        run = getattr(self.local, "run", None)
+        if run is None or run.state != "running":                 # not a stage's thread, or a stage left behind
+            return False
+        return path is None or os.path.realpath(path) == self.policy_path
+
+    def policy(self, change, why, keep_comments=False, drop_comments=0, require=()):
+        """`update_policy` for a stage: the same checks against the policy as the run leaves it so far; kept for the one write."""
+        base = self.text if self.text is not None else fs.read_text(self.policy_path, default=None)
+        text = change(base or "")                                 # a clash of `write_policy` raises here and is the caller's, as before
+        checks = {"keep_comments": keep_comments, "drop_comments": drop_comments, "require": tuple(require or ())}
+        refusal = gateway_store.policy_refusal(base, text, self.policy_path, **checks)
+        if refusal:
+            return refusal
+        self.kept.append((self.local.run.stage.name, change, why, checks))
+        self.text = text
+        return ""
+
+    def plan(self, ask):
+        run = self.local.run
+        run.ask = ask
+        return run.park()
+
+    def write(self):
+        """The run's one write of the policy: every kept change again, in order, on the file as it is under the plan lock."""
+        kept, self.kept, self.text = self.kept, [], None
+        if not kept:
+            return
+        verdicts = []
+
+        def composed(fresh):
+            del verdicts[:]
+            text = fresh
+            for stage, change, _why, checks in kept:
+                try:
+                    new = change(text)
+                except gateway_store.Refused as clash:
+                    verdicts.append((stage, clash.args[0][0]))
+                    continue
+                if new is None:
+                    verdicts.append((stage, "nothing left to change (somebody made it already)"))
+                    continue
+                refusal = gateway_store.policy_refusal(text, new, self.policy_path, **checks)
+                if refusal:
+                    verdicts.append((stage, refusal))
+                    continue
+                text = new
+            return None if text == fresh else text
+        whys = sorted({why for _s, _c, why, _k in kept})
+        # A planner run holds the plan lock for minutes; the stages were told their change is kept, so the write waits that long.
+        refusal = gateway_store.update_policy(composed, "policy-loop", path=self.policy_path, lock_wait=WRITE_WAIT)
+        for stage, why in verdicts:
+            say("[!!] %s: its policy change was not written: %s" % (stage, why))
+        if refusal and not refusal.startswith("nothing to change"):
+            say("[!!] the policy was not written: %s (changes of %s)" % (refusal, ", ".join(whys)))
+            return
+        if not refusal:
+            self.writes += 1
+            say("the policy: one write for %s" % ", ".join(whys))
+
+    def answer(self, runs):
+        """The one planner run for every stage that waits for one; each gets the same finished process."""
+        asks = [run.ask for run in runs]
+        merged = gateway_store.merge_plan_asks(asks)
+        started = time.monotonic()
+        try:
+            answer = gateway_store.request_plan(**merged)
+            said = "exit %s" % answer.returncode
+        except Exception as error:                                # noqa: BLE001 - each stage handles it as it did its own
+            answer, said = error, "could not run (%s)" % str(error)[:120]
+        self.plans += 1
+        say("one planner run for %s (lanes: %s%s%s): %s in %.0f s"
+            % (", ".join(run.stage.name for run in runs), ",".join(merged["lanes"]) or "all",
+               "; urgent: %s" % ",".join(sorted(merged["urgent"])) if merged["urgent"] else "",
+               "; reload urgent" if merged["reload_urgent"] else "", said, time.monotonic() - started))
+        for run in runs:
+            run.answer = answer
+
+
+# ------------------------------------------------------------------------------------------------ the run
+def run_group(runs, door):
+    """Let each stage go in order until all have ended or wait; then one write and one plan; again while any waits."""
+    pending = list(runs)
+    while pending:
+        for run in pending:
+            run.step()
+        waiting = [run for run in pending if run.state == "waiting"]
+        door.write()
+        if waiting:
+            door.answer(waiting)
+        pending = waiting
+
+
+def run(stages=STAGES, now=None, only=None, dry_run=False, where="policy-loop"):
+    """One pass of the loop. Returns the exit code (1 when a stage failed)."""
+    now = time.time() if now is None else now
+    state = first_state(stages, gateway_store.read_json(where, {}), now)
+    chosen, covered = due_stages(stages, state, now, only)
+    if not chosen:
+        say("nothing is due")
+        gateway_store.write_json(where, state)
+        return 0
+    say("due: %s%s" % (", ".join(s.name for s in chosen), (" (covering %s)" % ", ".join(covered)) if covered else ""))
+    if dry_run:
+        return 0
+    door = Door(gateway_store.POLICY)
+    names = threading.local()
+    streams = sys.stdout, sys.stderr
+    sys.stdout, sys.stderr = Lines(sys.stdout, names), Lines(sys.stderr, names)
+    gateway_store.open_door(door)
+    started = time.monotonic()
+    runs = [Run(stage, door, names) for stage in chosen]
+    try:
+        for group in (DECIDERS, MEASURERS):
+            run_group([r for r in runs if r.stage.group == group], door)
+    finally:
+        gateway_store.close_door(door)
+        sys.stdout, sys.stderr = streams
+    failed = [r for r in runs if r.code != 0]
+    for r in runs:
+        say("%s: exit %s in %.0f s" % (r.stage.name, r.code, r.took))
+    rows = state["stages"]
+    for r in runs:
+        rows[r.stage.name] = {"at": int(now), "exit": r.code, "took": round(r.took, 1)}
+    for name in covered:
+        rows[name] = dict(rows.get(name) or {}, at=int(now), covered_by=next(s.name for s in chosen if name in s.covers))
+    state["last"] = {"at": int(now), "took": round(time.monotonic() - started, 1), "writes": door.writes, "plans": door.plans,
+                     "failed": [r.stage.name for r in failed]}
+    gateway_store.write_json(where, state)
+    say("done in %.0f s: %d stage(s), %d policy write(s), %d planner run(s)%s"
+        % (time.monotonic() - started, len(runs), door.writes, door.plans,
+           ("; failed: %s" % ", ".join(r.stage.name for r in failed)) if failed else ""))
+    return 1 if failed else 0
+
+
+def status(stages=STAGES, now=None, where="policy-loop"):
+    now = time.time() if now is None else now
+    rows = (gateway_store.read_json(where, {}) or {}).get("stages") or {}
+    for stage in stages:
+        row = rows.get(stage.name) or {}
+        last = row.get("at")
+        if stage.every:
+            nxt = "now" if last is None else time.strftime("%H:%M", time.localtime(float(last) + stage.every - SLACK))
+        else:
+            nxt = "%s daily" % stage.at
+        print("%-18s %-16s last %s exit %-4s took %5ss next %s"
+              % (stage.name, stage.tool, time.strftime("%m-%d %H:%M", time.localtime(float(last))) if last else "never      ",
+                 row.get("exit"), row.get("took", "-"), nxt))
+    return 0
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument("--status", action="store_true", help="each stage: last run, its exit, next due")
+    parser.add_argument("--only", metavar="STAGES", help="run these stages now, due or not (comma separated)")
+    parser.add_argument("--dry-run", action="store_true", help="say which stages are due; run nothing")
+    args = parser.parse_args(argv)
+    if args.status:
+        return status()
+    only = {name.strip() for name in (args.only or "").split(",") if name.strip()}
+    unknown = sorted(only - {s.name for s in STAGES})
+    if unknown:
+        print("model-policy: no stage %s (the stages: %s)" % (", ".join(unknown), ", ".join(s.name for s in STAGES)))
+        return 2
+    lock = fs.try_lock(LOCK)
+    if lock is None:
+        say("another run holds the lock - nothing done")
+        return 0
+    with lock:
+        return run(only=only or None, dry_run=args.dry_run)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

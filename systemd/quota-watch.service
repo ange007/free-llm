@@ -1,0 +1,8 @@
+[Unit]
+Description=Read every provider's allowance into the one quota state and guard the paid spend
+After=network-online.target litellm.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/quota-watch
+TimeoutStartSec=2700

@@ -1,0 +1,82 @@
+# A release: push a tag vX.Y.Z on main.
+#
+# The tag must equal `version` in release.toml and point at a commit on main. The same checks as every pull request
+# run first; then the workflow builds the source archive, its SHA256SUMS and a build-provenance attestation, and
+# creates the GitHub Release with the CHANGELOG section of that version as its notes. There is no signing key:
+# tags are not signed, and trust is write access to the repository plus the attestation (docs/releasing.md).
+name: release
+
+on:
+  push:
+    tags: ['v*.*.*']
+
+permissions:
+  contents: read
+
+jobs:
+  checks:
+    uses: ./.github/workflows/checks.yml
+    permissions:
+      contents: read
+
+  release:
+    needs: checks
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write        # create the release and upload its files
+      id-token: write        # the OIDC token the attestation is signed with
+      attestations: write    # store the attestation
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+
+      - name: The tag matches release.toml and sits on main
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          version="$(sed -nE 's/^version[[:space:]]*=[[:space:]]*"([^"]+)".*/\1/p' release.toml | head -1)"
+          [ -n "$version" ] || { echo "::error::no version in release.toml"; exit 1; }
+          if [ "$TAG" != "v$version" ]; then
+            echo "::error::tag $TAG does not match version $version in release.toml"
+            exit 1
+          fi
+          git fetch --quiet origin main
+          if ! git merge-base --is-ancestor "$GITHUB_SHA" origin/main; then
+            echo "::error::$TAG is not on main"
+            exit 1
+          fi
+          echo "VERSION=$version" >> "$GITHUB_ENV"
+
+      - name: The release notes are the CHANGELOG section of this version
+        run: |
+          # "## 0.4.0 (2026-12-10)" -> everything up to the next "## " heading.
+          awk -v v="$VERSION" '/^## / { if (on) exit; if ($2 == v) { on = 1; next } } on' CHANGELOG.md > release-notes.md
+          if ! grep -q '[^[:space:]]' release-notes.md; then
+            echo "::error::CHANGELOG.md has no section (or an empty one) for $VERSION"
+            exit 1
+          fi
+          cat release-notes.md
+
+      - name: Source archive and checksums
+        run: |
+          mkdir dist
+          git archive --format=tar.gz --prefix="free-llm-$VERSION/" -o "dist/free-llm-$VERSION.tar.gz" "$GITHUB_SHA"
+          (cd dist && sha256sum "free-llm-$VERSION.tar.gz" > SHA256SUMS && cat SHA256SUMS && sha256sum -c SHA256SUMS)
+
+      - name: Build-provenance attestation
+        uses: actions/attest-build-provenance@v3
+        with:
+          subject-path: |
+            dist/free-llm-*.tar.gz
+            dist/SHA256SUMS
+
+      - name: Create the GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          flags=""
+          case "$VERSION" in *-*) flags="--prerelease" ;; esac
+          gh release create "$TAG" "dist/free-llm-$VERSION.tar.gz" dist/SHA256SUMS \
+            --verify-tag --title "free-llm $VERSION" --notes-file release-notes.md $flags

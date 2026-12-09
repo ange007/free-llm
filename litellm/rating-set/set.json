@@ -1,0 +1,6 @@
+{
+ "version": 1,
+ "about": "The measured-rating test set (measured_rating.py). `checks` names tasks of model-score's own table (TASKS and CHECKS there are the one definition - nothing is copied here); `review` is the file of review items beside this one. Raise `version` when either changes: a stored rating names the version it was measured on.",
+ "checks": ["code", "algo", "fim", "patch", "bug", "json", "logic"],
+ "review": "review.json"
+}

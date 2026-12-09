@@ -1,0 +1,8 @@
+[Unit]
+Description=The full four-lane sweep, once a day before the router re-checks itself
+
+[Service]
+Type=oneshot
+EnvironmentFile=/etc/litellm/.env
+ExecStart=/usr/local/bin/model-guard
+TimeoutStartSec=2400

@@ -1,0 +1,9 @@
+[Unit]
+Description=Measure models with no public rating on our own tasks (within an hour of appearing; shadow until the policy turns it off)
+After=network-online.target litellm.service
+
+[Service]
+Type=oneshot
+EnvironmentFile=/etc/litellm/.env
+ExecStart=/usr/bin/nice -n 10 /usr/bin/python3 /etc/litellm/measured_rating.py
+TimeoutStartSec=3000

@@ -1,0 +1,8 @@
+[Unit]
+Description=Take out of the chains the models that have used up their daily allowance (and bring back yesterday's)
+After=network-online.target
+
+[Service]
+Type=oneshot
+EnvironmentFile=/etc/litellm/.env
+ExecStart=/usr/local/bin/model-daily-cap

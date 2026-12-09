@@ -1,0 +1,64 @@
+#!/bin/bash
+# model-usage — how much each tier is actually used, from LiteLLM's own log table.
+#
+# Priorities were being set by intuition, and intuition was wrong: a week of records shows `plan` at 1514
+# calls and `bulk` at 27, while most of the tuning effort went into `bulk` and `fast`. The same table also
+# gives the peak day per tier, which is the honest input for «how many requests a day must the primary
+# survive» — a 500-a-day service cannot hold a tier that did 771 calls in one day.
+#
+# Prints a report and writes nothing. It used to end by replacing /etc/litellm/usage.json with a flat
+# `{tier: peak}` map, long after that file became `model-usage-json`'s v2 document (`version`, `day.rows`,
+# `allowances`, `limits`, ...). `model-refresh` runs this as step 1 and `model-plan --verify` as step 5, so
+# every daily check and every weekly apply planned on zero demand and no allowances (measured 2026-09-23,
+# the daily evidence run overwrote the usage file the planner reads next). The peak
+# per tier the planner needs is in `day.rows`, which `load_usage()` already reads.
+set -u
+
+URL=$(grep -m1 '^DATABASE_URL=' /etc/litellm/.env | cut -d= -f2- | tr -d '"')
+DAYS=${1:-7}
+
+# Every query has to run, and one that does not is this tool failing. The first report died on 7 of 7
+# runs 2026-09-16..22 - a comment with backticks inside the double-quoted SQL, which bash executed - and
+# the unit reported success each time. ON_ERROR_STOP makes psql's status the query's status.
+rc=0
+query() {
+  psql "$URL" -X -v ON_ERROR_STOP=1 -P pager=off -c "$1" || {
+    rc=$?
+    echo "  [!!] model-usage: a query failed (psql exit $rc)" >&2
+  }
+}
+
+# The spend log's `startTime` is naive UTC while this database's session is local time (+03).
+# Every window over that column therefore uses `(now() at time zone 'UTC')`:
+# with a bare `now()` the last 30 minutes selected 0 rows while 300 requests
+# were in it, and "today" began at 21:00 the previous day.
+
+echo "== calls over $DAYS days (what was asked for -> what answered)"
+query "
+select coalesce(nullif(\"model_group\",''),'?') as tier,
+       coalesce(nullif(model,''),'?') as model,
+       count(*) as calls,
+       round(avg(extract(epoch from (\"endTime\"-\"startTime\")))::numeric,1) as avg_sec,
+       round(max(extract(epoch from (\"endTime\"-\"startTime\")))::numeric,0) as max_sec
+from \"LiteLLM_SpendLogs\"
+where \"startTime\" > (now() at time zone 'UTC') - interval '$DAYS days'
+group by 1,2 having count(*) > 2 order by 3 desc limit 20;"
+
+echo "== the daily peak per tier — this is what the primary model has to withstand"
+query "
+with daily as (
+  select \"startTime\"::date as d, coalesce(nullif(\"model_group\",''),'?') as g, count(*) as n
+  from \"LiteLLM_SpendLogs\" where \"startTime\" > (now() at time zone 'UTC') - interval '$DAYS days' group by 1,2)
+select g as tier, max(n) as peak_per_day, sum(n) as total, round(avg(n)) as average
+from daily group by 1 order by 2 desc limit 12;"
+
+echo "== how much time each tier ate (total waiting)"
+query "
+select coalesce(nullif(\"model_group\",''),'?') as tier,
+       count(*) as calls,
+       round(sum(extract(epoch from (\"endTime\"-\"startTime\")))/60::numeric,1) as minutes
+from \"LiteLLM_SpendLogs\"
+where \"startTime\" > (now() at time zone 'UTC') - interval '$DAYS days'
+group by 1 order by 3 desc nulls last limit 12;"
+
+exit "$rc"

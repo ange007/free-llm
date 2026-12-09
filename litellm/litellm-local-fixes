@@ -1,0 +1,374 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""litellm-local-fixes - put the gateway's two local LiteLLM fixes back into whatever LiteLLM is installed.
+
+    litellm-local-fixes [--tool-dir DIR] [--check]
+
+Run inside the gateway, as root, with the system python3 (stdlib only). The update tool's `litellm <v>
+--post-install` step pushes it there and runs it right after the
+new version is installed and its Prisma client generated, before the proxy restarts; rc != 0 rolls the
+upgrade back. `--check` reports and changes nothing (rc 0 = nothing to do, 1 = a fix would be applied,
+2 = it would refuse).
+
+WHAT, AND WHY (each measured, not guessed)
+-----------------------------------------
+Both diffs were read against the pristine litellm 1.99.0 wheel from PyPI (2026-09-23): 104's
+`prisma_client.py` differs from it in exactly one line, `types/router.py` in exactly the seven lines
+added below, and the `.bak-*` files next to them on 104 have the wheel's md5 (80bcc1f0..., ba124fd1...).
+This script applied to that wheel reproduces 104's live files byte for byte (01905feb..., e8cf6313...).
+
+1. prisma_write_engine - `litellm/proxy/db/prisma_client.py`, `PrismaWrapper._write_engine`:
+       prisma_client._Prisma__engine = engine   ->   prisma_client._engine = engine
+   LiteLLM writes the engine to the name-mangled slot prisma-client-py <0.13 had. The gateway runs
+   prisma 0.15.0 (the `--with prisma` in uv's receipt is unpinned; litellm allows prisma>=0.11.0,<1.0 but
+   only tests 0.11.0), whose `Prisma` is `__slots__` with the engine in `_internal_engine` behind a public
+   `_engine` property that has a setter - so the write raises AttributeError. 0.11.0's generated client
+   has the same `_engine` setter (read from its client.py.jinja), so the fix is right for both.
+   Incident (2026-09-14):
+   134 `engine_process_death` a day, each one ending in a deaf proxy and a SIGKILL restart
+   (8 restarts in 126 minutes), because the reconnect path died on this line. The update tool's own throwaway
+   on an unpatched 1.99.0 printed `connect(): 'Prisma' object has no attribute '_Prisma__engine'`.
+   Upstream: BerriAI/litellm#39114 (issue, open), #39117 (the same one-line fix, open, not merged);
+   still present in 1.102.1 and on main at 5db8543 (2026-09-23).
+
+2. router_message - `litellm/types/router.py`, `RouterRateLimitErrorBasic` / `RouterRateLimitError`:
+   `self.message = _message` before `super().__init__(_message)`. Both are bare ValueErrors with no
+   `.message`, and router.py only appends "Received Model Group=... / Available Model Group Fallbacks=..."
+   when `hasattr(original_exception, "message")`, so a hop rejected by the router's own rpm pre-call
+   check vanishes from the fallback-chain error text. `str(e)` is unchanged. Incident:
+   a fallback chain gave up after two hops with three still
+   listed (2026-09-15 07:25:43). Upstream: no issue or PR sets `.message` (searched
+   2026-09-23; #40958 only re-bases both classes, #40995 rewrote RouterRateLimitError's message and is
+   merged on main - the anchor below is the `super().__init__(_message)` line, so it survives that).
+   Still present in 1.102.1 and on main.
+
+HOW
+---
+Each fix is found by the AST, not by line number, and the source line it touches must read exactly as
+expected, or the script refuses (rc 2) naming what it found. A fix is "needed" only when the exact broken
+form is there AND the file still matches its wheel's RECORD hash (nobody else edited it); it is a no-op
+when our form is already there (a re-run) or when the broken form is gone and a probe in
+the tool's own python shows the behaviour is right (upstream fixed it some other way). Anything else
+refuses. Writing: ast.parse of old and new, `.bak-litellm-local-fixes` of the unpatched file, temp file
+with the old mode + fsync + os.replace (a new inode, so the update tool's `cp -al` backup keeps the old file),
+the stale .pyc removed. After: md5 of the file == md5 of what was built, mode kept, a second pass finds
+nothing to do, and the probe - a fresh process importing the installed litellm - proves both behaviours:
+`_write_engine` then `_read_engine` on a real generated `Prisma()` returns the same engine, and both
+errors carry `.message == str(e)`. If the probe fails after a write, the file is put back and rc is 1.
+"""
+import argparse
+import ast
+import base64
+import csv
+import glob
+import hashlib
+import io
+import json
+import os
+import subprocess
+import sys
+
+SLUG = "litellm-local-fixes"
+TOOL_DIR = "/root/.local/share/uv/tools/litellm"
+
+PRISMA_REL = "litellm/proxy/db/prisma_client.py"
+ROUTER_REL = "litellm/types/router.py"
+PRISMA_OLD = "prisma_client._Prisma__engine = engine"
+PRISMA_NEW = "prisma_client._engine = engine"
+ROUTER_CLASSES = (
+    ("RouterRateLimitErrorBasic", [
+        "# a fallback chain gives up after two hops: a plain ValueError has no",
+        "# `.message`, so `async_function_with_fallbacks_common_utils`'s `hasattr(..., \"message\")`",
+        "# guard can never attach \"Received Model Group=.../Available Model Group Fallbacks=...\" to",
+        "# this exception - the hop it fired on disappears from the fallback-chain error text.",
+        "self.message = _message",
+    ]),
+    ("RouterRateLimitError", [
+        "# Same reason as RouterRateLimitErrorBasic above.",
+        "self.message = _message",
+    ]),
+)
+
+# Runs in the tool's own python, a fresh process each time, so it sees the file as it is on disk now.
+PROBE = r'''
+import json, sys
+out = {}
+try:
+    import importlib.metadata as md
+    out["litellm"] = md.version("litellm")
+    out["prisma"] = md.version("prisma")
+except Exception as exc:
+    out["versions_error"] = repr(exc)[:200]
+try:
+    from litellm.types.router import RouterRateLimitErrorBasic, RouterRateLimitError
+    a = RouterRateLimitErrorBasic(model="probe")
+    b = RouterRateLimitError(model="probe", cooldown_time=1.0, enable_pre_call_checks=True, cooldown_list=[])
+    out["router_message"] = all(getattr(e, "message", None) == str(e) for e in (a, b))
+except Exception as exc:
+    out["router_message"] = None
+    out["router_error"] = repr(exc)[:300]
+try:
+    from prisma import Prisma
+    from litellm.proxy.db.prisma_client import PrismaWrapper
+
+    class _Engine(object):
+        def stop(self, *a, **k):
+            pass
+
+        def close(self, *a, **k):
+            pass
+
+    client = Prisma()
+    engine = _Engine()
+    try:
+        PrismaWrapper._write_engine(client, engine)
+        out["prisma_write_engine"] = PrismaWrapper._read_engine(client) is engine
+    except AttributeError as exc:
+        out["prisma_write_engine"] = False
+        out["prisma_error"] = repr(exc)[:300]
+    finally:
+        try:
+            object.__setattr__(client, "_internal_engine", None)
+        except Exception:
+            pass
+except Exception as exc:
+    out["prisma_write_engine"] = None
+    out["prisma_error"] = repr(exc)[:300]
+sys.stdout.write(json.dumps(out))
+'''
+
+
+class Refuse(Exception):
+    pass
+
+
+def md5(data):
+    return hashlib.md5(data).hexdigest()
+
+
+def site_packages(tool_dir):
+    found = glob.glob(os.path.join(tool_dir, "lib", "python3*", "site-packages", "litellm", "__init__.py"))
+    if len(found) != 1:
+        raise Refuse("expected one litellm under %s/lib/python3*/site-packages, found %d" % (tool_dir, len(found)))
+    return os.path.dirname(os.path.dirname(found[0]))
+
+
+def record_hashes(sp):
+    """{relative path: 'algo=digest'} from litellm's own wheel RECORD."""
+    infos = glob.glob(os.path.join(sp, "litellm-*.dist-info", "RECORD"))
+    if len(infos) != 1:
+        raise Refuse("expected one litellm-*.dist-info/RECORD in %s, found %d" % (sp, len(infos)))
+    rows = list(csv.reader(io.open(infos[0], encoding="utf-8")))
+    return dict((r[0], r[1]) for r in rows if len(r) >= 2 and r[1])
+
+
+def pristine(data, want):
+    if not want:
+        return False
+    algo, _, digest = want.partition("=")
+    got = base64.urlsafe_b64encode(hashlib.new(algo, data).digest()).rstrip(b"=").decode()
+    return got == digest
+
+
+def probe(tool_dir):
+    py = os.path.join(tool_dir, "bin", "python")
+    done = subprocess.run([py, "-c", PROBE], capture_output=True, text=True, timeout=300,
+                          env={"PATH": os.path.join(tool_dir, "bin") + ":/usr/local/bin:/usr/bin:/bin",
+                               "HOME": os.environ.get("HOME", "/root"), "PYTHONDONTWRITEBYTECODE": "1"})
+    try:
+        return json.loads(done.stdout.strip().splitlines()[-1])
+    except (ValueError, IndexError):
+        raise Refuse("the probe in %s did not answer (rc %s): %s" % (py, done.returncode, (done.stderr or "")[-300:]))
+
+
+def attr_target(node, obj, attr):
+    return isinstance(node, ast.Attribute) and node.attr == attr and isinstance(node.value, ast.Name) \
+        and node.value.id == obj
+
+
+def assigns(func, obj, attr):
+    """Every statement in `func` (any depth) that assigns obj.attr."""
+    hits = []
+    for node in ast.walk(func):
+        targets = node.targets if isinstance(node, ast.Assign) else \
+            [node.target] if isinstance(node, (ast.AnnAssign, ast.AugAssign)) and getattr(node, "value", None) is not None else []
+        if any(attr_target(t, obj, attr) for t in targets):
+            hits.append(node)
+    return hits
+
+
+# --------------------------------------------------------------------------- fix 1: prisma_write_engine
+def plan_prisma(text):
+    """-> ('needed', new_text, detail) | ('done', None, detail) | ('gone', None, detail); raises Refuse."""
+    tree = ast.parse(text)
+    lines = text.split("\n")
+    funcs = [n for n in ast.walk(tree) if isinstance(n, ast.FunctionDef) and n.name == "_write_engine"]
+    old = [n for n in ast.walk(tree) if isinstance(n, ast.Assign) and any(attr_target(t, "prisma_client", "_Prisma__engine") for t in n.targets)]
+    if len(funcs) > 1:
+        raise Refuse("prisma_write_engine: %d functions named _write_engine" % len(funcs))
+    if not funcs:
+        if old:
+            raise Refuse("prisma_write_engine: _Prisma__engine is still written (line %s) but _write_engine is gone" % old[0].lineno)
+        return "gone", None, "no _write_engine and no write to _Prisma__engine"
+    func = funcs[0]
+    broken = assigns(func, "prisma_client", "_Prisma__engine")
+    fixed = assigns(func, "prisma_client", "_engine")
+    outside = [n for n in old if n not in broken]
+    if outside:
+        raise Refuse("prisma_write_engine: _Prisma__engine is also written outside _write_engine, line %s - "
+                     "a site this fix does not cover" % ", ".join(str(n.lineno) for n in outside))
+    if broken and fixed:
+        raise Refuse("prisma_write_engine: _write_engine (line %d) writes both _Prisma__engine and _engine" % func.lineno)
+    if fixed:
+        return "done", None, "_write_engine already writes the public _engine setter (line %d)" % fixed[0].lineno
+    if len(broken) != 1:
+        return "gone", None, "_write_engine (line %d) no longer writes _Prisma__engine" % func.lineno
+    node = broken[0]
+    line = lines[node.lineno - 1]
+    indent = line[:len(line) - len(line.lstrip())]
+    if line != indent + PRISMA_OLD or node.end_lineno != node.lineno:
+        raise Refuse("prisma_write_engine: line %d reads %r, not the exact %r" % (node.lineno, line.strip(), PRISMA_OLD))
+    lines[node.lineno - 1] = indent + PRISMA_NEW
+    return "needed", "\n".join(lines), "line %d: %s -> %s" % (node.lineno, PRISMA_OLD, PRISMA_NEW)
+
+
+# --------------------------------------------------------------------------- fix 2: router_message
+def plan_router(text):
+    tree = ast.parse(text)
+    lines = text.split("\n")
+    inserts = []
+    already = []
+    for cls_name, added in ROUTER_CLASSES:
+        classes = [n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == cls_name]
+        if len(classes) != 1:
+            raise Refuse("router_message: %d top-level classes named %s" % (len(classes), cls_name))
+        cls = classes[0]
+        inits = [n for n in cls.body if isinstance(n, ast.FunctionDef) and n.name == "__init__"]
+        if len(inits) != 1:
+            raise Refuse("router_message: %s has %d __init__" % (cls_name, len(inits)))
+        init = inits[0]
+        if assigns(init, "self", "message"):
+            already.append(cls_name)
+            continue
+        if any(isinstance(n, ast.FunctionDef) and n.name == "message" for n in cls.body) or \
+                any(isinstance(n, (ast.Assign, ast.AnnAssign)) and "message" in
+                    [getattr(t, "id", None) for t in (n.targets if isinstance(n, ast.Assign) else [n.target])]
+                    for n in cls.body):
+            already.append(cls_name + " (class-level message)")
+            continue
+        calls = [s for s in init.body if isinstance(s, ast.Expr) and isinstance(s.value, ast.Call)
+                 and isinstance(s.value.func, ast.Attribute) and s.value.func.attr == "__init__"
+                 and isinstance(s.value.func.value, ast.Call) and getattr(s.value.func.value.func, "id", None) == "super"]
+        if len(calls) != 1:
+            raise Refuse("router_message: %s.__init__ has %d top-level super().__init__ calls, expected 1" % (cls_name, len(calls)))
+        call = calls[0]
+        line = lines[call.lineno - 1]
+        indent = line[:len(line) - len(line.lstrip())]
+        if line != indent + "super().__init__(_message)" or call.end_lineno != call.lineno:
+            raise Refuse("router_message: %s.__init__ line %d reads %r, not the exact super().__init__(_message)"
+                         % (cls_name, call.lineno, line.strip()))
+        bound = [s for s in init.body if s.lineno < call.lineno and (
+            (isinstance(s, ast.Assign) and any(getattr(t, "id", None) == "_message" for t in s.targets))
+            or (isinstance(s, ast.AnnAssign) and getattr(s.target, "id", None) == "_message" and s.value is not None))]
+        if not bound:
+            raise Refuse("router_message: %s.__init__ passes _message but never assigns it first" % cls_name)
+        inserts.append((call.lineno, [indent + a for a in added], cls_name))
+    if not inserts:
+        return "done", None, "both errors already set .message: %s" % ", ".join(already)
+    for lineno, block, _ in sorted(inserts, reverse=True):
+        lines[lineno - 1:lineno - 1] = block
+    return "needed", "\n".join(lines), "self.message = _message before super().__init__ in %s%s" % (
+        ", ".join("%s (line %d)" % (c, n) for n, _, c in inserts),
+        "; already set in %s" % ", ".join(already) if already else "")
+
+
+FIXES = (("prisma_write_engine", PRISMA_REL, plan_prisma), ("router_message", ROUTER_REL, plan_router))
+
+
+def write(path, new_text, old_bytes):
+    mode = os.stat(path).st_mode & 0o7777
+    with open(path + ".bak-" + SLUG, "wb") as fh:
+        fh.write(old_bytes)
+    tmp = path + ".tmp-" + SLUG
+    with open(tmp, "wb") as fh:
+        fh.write(new_text.encode("utf-8"))
+        fh.flush()
+        os.fsync(fh.fileno())
+    os.chmod(tmp, mode)
+    os.replace(tmp, path)
+    stem = os.path.splitext(os.path.basename(path))[0]
+    for pyc in glob.glob(os.path.join(os.path.dirname(path), "__pycache__", stem + ".*.pyc")):
+        os.remove(pyc)
+    return mode
+
+
+def restore(path, old_bytes, mode):
+    tmp = path + ".tmp-" + SLUG
+    with open(tmp, "wb") as fh:
+        fh.write(old_bytes)
+    os.chmod(tmp, mode)
+    os.replace(tmp, path)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument("--tool-dir", default=TOOL_DIR, help="the uv tool environment (default %s)" % TOOL_DIR)
+    parser.add_argument("--check", action="store_true", help="report only; rc 0 nothing to do, 1 would apply, 2 would refuse")
+    args = parser.parse_args()
+    try:
+        sp = site_packages(args.tool_dir)
+        record = record_hashes(sp)
+        before = probe(args.tool_dir)
+        print("  litellm %s, prisma %s, in %s" % (before.get("litellm"), before.get("prisma"), sp))
+        plans = []
+        for name, rel, plan in FIXES:
+            path = os.path.join(sp, rel)
+            old_bytes = open(path, "rb").read()
+            old_text = old_bytes.decode("utf-8")
+            state, new_text, detail = plan(old_text)
+            if state == "needed":
+                if not pristine(old_bytes, record.get(rel)):
+                    raise Refuse("%s: %s carries the broken form but does not match its wheel RECORD - "
+                                 "something else edited it; look before patching" % (name, rel))
+                ast.parse(new_text)
+            elif state == "gone":
+                if before.get(name) is not True:
+                    raise Refuse("%s: the exact broken form is gone from %s (%s) and the probe does not show "
+                                 "the behaviour fixed (%s) - check by hand"
+                                 % (name, rel, detail, before.get(name.split("_")[0] + "_error") or before.get(name)))
+                detail = "upstream changed it and the probe passes: " + detail
+            print("  %-19s %-6s %s" % (name, {"needed": "apply", "done": "ok", "gone": "ok"}[state], detail))
+            plans.append((name, path, state, new_text, old_bytes))
+        needed = [p for p in plans if p[2] == "needed"]
+        if args.check:
+            print("litellm-local-fixes --check: %s" % (", ".join(p[0] for p in needed) + " would be applied" if needed else "nothing to do"))
+            return 1 if needed else 0
+        written = []
+        for name, path, state, new_text, old_bytes in needed:
+            mode = write(path, new_text, old_bytes)
+            written.append((name, path, old_bytes, mode))
+            got = open(path, "rb").read()
+            assert md5(got) == md5(new_text.encode("utf-8")), "%s: md5 on disk differs from what was built" % path
+            assert os.stat(path).st_mode & 0o7777 == mode, "%s: mode changed" % path
+            print("  %-19s wrote  md5 %s -> %s, mode %o, backup %s" % (name, md5(old_bytes), md5(got), mode,
+                                                                    os.path.basename(path) + ".bak-" + SLUG))
+        for name, rel, plan in FIXES:
+            state, _, detail = plan(open(os.path.join(sp, rel), "rb").read().decode("utf-8"))
+            assert state in ("done", "gone"), "%s: a second pass still finds work (%s)" % (name, detail)
+        after = probe(args.tool_dir) if written else before
+        bad = [n for n, _, _ in FIXES if after.get(n) is not True]
+        if bad:
+            for name, path, old_bytes, mode in written:
+                restore(path, old_bytes, mode)
+            print("[!!] probe after the change: %s - files put back" % json.dumps(after)[:400], file=sys.stderr)
+            return 1
+        print("litellm-local-fixes: litellm %s: %s" % (after.get("litellm"), ", ".join(
+            "%s=%s" % (n, "applied" if n in [w[0] for w in written] else "already") for n, _, _ in FIXES)))
+        return 0
+    except Refuse as exc:
+        print("[!!] REFUSING: %s" % exc, file=sys.stderr)
+        return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())

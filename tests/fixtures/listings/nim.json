@@ -1,0 +1,305 @@
+{
+ "data": [
+  {
+   "created": 735790403,
+   "id": "01-ai/yi-large",
+   "object": "model",
+   "owned_by": "01-ai"
+  },
+  {
+   "created": 735790403,
+   "id": "adept/fuyu-8b",
+   "object": "model",
+   "owned_by": "adept"
+  },
+  {
+   "created": 735790403,
+   "id": "ai21labs/jamba-1.5-large-instruct",
+   "object": "model",
+   "owned_by": "ai21labs"
+  },
+  {
+   "created": 735790403,
+   "id": "aisingapore/sea-lion-7b-instruct",
+   "object": "model",
+   "owned_by": "aisingapore"
+  },
+  {
+   "created": 735790403,
+   "id": "bigcode/starcoder2-15b",
+   "object": "model",
+   "owned_by": "bigcode"
+  },
+  {
+   "created": 735790403,
+   "id": "databricks/dbrx-instruct",
+   "object": "model",
+   "owned_by": "databricks"
+  },
+  {
+   "created": 735790403,
+   "id": "deepseek-ai/deepseek-coder-6.7b-instruct",
+   "object": "model",
+   "owned_by": "deepseek-ai"
+  },
+  {
+   "created": 735790403,
+   "id": "deepseek-ai/deepseek-v4.1-flash",
+   "object": "model",
+   "owned_by": "deepseek-ai"
+  },
+  {
+   "created": 735790403,
+   "id": "google/codegemma-1.1-7b",
+   "object": "model",
+   "owned_by": "google"
+  },
+  {
+   "created": 735790403,
+   "id": "google/codegemma-7b",
+   "object": "model",
+   "owned_by": "google"
+  },
+  {
+   "created": 735790403,
+   "id": "google/deplot",
+   "object": "model",
+   "owned_by": "google"
+  },
+  {
+   "created": 735790403,
+   "id": "google/diffusiongemma-26b-a4b-it",
+   "object": "model",
+   "owned_by": "google"
+  },
+  {
+   "created": 735790403,
+   "id": "google/gemma-2b",
+   "object": "model",
+   "owned_by": "google"
+  },
+  {
+   "created": 735790403,
+   "id": "google/gemma-3-12b-it",
+   "object": "model",
+   "owned_by": "google"
+  },
+  {
+   "created": 735790403,
+   "id": "google/gemma-3-4b-it",
+   "object": "model",
+   "owned_by": "google"
+  },
+  {
+   "created": 735790403,
+   "id": "google/gemma-4-31b-it",
+   "object": "model",
+   "owned_by": "google"
+  },
+  {
+   "created": 735790403,
+   "id": "google/recurrentgemma-2b",
+   "object": "model",
+   "owned_by": "google"
+  },
+  {
+   "created": 735790403,
+   "id": "ibm/granite-3.0-3b-a800m-instruct",
+   "object": "model",
+   "owned_by": "ibm"
+  },
+  {
+   "created": 735790403,
+   "id": "ibm/granite-3.0-8b-instruct",
+   "object": "model",
+   "owned_by": "ibm"
+  },
+  {
+   "created": 735790403,
+   "id": "ibm/granite-34b-code-instruct",
+   "object": "model",
+   "owned_by": "ibm"
+  },
+  {
+   "created": 735790403,
+   "id": "ibm/granite-8b-code-instruct",
+   "object": "model",
+   "owned_by": "ibm"
+  },
+  {
+   "created": 735790403,
+   "id": "meta/codellama-70b",
+   "object": "model",
+   "owned_by": "meta"
+  },
+  {
+   "created": 735790403,
+   "id": "meta/llama-3.2-90b-vision-instruct",
+   "object": "model",
+   "owned_by": "meta"
+  },
+  {
+   "created": 735790403,
+   "id": "meta/llama-guard-4-12b",
+   "object": "model",
+   "owned_by": "meta"
+  },
+  {
+   "created": 735790403,
+   "id": "meta/llama2-70b",
+   "object": "model",
+   "owned_by": "meta"
+  },
+  {
+   "created": 735790403,
+   "id": "meta/muse-glimmer-30b",
+   "object": "model",
+   "owned_by": "meta"
+  },
+  {
+   "created": 735790403,
+   "id": "microsoft/kosmos-2",
+   "object": "model",
+   "owned_by": "microsoft"
+  },
+  {
+   "created": 735790403,
+   "id": "microsoft/phi-3-vision-128k-instruct",
+   "object": "model",
+   "owned_by": "microsoft"
+  },
+  {
+   "created": 735790403,
+   "id": "microsoft/phi-3.5-moe-instruct",
+   "object": "model",
+   "owned_by": "microsoft"
+  },
+  {
+   "created": 735790403,
+   "id": "minimaxai/minimax-m3.1-flash",
+   "object": "model",
+   "owned_by": "minimaxai"
+  },
+  {
+   "created": 735790403,
+   "id": "mistralai/codestral-22b-instruct-v0.1",
+   "object": "model",
+   "owned_by": "mistralai"
+  },
+  {
+   "created": 735790403,
+   "id": "mistralai/mistral-7b-instruct-v0.3",
+   "object": "model",
+   "owned_by": "mistralai"
+  },
+  {
+   "created": 735790403,
+   "id": "mistralai/mistral-large",
+   "object": "model",
+   "owned_by": "mistralai"
+  },
+  {
+   "created": 735790403,
+   "id": "mistralai/mistral-large-2-instruct",
+   "object": "model",
+   "owned_by": "mistralai"
+  },
+  {
+   "created": 735790403,
+   "id": "mistralai/mistral-large-4-1t-a52b",
+   "object": "model",
+   "owned_by": "mistralai"
+  },
+  {
+   "created": 735790403,
+   "id": "mistralai/mixtral-8x22b-v0.1",
+   "object": "model",
+   "owned_by": "mistralai"
+  },
+  {
+   "created": 735790403,
+   "id": "moonshotai/kimi-k2.6",
+   "object": "model",
+   "owned_by": "moonshotai"
+  },
+  {
+   "created": 735790403,
+   "id": "nv-mistralai/mistral-nemo-12b-instruct",
+   "object": "model",
+   "owned_by": "nv-mistralai"
+  },
+  {
+   "created": 735790403,
+   "id": "nvidia/ai-synthetic-video-detector",
+   "object": "model",
+   "owned_by": "nvidia"
+  },
+  {
+   "created": 735790403,
+   "id": "nvidia/cosmos-reason2-8b",
+   "object": "model",
+   "owned_by": "nvidia"
+  },
+  {
+   "created": 735790403,
+   "id": "nvidia/embed-qa-4",
+   "object": "model",
+   "owned_by": "nvidia"
+  },
+  {
+   "created": 735790403,
+   "id": "nvidia/ising-calibration-1.5-31b",
+   "object": "model",
+   "owned_by": "nvidia"
+  },
+  {
+   "created": 735790403,
+   "id": "nvidia/llama-3.1-nemoguard-8b-content-safety",
+   "object": "model",
+   "owned_by": "nvidia"
+  },
+  {
+   "created": 735790403,
+   "id": "nvidia/llama-3.1-nemoguard-8b-topic-control",
+   "object": "model",
+   "owned_by": "nvidia"
+  },
+  {
+   "created": 735790403,
+   "id": "nvidia/llama-3.1-nemotron-51b-instruct",
+   "object": "model",
+   "owned_by": "nvidia"
+  },
+  {
+   "created": 735790403,
+   "id": "nvidia/llama-3.1-nemotron-70b-instruct",
+   "object": "model",
+   "owned_by": "nvidia"
+  },
+  {
+   "created": 735790403,
+   "id": "nvidia/llama-3.1-nemotron-safety-guard-8b-v3",
+   "object": "model",
+   "owned_by": "nvidia"
+  },
+  {
+   "created": 735790403,
+   "id": "nvidia/llama-3.1-nemotron-ultra-253b-v1",
+   "object": "model",
+   "owned_by": "nvidia"
+  },
+  {
+   "created": 735790403,
+   "id": "nvidia/llama-3.2-nemoretriever-1b-vlm-embed-v1",
+   "object": "model",
+   "owned_by": "nvidia"
+  },
+  {
+   "created": 735790403,
+   "id": "nvidia/llama-3.2-nv-embedqa-1b-v1",
+   "object": "model",
+   "owned_by": "nvidia"
+  }
+ ],
+ "object": "list"
+}

@@ -1,0 +1,348 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""Re-plan once when a spent or paused provider is due back.
+
+A provider whose allowance ran out leaves the lanes - the router's `quota_gate` stops asking it, `model-plan`
+stops planning it - and until now it returned only when somebody ran `model-plan --apply --write` by hand
+(2026-10-04: the operator re-planned at 00:14 UTC to bring OpenRouter, reset at 00:00, back to the room lanes).
+This timer (quota-replan.timer, every 5 minutes) does that, and says so once.
+
+The same tick runs `model-plan --adapt`: each chain row's timeout and slow mark
+follow its deployment's last 30 minutes in the spend log - no model is called, a timeout-only write restarts
+nothing. A failing mark that moves is a gateway hold from the next read of config.yaml (`quota_gate` leaves the link out of the candidate list at call time); no plan is asked for it,
+and neither is one for a slow mark (the planner reads neither).
+
+What it watches, all read through `quota_gate.spent_now` / `quota_402` (one reader of the state):
+
+  clock     any basket with a spent window in quota-state.json (until the window's reset), a provider
+            paused in providers.yaml with a `retry_after` date: due at that time. Once it has passed and the
+            quota state has been read since (the row's `read_at` >= the reset; or 20 minutes went by), the counter has reset.
+  probe     a provider failing with HTTP 402 in providers-state.json - a spent allowance (a Mistral month),
+            not a ban: at its return time (reset header or docs, monthly allowances asked daily, unknown ones
+            every 6 h) ONE cheap call through `model-probe`. Answers: it is back. 402 again after the return
+            time: only now is it permanent (`permanent` in quota-replan.json, which `model-plan` reads) and
+            one warn notice says so. Anything else (429, timeout): asked again later.
+
+When at least one provider is back it runs `model-plan --apply --write` ONCE for all of them - model-plan
+installs the chains and reloads litellm by the usual path - then removes them from the waiting list and
+sends one info notice through the notice hook. A failed run keeps them waiting and tries again in 15 minutes.
+
+    quota-replan             the timer's call
+    quota-replan --status    the waiting providers: "back at HH:MM / next check HH:MM"
+    quota-replan --dry-run   say what would be done, do nothing
+
+State: /etc/litellm/quota-replan.json {waiting, permanent, cleared, checked, last_replan}.
+"""
+import argparse
+import importlib.machinery
+import importlib.util
+import os
+import subprocess
+import sys
+import time
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+ETC = os.environ.get("QUOTA_REPLAN_DIR", "/etc/litellm")
+for _base in (ETC, HERE):
+    if os.path.isfile(os.path.join(_base, "gateway_store.py")) and _base not in sys.path:
+        sys.path.insert(0, _base)
+import gateway_store                                               # noqa: E402  (the one door to every JSON store)
+import filestore as fs                                              # noqa: E402  (gateway_store has put it on the path: the one door every file is written through)
+# The consumer's notice hook (`lib/notify.py`): the gateway tells nobody by itself, it runs the hook FREE_LLM_NOTIFY names.
+for _lib in (os.environ.get("FREE_LLM_LIB"), os.path.join(HERE, "lib"), "/usr/local/lib/free-llm"):
+    if _lib and os.path.isfile(os.path.join(_lib, "notify.py")):
+        sys.path.append(_lib)
+        break
+import notify as hook                                              # noqa: E402
+
+STATE_FILE = gateway_store.store_path("quota-replan", directory=ETC)
+LOCK_FILE = os.environ.get("QUOTA_REPLAN_LOCK", "/run/quota-replan.lock")
+MODEL_PLAN = os.environ.get("QUOTA_REPLAN_PLAN", "/usr/local/bin/model-plan")
+MODEL_PROBE = os.environ.get("QUOTA_REPLAN_PROBE", "/usr/local/bin/model-probe")
+GRACE = 20 * 60                       # a quota state not refreshed this long after the reset is believed anyway
+RETRY = 15 * 60                       # a failed re-plan is tried again after this
+OWNER_RECHECK = 60 * 60               # a provider waiting on the owner (a payment method) is asked again after this
+OTHER_RECHECK = 60 * 60              # a probe that got neither an answer nor a 402 is asked again after this
+PLAN_TIMEOUT = 1500
+ADAPT_TIMEOUT = 180
+
+
+def say(text):
+    print(text, flush=True)
+
+
+def load_gate():
+    """quota_gate.py: beside the live files, else beside this script (a checkout)."""
+    for base in (ETC, HERE):
+        path = os.path.join(base, "quota_gate.py")
+        if os.path.isfile(path):
+            spec = importlib.util.spec_from_file_location("quota_gate_for_replan", path)
+            module = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(module)
+            return module
+    raise SystemExit("quota-replan: quota_gate.py is not installed (looked in %s and %s)" % (ETC, HERE))
+
+
+def read_json(where, default):
+    """A store by name (or path), `default` when it is missing or not the shape the caller expects."""
+    data = gateway_store.read_json(gateway_store.store_path(where, directory=ETC), default)
+    return data if isinstance(data, type(default)) else default
+
+
+def write_state(state):
+    gateway_store.write_json(STATE_FILE, state)
+
+
+def hhmm(epoch):
+    return time.strftime("%Y-%m-%d %H:%M UTC", time.gmtime(epoch))
+
+
+def notify(severity, kind, text):
+    """One notice through the consumer's hook; a refusal is never fatal."""
+    hook.notify(text, "quota-replan", severity=severity, kind=kind, category="models")
+
+
+def run_plan(lanes=()):
+    """`model-plan --apply --write` through `gateway_store.request_plan` (it installs the chains and reloads litellm
+    itself), for `lanes` only when given. Returns the exit code."""
+    try:
+        done = gateway_store.request_plan(lanes=lanes, timeout=PLAN_TIMEOUT, plan=MODEL_PLAN)
+    except Exception as error:                                # noqa: BLE001
+        say("quota-replan: model-plan could not run: %s" % str(error)[:120])
+        return 1
+    for line in ((done.stdout or "") + (done.stderr or "")).splitlines():
+        say(line)
+    return done.returncode
+
+
+def run_adapt():
+    """`model-plan --adapt`: timeouts, slow flags and failing marks move in place in config.yaml (no restart, no plan). Reads the spend log only; any failure is "nothing moved"."""
+    if not os.path.exists(MODEL_PLAN):
+        return None
+    try:
+        done = subprocess.run([MODEL_PLAN, "--adapt"], timeout=ADAPT_TIMEOUT, capture_output=True, text=True)
+    except Exception as error:                                # noqa: BLE001
+        say("quota-replan: model-plan --adapt could not run: %s" % str(error)[:120])
+        return None
+    for line in (done.stdout or "").splitlines():
+        if line.strip().startswith("adapt"):
+            say("quota-replan: " + line.strip())
+    return None
+
+
+def pick_model(basket):
+    """One model to ask a provider with: the last one that answered, else the first the catalogue lists."""
+    store = read_json("probe", {})
+    answered = sorted(((row.get("ts") or 0, key.split("|", 1)[1]) for key, row in store.items()
+                       if key.startswith(basket + "|") and isinstance(row, dict) and row.get("ok")), reverse=True)
+    if answered:
+        return answered[0][1]
+    catalog = read_json("model-catalog", {})
+    ids = [str(item["id"]) for item in ((catalog.get("models") or {}).get(basket) or []) if item.get("id")]
+    try:                        # a free tier behind a payment method: ask with a model it covers (free_tier.probe_first)
+        for base in (ETC, HERE):
+            if os.path.isfile(os.path.join(base, "free_tier.py")) and base not in sys.path:
+                sys.path.insert(0, base)
+        import free_tier
+        import provider_map
+        ids = free_tier.probe_first(ids, free_tier.spec_of(provider_map.entry_of(basket)))
+    except Exception:           # noqa: BLE001 - no tier data: the catalogue's own order
+        pass
+    return ids[0] if ids else ""
+
+
+def probe_provider(basket):
+    """"ok" | "402" | "other" - one cheap call through model-probe. Anything unreadable is "other"."""
+    model = pick_model(basket)
+    if not model:
+        return "other"
+    try:
+        loader = importlib.machinery.SourceFileLoader("model_probe_for_replan", MODEL_PROBE)
+        spec = importlib.util.spec_from_loader("model_probe_for_replan", loader)
+        module = importlib.util.module_from_spec(spec)
+        loader.exec_module(module)
+        result = module.probe(basket, model)
+    except Exception:                                         # noqa: BLE001
+        return "other"
+    if result.get("ok"):
+        return "ok"
+    if "HTTP 402" in str(result.get("error") or ""):
+        return "402"
+    return "other"
+
+
+def register(gate, now, state):
+    """Bring `state["waiting"]` up to date with what is spent or paused right now.
+
+    A row appears when a provider is spent, is refreshed while it stays so, and is dropped without a re-plan
+    when the condition vanished before its time (somebody re-planned by hand, or the file changed).
+    """
+    waiting = state.setdefault("waiting", {})
+    spent = gate.spent_now(now, state=state)
+    quota = gate.quota_402(now, state=state)
+    by_provider = {row["provider"]: (basket, row) for basket, row in quota.items()}
+    for provider, (until, why, *_scope) in spent.items():
+        entry = waiting.setdefault(provider, {"seen": now})
+        entry.update({"until": until, "next_check": until, "why": why, "kind": "clock", "basket": provider})
+        if provider in by_provider:
+            basket, row = by_provider[provider]
+            entry.update({"kind": "probe", "basket": basket, "next_check": row["next_check"],
+                          "until": row["retry_at"], "source": row["source"],
+                          "owner": row.get("kind") == "needs_owner", "billing_url": row.get("billing_url") or "",
+                          "reason": row.get("reason") or ""})
+    for provider in [p for p, row in waiting.items() if p not in spent and now < row.get("until", 0)]:
+        say("quota-replan: %s is no longer spent before its time - dropped without a re-plan" % provider)
+        del waiting[provider]
+    return waiting
+
+
+def settled(provider, row, now, gate=None):
+    """True when the counter of a clock provider has reset and the quota state knows it (or the grace is over).
+
+    Generic: the provider's quota-state row says when `quota-watch` read it (`read_at`); a reading made at or after the
+    reset describes the new window. A provider with no row (a date in providers.yaml) has the date as its whole evidence."""
+    if now < row.get("until", 0):
+        return False
+    gate = gate or load_gate()
+    found = gate.quota_row(gate.quota_rows(), row.get("basket") or provider)
+    seen = (found or {}).get("read_at")
+    if seen is None:
+        return True
+    try:
+        if float(seen) >= row["until"]:
+            return True
+    except (TypeError, ValueError):
+        pass
+    return now >= row["until"] + GRACE    # the state has not been re-read since the reset: believe the clock later
+
+
+def check_due(gate, now, state, probe=None):
+    """`(ready, notes)`: the providers to re-plan for now, after one cheap look at each that is due."""
+    probe = probe or probe_provider
+    waiting = state.get("waiting") or {}
+    ready, notes = {}, []
+    for provider, row in sorted(waiting.items()):
+        if now < row.get("next_check", 0):
+            continue
+        if row.get("kind") != "probe":
+            if settled(provider, row, now, gate):
+                ready[provider] = "its counter reset at %s" % hhmm(row["until"])
+            continue
+        basket = row.get("basket") or provider
+        answer = probe(basket)
+        state.setdefault("checked", {})[basket] = now
+        if answer == "ok":
+            state.setdefault("cleared", {})[basket] = now
+            ready[provider] = "it answers again"
+            (state.get("owner_told") or {}).pop(basket, None)
+        elif answer == "402" and row.get("owner"):
+            # The refusal asks for a payment method or a billing step: only the owner can answer it, so it is neither a
+            # ban nor a reset to wait for. Asked again every OWNER_RECHECK; told once, with the page to go to.
+            row["next_check"] = now + OWNER_RECHECK
+            told = state.setdefault("owner_told", {})
+            if not told.get(basket):
+                told[basket] = now
+                notes.append(("warning", "quota-replan-owner-%s" % basket,
+                              "quota-replan: %s needs a step only the owner can take (%s)%s. It stays out of the lanes and is asked again "
+                              "every hour; it comes back by itself once a call answers."
+                              % (basket, row.get("reason") or "billing",
+                                 (" - " + row["billing_url"]) if row.get("billing_url") else "")))
+        elif answer == "402" and now >= row.get("until", 0):
+            state.setdefault("permanent", {})[basket] = now
+            ready[provider] = "its 402 stayed after the return time (%s): a ban, not an allowance" % hhmm(row["until"])
+            notes.append(("warning", "quota-replan-permanent-%s" % basket,
+                          "quota-replan: %s still answers HTTP 402 after its return time (%s). That is not a "
+                          "spent allowance but a ban or an unpaid account; model-plan now plans without it "
+                          "until the 402 goes. Fix the account or the key." % (basket, hhmm(row["until"]))))
+        elif answer == "402":
+            # before the return time (a monthly allowance asked daily): still spent. `checked` moves its next
+            # question a day on; `register` recomputes it on the next pass.
+            row["next_check"] = max(row.get("until", 0), now + 3600)
+        else:
+            row["next_check"] = now + OTHER_RECHECK           # no answer either way: ask again later
+    return ready, notes
+
+
+def tick(now=None, dry=False, probe=None, plan=None, adapt=None):
+    """One pass of the timer. Returns the list of providers a re-plan was run for ([] when none)."""
+    now = time.time() if now is None else now
+    gate = load_gate()
+    state = read_json(STATE_FILE, {})
+    register(gate, now, state)
+    ready, notes = check_due(gate, now, state, probe)
+    for severity, kind, text in notes:
+        if not dry:
+            notify(severity, kind, text)
+    # Every tick also moves the rows' timeouts, slow marks and failing marks by their deployments' recent calls (spend log only). None of them asks for a plan: a failing
+    # mark is a hold the gateway applies at call time (`quota_gate`, from config.yaml), not a reason to reorder a lane.
+    if not dry:
+        (adapt or run_adapt)()
+        state.pop("adapt_retry_at", None)                  # the retry of a plan a failing mark once asked for: nothing asks for it now
+        state.pop("adapt_lanes", None)
+    if not ready:
+        if not dry:
+            write_state(state)
+        return []
+    say("quota-replan: due back: %s" % "; ".join("%s (%s)" % item for item in sorted(ready.items())))
+    if dry:
+        say("quota-replan: dry run - model-plan --apply --write would run once now")
+        return sorted(ready)
+    code = (plan or run_plan)()
+    if code != 0:
+        for provider in ready:
+            row = state["waiting"].get(provider) or {}
+            row["next_check"] = now + RETRY
+            row["attempts"] = int(row.get("attempts") or 0) + 1
+        if max(int((state["waiting"].get(p) or {}).get("attempts") or 0) for p in ready) == 3:
+            notify("warning", "quota-replan-failed", "quota-replan: model-plan --apply --write failed 3 times "
+                   "running for %s (exit %s); it keeps trying every 15 minutes. Run it by hand and read why."
+                   % (", ".join(sorted(ready)), code))
+        write_state(state)
+        say("quota-replan: model-plan --apply --write exited %s - the providers keep waiting, next try in 15 min"
+            % code)
+        return []
+    for provider in ready:
+        state["waiting"].pop(provider, None)
+    state["last_replan"] = {"at": now, "providers": sorted(ready), "reasons": ready}
+    write_state(state)
+    notify("info", "quota-replan-%d" % int(now // 3600),
+           "quota-replan: %s back (%s). model-plan --apply --write ran once and the chains were installed."
+           % (", ".join(sorted(ready)), "; ".join("%s: %s" % item for item in sorted(ready.items()))))
+    return sorted(ready)
+
+
+def status():
+    gate = load_gate()
+    now = time.time()
+    state = read_json(STATE_FILE, {})
+    register(gate, now, state)
+    rows = state.get("waiting") or {}
+    if not rows:
+        say("nothing spent or paused with a return time")
+    for provider, row in sorted(rows.items()):
+        say("%-12s back at %s / next check %s  (%s: %s)" % (provider, hhmm(row["until"]), hhmm(row["next_check"]),
+                                                            row.get("kind"), row.get("why")))
+    for basket, when in sorted((state.get("permanent") or {}).items()):
+        say("%-12s permanent since %s (a 402 that stayed after its return time)" % (basket, hhmm(when)))
+    return 0
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument("--status", action="store_true", help="list the waiting providers and exit")
+    parser.add_argument("--dry-run", action="store_true", help="say what would be done, do nothing")
+    args = parser.parse_args(argv)
+    if args.status:
+        return status()
+    os.makedirs(os.path.dirname(LOCK_FILE) or ".", exist_ok=True)
+    lock = fs.try_lock(LOCK_FILE)
+    if lock is None:
+        say("quota-replan: another run holds the lock - nothing to do")
+        return 0
+    with lock:
+        tick(dry=args.dry_run)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

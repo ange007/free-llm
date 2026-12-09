@@ -1,0 +1,161 @@
+#!/usr/bin/env python3
+"""Check every live chain against the rules the policy claims to enforce, and name each violation.
+
+Every rule here was written after a specific failure: a paid model leading a thousand-step tier; a model with twenty requests
+a day at the head of one that needs fifteen hundred; the local 8B — which answers tool requests with prose — sitting third;
+duplicate blocks turning a tier into a lottery; a model denied by measurement still being served.
+
+The planner is supposed to prevent all of it. This asks the config whether it did, because «I believe it does» is not an
+answer to «does the picker work properly».
+"""
+import io
+import os
+import re
+import subprocess
+import sys
+
+import yaml
+
+for _base in (os.path.dirname(os.path.abspath(__file__)), "/usr/local/lib/free-llm", "/etc/litellm"):
+    if os.path.isfile(os.path.join(_base, "provider_map.py")):
+        sys.path.insert(0, _base)
+        break
+import provider_map                                                # noqa: E402
+import gateway_store                                               # noqa: E402  (the one reader of bench-big.json)
+import lane_policy                                                 # noqa: E402  (the one deny matcher)
+import lane_roles                                                  # noqa: E402  (what each lane is for)
+
+CONFIG = "/etc/litellm/config.yaml"
+POLICY = "/etc/litellm/providers.yaml"
+MODEL_PLAN = "/usr/local/bin/model-plan"
+
+
+def routes():
+    """alias -> underlying model, and how many blocks define each alias."""
+    current, out, counts = None, {}, {}
+    for line in io.open(CONFIG, encoding="utf-8").read().splitlines():
+        stripped = line.strip()
+        found = re.match(r"^- model_name:\s*(\S+)$", stripped)
+        if found:
+            current = found.group(1)
+            counts[current] = counts.get(current, 0) + 1
+        elif stripped.startswith("model:") and current:
+            out.setdefault(current, stripped.split(":", 1)[1].strip())
+            current = None
+    return out, counts
+
+
+def paid_fallback_offences():
+    """Which `paid_fallback_only` lanes carry a paid deployment anywhere but the tail of their chain.
+
+    Asks `model-plan --dry-run` rather than reading `primary.split("/")[0]`. On this gateway `openai/` names
+    both the opencode.ai subscription (fifteen deployments) and the free llm7 account (two) — the prefix
+    cannot tell them apart, only `api_base` can, and `provider_map.deployment_basket` already resolves it
+    against `providers-registry.json`. The gate also reads the whole chain — weighted head, then `-fb1`,
+    `-fb2`, ... — not only the primary, so a paid deployment sitting behind a free head is still seen. This
+    calls that gate instead of carrying a third copy of the judgement (model-usage-json grew one in
+    `endpoint_host()`/`AS_POLICY_BY_HOST`, `llm-stats` a second, `model-plan` itself the original).
+
+    Returns one already-formatted line per offence — "<lane>: <model> (<service>) at step N, while ..." —
+    or an empty list if none were found. A config `model-plan` itself cannot read comes back empty too;
+    the caller has no separate error channel here, so it is folded into the rule violations instead.
+    """
+    try:
+        result = subprocess.run([MODEL_PLAN, "--dry-run", CONFIG],
+                                capture_output=True, text=True, timeout=30)
+    except Exception as e:                                       # noqa: BLE001
+        return ["model-plan --dry-run could not run: %s" % str(e)[:80]]
+    if result.returncode not in (0, 1):
+        return ["model-plan --dry-run failed: %s"
+               % (result.stderr or result.stdout or "no output").strip()[:160]]
+    return [line.strip() for line in result.stdout.splitlines() if re.match(r"^ {5}\S+: ", line)]
+
+
+def main():
+    policy = yaml.safe_load(io.open(POLICY, encoding="utf-8")) or {}
+    bench = gateway_store.read_json("bench-big", {})
+    rows = bench.get("models") if isinstance(bench.get("models"), dict) else bench
+    out, counts = routes()
+
+    fallback_only = set(lane_roles.lanes_where(policy, "paid", "tail"))      # the lanes where paid only falls back
+    needs_tools = set(lane_roles.lanes_where(policy, "tools", True))
+    denied = policy.get("deny") or {}
+    rate_head = policy.get("min_tool_rate")
+    rate_tail = policy.get("min_tool_rate_tail")
+
+    # Asked once, over the endpoint and the whole chain rather than the primary's prefix - see
+    # `paid_fallback_offences()`. A line that is not "<lane>: ..." is model-plan's own failure to answer,
+    # not an offence, and is reported as a rule violation in its own right rather than silently dropped.
+    offences_by_tier = {}
+    problems_from_gate = []
+    if fallback_only:
+        for line in paid_fallback_offences():
+            found = re.match(r"^(\S+): ", line)
+            if found and found.group(1) in fallback_only:
+                offences_by_tier.setdefault(found.group(1), []).append(line)
+            else:
+                problems_from_gate.append(line)
+
+    def measured(model):
+        short = model.split("/")[-1]
+        for key, row in rows.items():
+            if isinstance(row, dict) and key.split("|")[-1].split("/")[-1] == short:
+                return row
+        return {}
+
+    problems, notes = list(problems_from_gate), []
+    for tier in ("code", "plan", "review", "reasoning", "fast", "bulk"):
+        chain = [out.get(tier)] + [out.get("%s-fb%d" % (tier, i)) for i in range(1, 10)]
+        chain = [c for c in chain if c]
+        if not chain:
+            problems.append("%s: there is no chain" % tier)
+            continue
+        notes.append("%-9s %s" % (tier, " -> ".join(c.split("/")[-1] for c in chain)))
+        primary = chain[0]
+        row = measured(primary)
+
+        problems.extend(offences_by_tier.get(tier, ()))
+        if tier in needs_tools:
+            if row.get("tools_ok") is not True:
+                problems.append("%s: the primary (%s) has no confirmed tool call"
+                                % (tier, primary.split("/")[-1]))
+            elif rate_head is not None and row.get("tools_rate") is not None \
+                    and float(row["tools_rate"]) < float(rate_head):
+                problems.append("%s: the primary (%s) calls tools only %s times out of 3"
+                                % (tier, primary.split("/")[-1], row["tools_rate"]))
+            if any(provider_map.is_local(c) for c in chain):
+                problems.append("%s: a local model in the chain of a tier where every step is a call" % tier)
+        for link in chain:
+            short = link.split("/")[-1]
+            hit = next((k for k in denied if lane_policy.deny_matches(k, denied[k], (short,))), None)
+            if hit:
+                rule = denied[hit]
+                tiers = (rule or {}).get("tiers") if isinstance(rule, dict) else None
+                if tiers is None or tier in tiers:
+                    problems.append("%s: a banned model in the chain: %s" % (tier, short))
+        if len(chain) != len(set(chain)):
+            dupes = [c for c in set(chain) if chain.count(c) > 1]
+            problems.append("%s: repeats in the chain (%s)" % (tier, ", ".join(d.split("/")[-1] for d in dupes)))
+        # the local model has to be last, if it is there at all
+        locals_at = [i for i, c in enumerate(chain) if provider_map.is_local(c)]
+        if locals_at and max(locals_at) != len(chain) - 1:
+            problems.append("%s: the local model is not last" % tier)
+
+    dupes = {name: n for name, n in counts.items() if n > 1}
+    if dupes:
+        problems.append("identical routes in the config: %s" % ", ".join(sorted(dupes)))
+
+    print("=== chains ===")
+    for line in notes:
+        print("  " + line)
+    if problems:
+        print("\n=== rule violations ===")
+        for line in problems:
+            print("  [!] " + line)
+        return 1
+    print("\nthe rules hold")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

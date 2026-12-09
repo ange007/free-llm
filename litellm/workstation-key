@@ -1,0 +1,292 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""Issue a key for a workstation: the free lanes and the `<account>:<model>` name of every free deployment only, its own ceiling, and not the master key.
+
+The master key opens every route including the paid ones and has no limit - it stays on the gateway host,
+which is the rule we already follow for the panel. A workstation gets a virtual key instead:
+
+* **models**: the free lanes and the Anthropic aliases in front of them, `lane` first - that is what the
+  launchers set as the model, because it is the alias `model-guard` re-points at whatever it last measured
+  as working. The paid lanes (`plan-paid`, `review-paid`, anything on the opencode purse) are simply not on
+  the list, so an agent left looping on a laptop cannot spend real money.
+* **rpm**: 60. A coding agent in a tight loop is the one thing that empties a free daily allowance in an
+  hour, and the orchestrator's own rooms share that allowance.
+* **budget**: 2 USD a month. Free models bill zero, so this is a tripwire rather than a limit - if it ever
+  moves, something is routing to a paid model and the key stops instead of the invoice growing.
+
+    workstation-key                 issue (or describe) the key aliased `workstation`
+    workstation-key --name pc       one key per machine, so one can be revoked without the others
+    workstation-key --refresh       bring an existing key's model list up to date
+    workstation-key --revoke        delete it
+    workstation-key --paid --budget 20      the paid client key (alias from PAID_CLIENT_ALIAS, default `client-paid`): the free lanes and the
+                                            `-paid` variants, under a LiteLLM budget that is REQUIRED (`--budget` USD, `--budget-duration`, or
+                                            the settings PAID_CLIENT_BUDGET / PAID_CLIENT_BUDGET_DURATION); refused without one. It is the only
+                                            key `paid_variant_gate` lets call a `-paid` variant.
+
+The secret is printed once and not stored here: `/key/info` can always show what a key is *allowed* to do,
+and a lost key is re-issued rather than recovered. That is also why `--refresh` cannot print it again - it
+updates the permissions of a key whose secret only the workstation has.
+"""
+import argparse
+import io
+import json
+import os
+import re
+import sys
+import urllib.error
+import urllib.request
+
+for _base in (os.path.dirname(os.path.abspath(__file__)), "/usr/local/lib/free-llm", "/etc/litellm"):
+    if os.path.isfile(os.path.join(_base, "lane_roles.py")):
+        sys.path.insert(0, _base)
+        break
+try:
+    import lane_roles                                                  # (what each lane is for: the lanes an external agent may call)
+except ImportError:
+    lane_roles = None
+try:
+    import paid_variant_gate                                           # (the setting that names the paid client key's alias)
+except ImportError:
+    paid_variant_gate = None
+try:
+    import callers                                                     # (a host setting: the environment, then hooks.env)
+except ImportError:
+    callers = None
+
+PROXY = "http://127.0.0.1:4000"
+POLICY = os.environ.get("LITELLM_POLICY") or "/etc/litellm/providers.yaml"    # an empty value is unset (AGENTS.md rule 11)
+
+# The fallback only: the list as it was before it was read from the roles (`lane_roles.external_lanes`), used when the policy or the module cannot be read.
+MODELS = ["lane", "agent", "strong", "reasoning", "code", "review", "plan", "fast", "bulk"]
+ALIASES = ["lane", "agent"]
+RPM = 60
+BUDGET = 2.0
+WINDOW = "30d"
+
+
+def master():
+    for line in io.open("/etc/litellm/.env", encoding="utf-8"):
+        if line.startswith("LITELLM_MASTER_KEY="):
+            return line.split("=", 1)[1].strip().strip('"')
+    raise SystemExit("  [!!] no master key on this host")
+
+
+def call(path, body=None, method="GET"):
+    request = urllib.request.Request(
+        PROXY + path, data=json.dumps(body).encode() if body is not None else None, method=method,
+        headers={"Content-Type": "application/json", "Authorization": "Bearer " + master()})
+    try:
+        with urllib.request.urlopen(request, timeout=120) as response:
+            return json.load(response), ""
+    except urllib.error.HTTPError as error:
+        return None, "HTTP %s: %s" % (error.code, error.read().decode("utf-8", "replace")[:200])
+    except Exception as error:                                    # noqa: BLE001
+        return None, str(error)[:200]
+
+
+def find(alias):
+    """The row for this alias, or None.
+
+    `return_full_object` is not optional: without it the listing is a list of token hashes, every row fails
+    the alias test, and the tool concludes the key does not exist - then `/key/generate` refuses the
+    duplicate alias with a bare 400. That was the actual behaviour before this was fixed.
+
+    Paged, because the endpoint caps `size` at 100 and answers 422 above it - and this gateway holds one key
+    per room, so a hundred is a page and not the whole list.
+    """
+    for page in range(1, 21):
+        listing, error = call("/key/list?return_full_object=true&size=100&page=%d" % page)
+        if error:
+            return None, error
+        rows = listing.get("keys") if isinstance(listing, dict) else None
+        if not rows:
+            return None, ""
+        for row in rows:
+            if isinstance(row, dict) and row.get("key_alias") == alias:
+                return row, ""
+    return None, ""
+
+
+def public_names():
+    """The `<account>:<model>` names the gateway serves for FREE deployments (`/model/info`: `model_info.public` and `price_class` `free`, both written by the
+    planner). A paid, included or unknown deployment is never listed, so a workstation key is never granted one. Raises SystemExit when the list cannot be
+    read: a key updated without its names would lose them."""
+    info, error = call("/model/info")
+    if error or not isinstance(info, dict):
+        raise SystemExit("  [!!] the gateway's model list could not be read: %s" % (error or "no answer"))
+    marks = [row.get("model_name") for row in info.get("data") or [] if isinstance(row, dict)
+             and (row.get("model_info") or {}).get("public") is True and (row.get("model_info") or {}).get("price_class") == "free"]
+    return sorted({str(name) for name in marks if name})
+
+
+def image_lane_ready(lane, spec, policy, config=None):
+    """False for an opt-in image lane (`needs_image`, e.g. `vision`) the key must not name: the policy's `tiers:` does not hold it (no group exists), or the
+    config already holds a group of that name the planner did not write (a row without `model_info.client`: the owner's, `preview.foreign_group`), or the
+    config cannot be read. Its `-free` variant follows the base. Any other lane: True."""
+    if not spec.get("needs_image"):
+        return True
+    tiers = policy.get("tiers") if isinstance(policy, dict) else None
+    if not (isinstance(tiers, (dict, list, tuple)) and lane in tiers):
+        return False
+    if config is None:
+        try:
+            import yaml
+            with io.open(os.environ.get("LITELLM_CONFIG") or "/etc/litellm/config.yaml", encoding="utf-8") as handle:
+                config = yaml.safe_load(handle) or {}
+        except Exception as error:                                    # noqa: BLE001
+            print("  [!!] the config could not be read (%s): lane %s is not granted" % (str(error)[:100], lane), file=sys.stderr)
+            return False
+    rows = [row for row in (config.get("model_list") if isinstance(config, dict) else None) or [] if isinstance(row, dict)
+            and re.sub(r"-fb\d+$","", str(row.get("model_name") or "")) == lane]
+    return all(isinstance(row.get("model_info"), dict) and "client" in row["model_info"] for row in rows)
+
+
+def lane_names(policy=None, config=None):
+    """The lanes and aliases a workstation key may call, from the roles: the aliases, the `-free` variant of every external lane that has one, then the base external
+    lanes (the transition: a client still on `code` keeps it). Never `lead`, `last-chance`, `plan-paid` or a `-paid` variant: none is external. `MODELS` when the
+    roles or the policy cannot be read."""
+    if lane_roles is None:
+        return list(MODELS)
+    if policy is None:
+        try:
+            import yaml
+            with io.open(POLICY, encoding="utf-8") as handle:
+                policy = yaml.safe_load(handle) or {}
+        except Exception as error:                                    # noqa: BLE001
+            print("  [!!] the policy could not be read (%s): the built-in lane list is used" % str(error)[:100], file=sys.stderr)
+            return list(MODELS)
+    table = lane_roles.table(policy)
+    base = [lane for lane in lane_roles.external_lanes(policy) if lane in table and image_lane_ready(lane, table[lane], policy, config)]
+    names = ALIASES + [lane + "-free" for lane in base if lane + "-free" in table] + base
+    return list(dict.fromkeys(names))
+
+
+def paid_lane_names(policy=None):
+    """The `-paid` variants the roles list (`lane_roles.paid_variant_names`): empty when the policy opted none in or cannot be read."""
+    if lane_roles is None:
+        return []
+    if policy is None:
+        try:
+            import yaml
+            with io.open(POLICY, encoding="utf-8") as handle:
+                policy = yaml.safe_load(handle) or {}
+        except Exception as error:                                    # noqa: BLE001
+            raise SystemExit("  [!!] the policy could not be read (%s): the paid lanes are not known" % str(error)[:100])
+    return lane_roles.paid_variant_names(policy)
+
+
+def granted(paid=False):
+    """What a workstation key may call: the free lanes and aliases, then one name per free deployment; the paid client key also the `-paid` variants."""
+    names = lane_names() + public_names()
+    return list(dict.fromkeys(paid_lane_names() + names)) if paid else names
+
+
+def setting(name, default=""):
+    return callers._setting(name, default) if callers is not None else default
+
+
+def paid_terms(args):
+    """`(alias, budget, duration)` of the paid client key, or SystemExit: the budget is required (it is the only ceiling on money), and the alias must be
+    one `paid_variant_gate` admits, or the key would be issued and refused on every call."""
+    alias = args.name or (paid_variant_gate.client_alias() if paid_variant_gate is not None else "client-paid")
+    if paid_variant_gate is not None and not callers.fits(paid_variant_gate.client_patterns(), alias):
+        raise SystemExit("  [!!] the alias `%s` is not the paid client key's (setting PAID_CLIENT_ALIAS): the gate would refuse it" % alias)
+    raw = args.budget if args.budget is not None else setting("PAID_CLIENT_BUDGET")
+    try:
+        budget = float(raw)
+    except (TypeError, ValueError):
+        budget = 0.0
+    if budget <= 0:
+        raise SystemExit("  [!!] a paid key needs a budget: pass --budget <USD> or set PAID_CLIENT_BUDGET; nothing was issued")
+    duration = args.budget_duration or setting("PAID_CLIENT_BUDGET_DURATION", WINDOW)
+    return alias, budget, duration
+
+
+def describe(row, names=None):
+    names = lane_names() if names is None else names
+    print("  alias     %s" % row.get("key_alias"))
+    print("  models    %s" % ", ".join(row.get("models") or []) or "all")
+    print("  rpm       %s | budget %s USD / %s | spent %s"
+          % (row.get("rpm_limit"), row.get("max_budget"), row.get("budget_duration"), row.get("spend")))
+    missing = [name for name in names if name not in (row.get("models") or [])]
+    if missing:
+        print("  [!!] the key cannot reach: %s" % ", ".join(missing))
+        print("       `workstation-key --refresh` brings it up to date without changing the secret")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument("--name", default=None,
+                        help="alias for this machine's key (default: workstation; with --paid, the setting PAID_CLIENT_ALIAS)")
+    parser.add_argument("--paid", action="store_true",
+                        help="the paid client key: also the `-paid` variants, under a required budget (--budget)")
+    parser.add_argument("--budget", type=float, default=None, help="with --paid: the budget in USD (or the setting PAID_CLIENT_BUDGET)")
+    parser.add_argument("--budget-duration", default=None,
+                        help="with --paid: the budget window (default 30d, or the setting PAID_CLIENT_BUDGET_DURATION)")
+    parser.add_argument("--refresh", action="store_true",
+                        help="update an existing key's models, rate and budget")
+    parser.add_argument("--revoke", action="store_true", help="delete the key")
+    args = parser.parse_args()
+    budget, window = BUDGET, WINDOW
+    if args.paid and paid_variant_gate is None:
+        raise SystemExit("  [!!] --paid needs the paid_variant_gate module, which did not import")
+    if args.paid:
+        args.name, budget, window = paid_terms(args) if not args.revoke else (args.name or paid_variant_gate.client_alias(), BUDGET, WINDOW)
+    else:
+        args.name = args.name or "workstation"
+
+    row, error = find(args.name)
+    if error:
+        raise SystemExit("  [!!] the key list could not be read: %s" % error)
+
+    if args.revoke:
+        if not row:
+            raise SystemExit("  no key aliased `%s`" % args.name)
+        done, error = call("/key/delete", {"keys": [row.get("token")]}, "POST")
+        if error:
+            raise SystemExit("  [!!] the key could not be revoked: %s" % error)
+        # Exit 0 on success: `SystemExit("text")` prints the text and exits 1, which an installer would read
+        # as a failure and stop on.
+        print("  revoked `%s`" % args.name)
+        return 0
+
+    if row and args.refresh:
+        names = granted(args.paid)
+        done, error = call("/key/update", {"key": row.get("token"), "models": names,
+                                           "rpm_limit": RPM, "max_budget": budget,
+                                           "budget_duration": window}, "POST")
+        if error:
+            raise SystemExit("  [!!] the key could not be updated: %s" % error)
+        print("  `%s` updated: %d models, rpm %d, budget %s USD / %s"
+              % (args.name, len(names), RPM, budget, window))
+        print("  the secret is unchanged - nothing to re-paste on the workstation")
+        return 0
+
+    if row:
+        print("  a key aliased `%s` already exists (%s…)" % (args.name, str(row.get("token"))[:12]))
+        describe(row, granted(args.paid))
+        print("  --refresh to update it, --revoke to delete it, --name <machine> for a second one")
+        return 0
+
+    names = granted(args.paid)
+    why = ("a paid client: the free lanes and the `-paid` variants, under a budget" if args.paid
+           else "coding agents on a workstation: free lanes only, no paid routes")
+    made, error = call("/key/generate", {
+        "key_alias": args.name,
+        "models": names,
+        "rpm_limit": RPM,
+        "max_budget": budget,
+        "budget_duration": window,
+        "metadata": {"why": why},
+    }, "POST")
+    if error:
+        raise SystemExit("  [!!] the key could not be issued: %s" % error)
+    print("  key: %s" % made.get("key"))
+    print("  models: %d lanes, aliases and names%s | rpm %d | budget %s USD / %s"
+          % (len(names), " (the `-paid` variants among them)" if args.paid else " (free only)", RPM, budget, window))
+    print("  printed once and not stored: put it in client.env on the workstation now")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

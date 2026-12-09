@@ -1,0 +1,8 @@
+[Unit]
+Description=Weekly model evidence refresh with the 30k context bench (no proposal, no install)
+After=network-online.target litellm.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/model-autoroute --refresh --bench
+TimeoutStartSec=9000

@@ -1,0 +1,231 @@
+#!/usr/bin/env python3
+"""Stage two: hand the assembled evidence to a strong model and ask it to choose.
+
+The pipeline measures well and weighs mechanically, and its weakness is exactly where weights are: it cannot
+say «this tier is used for planning refactors, so a slow but deep model is fine, while `fast` is used by the
+bridge for titles, so nothing above a second belongs there». That kind of judgement is what a capable model
+can add on top of numbers it did not have to guess.
+
+So this prints every candidate with everything known about it — category scores, our own executed tasks,
+measured latency, daily capacity against measured peak demand, request size, price — and asks for a pick per
+tier with reasons and an explicit note where the evidence is thin. The answer is advice: nothing is applied.
+
+Deliberately not a replacement for the ranking. A model asked to rank models will happily invent a
+justification for whatever it recognises, so the numbers go in the prompt and the prompt says to use them.
+"""
+import argparse
+import json
+import os
+import subprocess
+import sys
+import time
+import urllib.request
+
+for _base in (os.path.dirname(os.path.abspath(__file__)), "/usr/local/lib/free-llm", "/etc/litellm"):
+    if os.path.isdir(_base) and _base not in sys.path:
+        sys.path.append(_base)
+import gateway_store                                               # noqa: E402  (the one reader of every JSON store)
+import lane_policy                                                # noqa: E402  (the paid switch: one rule for every tool that walks the catalogue)
+
+POLICY = "/etc/litellm/providers.yaml"
+BASE = "http://localhost:4000/v1/chat/completions"
+
+ROLE = {
+    "plan": "understand the code and draw up a plan: thinking, long context, speed secondary",
+    "code": "write code and edit files: correctness in code matters more than anything",
+    "review": "read one's own diff and find the mistakes: attention to code",
+    "reasoning": "the agent's daily work: many steps, tool calls — that is, agentic ability",
+    "fast": "the bridge's small chores (titles, summaries): only speed matters",
+    "bulk": "bulk mechanical work: throughput is what matters",
+}
+
+
+def load(name):
+    return gateway_store.read_json(name, {})
+
+
+def policy():
+    import yaml
+    with open(POLICY, encoding="utf-8") as fh:
+        return lane_policy.normalise(yaml.safe_load(fh) or {})
+
+
+def capacity_of(prov, model_id, pol):
+    """Daily allowance: a per-model override where the provider has several, else the provider's own."""
+    for pattern, value in (pol.get("model_capacity") or {}).items():
+        if pattern in model_id:
+            return value
+    return (pol.get("capacity") or {}).get(prov)
+
+
+def candidates(cat, pol, tier_name, tier, limit=6, probe_cache=None):
+    """The models that clear this tier's hard conditions, with everything known about each."""
+    enabled = set(pol.get("enabled") or []) | lane_policy.paid_accounts(pol)
+    min_ctx = pol.get("min_context", 0)
+    cats_wanted = {"plan": "reasoning", "review": "coding", "code": "coding",
+                   "reasoning": "agentic"}.get(tier_name)
+    probe_cache = probe_cache or {}
+    rows = []
+    for prov, items in (cat.get("models") or {}).items():
+        if prov not in enabled:
+            continue
+        for m in items:
+            if m.get("tool_call") is False or (m.get("context") or 0) < min_ctx:
+                continue
+            if lane_policy.priced_blocked(pol, prov, m):
+                continue          # a priced model of an account whose paid switch is off is not advised: the planner would not place it
+            checked = probe_cache.get("%s|%s" % (prov, m["id"]))
+            if checked and not checked.get("ok") and not checked.get("slow"):
+                continue          # called and did not answer: no advice about it is worth anything
+            cats = m.get("categories") or {}
+            score = cats.get(cats_wanted) if cats_wanted else m.get("quality")
+            if score is None:
+                score = m.get("quality")
+            if score is None:
+                continue
+            rows.append({
+                "model": m["id"], "service": prov,
+                "score": score, "category": cats_wanted or "overall",
+                "imputed": cats_wanted in (cats.get("imputed") or []),
+                "our_bench": ("%s/%s" % (m.get("bench"), m.get("checked"))
+                             if m.get("bench") is not None else None),
+                # latency lives in the prober's cache and capacity in the policy; the catalog carries
+                # neither, and an empty column in the prompt is a fact the model cannot use
+                "ms": (probe_cache.get("%s|%s" % (prov, m["id"])) or {}).get("latency"),
+                "per_day": capacity_of(prov, m["id"], pol),
+                "context": m.get("context"),
+                "verified": ("slow" if (checked or {}).get("slow")
+                               else ("yes" if checked else "no")),
+            })
+    rows.sort(key=lambda r: -(r["score"] or 0))
+    return rows[:limit]
+
+
+def build_prompt(cat, pol, usage, tokens, probe):
+    tiers = pol.get("tiers") or {}
+    parts = ["Dead models have already been removed by a real call; the \"verified\" column says "
+             "whether the model answered a test request. Advice about a model that does not answer is worthless.",
+             "You are choosing models for the agent's tiers. Below are measured data. Use only those, do not "
+             "fill anything in from memory: the model names may be unfamiliar to you, and that is fine.\n",
+             "The conditions are the same for all: paid services are off, so everything below is free; "
+             "models without tool calling are already filtered out, as is a context below %d tokens.\n"
+             % pol.get("min_context", 0)]
+    for name, tier in tiers.items():
+        peak = (usage or {}).get(name)
+        tok = (tokens or {}).get(name) or {}
+        parts.append("\n## Tier `%s` — %s" % (name, ROLE.get(name, "")))
+        parts.append("   load: peak %s calls/day, on average %s input tokens per call"
+                     % (peak or "unknown", tok.get("in") or "?"))
+        rows = candidates(cat, pol, name, tier, probe_cache=probe)
+        if not rows:
+            parts.append("   no candidates")
+            continue
+        parts.append("   %-38s %-14s %-8s %-9s %-8s %-10s %s" % (
+            "model", "service", "score", "our bench", "ms", "per day", "verified"))
+        for r in rows:
+            parts.append("   %-38s %-14s %-8s %-9s %-8s %-10s %s%s" % (
+                r["model"][:38], r["service"], r["score"], r["our_bench"] or "—",
+                r["ms"] or "—", r["per_day"] or "—", r.get("verified", "?"),
+                "  (score imputed)" if r["imputed"] else ""))
+    parts.append("""
+For each tier say which model should be the primary and which the first fallback, and why — grounded in
+the numbers above. Where data is missing, say so plainly instead of inventing an advantage. If a tier is
+better left on what already works, write that. Answer in the language of this prompt, briefly: the choice
+on one line and one or two sentences of reasoning.""")
+    return "\n".join(parts)
+
+
+def ask(model, prompt, timeout=300):
+    key = subprocess.check_output(
+        ["bash", "-c", "grep -m1 -E '^LITELLM_MASTER_KEY=' /etc/litellm/.env | cut -d= -f2- | tr -d '\"'"]
+    ).decode().strip()
+    body = json.dumps({"model": model, "messages": [{"role": "user", "content": prompt}],
+                       "max_tokens": 2000, "temperature": 0.2}).encode()
+    req = urllib.request.Request(BASE, data=body,
+                                 headers={"Content-Type": "application/json",
+                                          "Authorization": "Bearer " + key})
+    t0 = time.time()
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        d = json.loads(resp.read().decode())
+    text = ((d.get("choices") or [{}])[0].get("message") or {}).get("content") or ""
+    return text, d.get("model"), time.time() - t0
+
+
+def load_module(name, path):
+    """Import a script without a .py suffix; the loader has to be named explicitly."""
+    import importlib.util
+    from importlib.machinery import SourceFileLoader
+    loader = SourceFileLoader(name, path)
+    spec = importlib.util.spec_from_loader(loader.name, loader)
+    if not spec or not spec.loader:
+        return None
+    mod = importlib.util.module_from_spec(spec)
+    try:
+        spec.loader.exec_module(mod)
+    except Exception:
+        return None
+    return mod
+
+
+def mentioned_models(text, cat):
+    """(provider, id) for every catalogue model the answer names, in order, without duplicates."""
+    seen, out = set(), []
+    pairs = [(prov, m["id"]) for prov, items in (cat.get("models") or {}).items() for m in items]
+    # longest ids first: «nemotron-3-ultra-550b-a55b:free» must not be matched as the shorter id
+    for prov, mid in sorted(pairs, key=lambda p: -len(p[1])):
+        if mid in text and (prov, mid) not in seen:
+            if any(mid != other and mid in other for _p, other in out):
+                continue
+            seen.add((prov, mid))
+            out.append((prov, mid))
+    return out[:10]
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    ap.add_argument("--model", default="plan", help="which tier to ask (the smartest by default)")
+    ap.add_argument("--print", action="store_true", help="only print the prompt, do not send it")
+    ap.add_argument("--verify", action="store_true", default=True,
+                    help="verify everything the model advised with a real call (the default)")
+    ap.add_argument("--no-verify", dest="verify", action="store_false",
+                    help="do not verify the advice")
+    args = ap.parse_args()
+
+    prompt = build_prompt(load("model-catalog"), policy(), load("usage"), load("tokens"), load("probe"))
+    if args.print:
+        print(prompt)
+        return 0
+    print("Prompt: %d characters. Asking `%s`…\n" % (len(prompt), args.model))
+    try:
+        text, who, took = ask(args.model, prompt)
+    except Exception as e:
+        print("  [!!] failed: %s" % (type(e).__name__ + " " + str(e)[:120]))
+        return 1
+    print("%s answered in %.1f s:\n" % (who, took))
+    print(text)
+
+    if args.verify:
+        named = mentioned_models(text, load("model-catalog"))
+        if named:
+            print("\n=== verifying the advice with real calls (%d models)" % len(named))
+            prober = load_module("model_probe", "/usr/local/bin/model-probe")
+            if prober is None:
+                print("  [!!] the probe did not load — verification skipped")
+            else:
+                store = prober.tool_probe.load_probes(prober.OUT)       # each verdict is written by probe_cached itself
+                for prov, mid in named:
+                    r = prober.probe_cached(prov, mid, timeout=30, store=store)
+                    state = ("ok  " if r.get("ok") else
+                             ("slow" if r.get("slow") else "FAIL"))
+                    note = (r.get("text") or "") if r.get("ok") else (r.get("error") or "")
+                    print("  %-42s %-14s %-8s %6s ms  %s" % (
+                        mid[:42], prov, state, r.get("latency") or 0, str(note)[:50]))
+        else:
+            print("\n(no model from the catalogue was recognised in the answer — nothing to verify)")
+
+    print("\n(this is advice; nothing was applied)")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

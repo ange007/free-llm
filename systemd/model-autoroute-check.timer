@@ -1,0 +1,10 @@
+[Unit]
+Description=Daily model evidence refresh
+
+[Timer]
+OnCalendar=*-*-* 04:40:00
+Persistent=true
+RandomizedDelaySec=600
+
+[Install]
+WantedBy=timers.target

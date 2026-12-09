@@ -1,0 +1,297 @@
+#!/bin/bash
+# model-reliability — how often each provider actually answers, and how big our requests are.
+#
+# The planner ranked on capability, capacity, price and speed, and had nothing to say about whether a
+# provider is having a bad week. It showed: `reasoning` picked minimax on one run and gemma on the next,
+# because NVIDIA was throttling in between — 40 requests a minute shared by `plan`, `reasoning` and our own
+# measurements. That is a property of the provider, it is recorded in every log line, and it belongs in the
+# ranking rather than in whoever happens to re-run the plan.
+#
+# Also writes the average request size per tier, which is what turns a price per million tokens into a
+# number of dollars a month.
+set -u
+
+URL=$(grep -m1 '^DATABASE_URL=' /etc/litellm/.env | cut -d= -f2- | tr -d '"')
+DAYS=${1:-7}
+# The two files have ONE door, `gateway_store` (lock, atomic install, mode kept): this script names them, never writes them.
+GS_PATH='import sys; sys.path[:0] = ["/etc/litellm", "/usr/local/lib/free-llm"]; import gateway_store as g; print(g.store_path(sys.argv[1]))'
+OUT_REL=$(python3 -c "$GS_PATH" reliability)
+OUT_TOK=$(python3 -c "$GS_PATH" tokens)
+
+# install_store NAME TMPFILE - the parsed content of TMPFILE becomes the store NAME in one atomic step
+install_store() {
+  python3 - "$1" "$2" <<'PY'
+import json
+import sys
+sys.path[:0] = ["/etc/litellm", "/usr/local/lib/free-llm"]
+import gateway_store
+with open(sys.argv[2], encoding="utf-8") as handle:
+    gateway_store.write_json(sys.argv[1], json.load(handle))
+PY
+}
+
+# Who a call went to is `identity`'s answer, never the row's provider column: on a failed call that column (and `api_base`, `model_id`) are the LAST
+# link's, so 423 failures of one provider's deployments were filed under another, and a request that exhausted its lane (no deployment, 3604 of a
+# week's 5845 failures) under a provider `?`. Those are their own section, by error class (`identity.spend_lane`, `spend_window.reliability_report`).
+# The same read writes the flat means ($OUT_REL.tmp) and the per-day buckets ($OUT_REL.daily) the planner weights at read time.
+# The spend log's `startTime` is naive UTC and the window is `now - N days` in UTC (a bare local `now()` once selected 0 rows while 300 were in it).
+python3 - "$DAYS" "$OUT_REL.tmp" "$OUT_REL.daily" <<'PY'
+import json
+import sys
+import time
+
+sys.path[:0] = ["/etc/litellm", "/usr/local/lib/free-llm"]
+import identity
+import provider_map
+import spend_window
+
+days, flat_path, daily_path = int(sys.argv[1]), sys.argv[2], sys.argv[3]
+columns = ("start_us", "end_us", "model", "model_id", "model_group", "api_base", "status", "error_class", identity.PROVIDER_FIELD)
+try:
+    rows = spend_window.spend_window(columns, time.time() - days * 86400)
+    report = spend_window.reliability_report(provider_map.load().registry, rows)
+except Exception as error:                                        # noqa: BLE001 - only the kind of failure is said
+    print("  [!] the spend log could not be read (%s): no provider table, no reliability" % type(error).__name__)
+    raise SystemExit(0)
+
+
+def table(title, head, lines):
+    print("== %s" % title)
+    print(" | ".join(head))
+    for line in lines:
+        print(" | ".join(str(cell) for cell in line))
+    print("(%d rows)" % len(lines))
+    print()
+
+
+providers = sorted(report["providers"].items(), key=lambda item: -item[1]["calls"])
+table("provider reliability over %d days" % days, ("provider", "calls", "failed", "success_pct", "avg_sec"),
+      [(name, c["calls"], c["failed"], round(100.0 * (c["calls"] - c["failed"]) / c["calls"], 1), round(c["secs"] / c["calls"], 1)) for name, c in providers])
+lanes = sorted(((lane, klass, n) for lane, kinds in report["lanes"].items() for klass, n in kinds.items()), key=lambda line: -line[2])
+table("requests that exhausted a lane (no deployment, no provider) over %d days" % days, ("lane", "error_class", "requests"), lanes)
+if report["unattributed"]:
+    table("failed calls no provider could be proved for over %d days" % days, ("error_class", "calls"),
+          sorted(report["unattributed"].items(), key=lambda item: -item[1]))
+with open(flat_path, "w", encoding="utf-8") as handle:
+    json.dump({name: {"calls": c["calls"], "ok_rate": round(1.0 * (c["calls"] - c["failed"]) / c["calls"], 3)} for name, c in providers}, handle)
+with open(daily_path, "w", encoding="utf-8") as handle:
+    json.dump({"window_days": days, "providers": report["daily"]["providers"], "deployments": report["daily"]["deployments"], "lanes": report["lanes"],
+               "unattributed": report["unattributed"]}, handle)
+PY
+
+echo "== request size per tier — the cost is computed from it"
+psql "$URL" -P pager=off -c "
+select coalesce(nullif(\"model_group\",''),'?') as tier,
+       count(*) as calls,
+       round(avg(prompt_tokens)) as avg_input,
+       round(avg(completion_tokens)) as avg_output,
+       round(avg(total_tokens)) as total
+from \"LiteLLM_SpendLogs\"
+where \"startTime\" > (now() at time zone 'UTC') - interval '$DAYS days' and total_tokens > 0
+group by 1 having count(*) > 2 order by 2 desc limit 12;"
+
+# machine-readable: mean tokens per tier (the per-provider flat means are written above, with the table)
+psql "$URL" -Atc "
+select json_object_agg(g, json_build_object('in', pin, 'out', pout)) from (
+  select coalesce(nullif(\"model_group\",''),'unknown') as g,
+         round(avg(prompt_tokens)) as pin, round(avg(completion_tokens)) as pout
+  from \"LiteLLM_SpendLogs\"
+  where \"startTime\" > (now() at time zone 'UTC') - interval '$DAYS days' and total_tokens > 0
+  group by 1) t;" > "$OUT_TOK.tmp" 2>/dev/null
+
+REL_OK=0
+if [ -s "$OUT_TOK.tmp" ] && grep -q '{' "$OUT_TOK.tmp"; then
+  install_store tokens "$OUT_TOK.tmp" && echo "Wrote $OUT_TOK"
+else
+  echo "  [!] $OUT_TOK not updated (empty result)"
+fi
+rm -f "$OUT_TOK.tmp"
+# The reliability file is installed ONCE, below, with its per-day buckets: the old two-step (the flat file, then a rewrite) left a
+# window in which the planner read a file with no `_daily` and no `_latency`.
+if [ -s "$OUT_REL.tmp" ] && grep -q '{' "$OUT_REL.tmp"; then
+  REL_OK=1
+else
+  echo "  [!] $OUT_REL not updated (empty result)"
+fi
+
+# The same file, now saying what its number is an average of: the per-day buckets above (`$OUT_REL.daily`) are the evidence behind each flat mean.
+#
+# The flat per-provider mean is left exactly as it was, for every reader that already knows it. Beside it goes one row per provider and per
+# deployment per day. `model-plan` weights those days by age at *read* time, which is the point - a figure decayed at write time freezes silently if
+# this script stops running, and an aggregate that cannot tell you it is stale is the whole defect (openrouter read 0.407 on 2026-09-13 after five
+# days at 92-100%, because one model's two-day outage on 09-07/09-08 was still inside a flat seven-day window).
+#
+# Two things this does not take on trust. Only rows with a `model_id` and a route are counted in the buckets: the log also holds lane-level rows that
+# name no deployment, and they are all-or-nothing (an alias that never reached one, `reasoning-fb1`, failed 812 of 812; a bare model name,
+# `codestral-2508`, answered 1294 of 1294) - mixing them biased every provider (groq reads 0.989 that way and 0.864 on deployment rows alone). And
+# the provider is `identity`'s answer for the row, not the provider column, which is wrong on failures (423 rows of one provider's deployment filed under
+# another, every one a failure) and was once replaced here by the route's prefix, which names twenty providers at once when it is the generic one.
+
+# the-planner-reads-a-heads-latency-tail: how long each deployment takes to answer, from the same log.
+# `model-plan` scored speed from one 30k bench request or a two-token probe; measured 2026-09-24 over three
+# days, `openrouter/openrouter/free` (head of `plan`) answered 454 times at p50 7.5 s and p95 107.4 s, and
+# `nvidia_nim/deepseek-ai/deepseek-v4.1-flash` (its `plan-fb1` and standby) 1037 times at p50 49.2 s, p95
+# 198.5 s. Successful rows only: a failure's duration is the time to the error (a 429 in 0.1 s), not the
+# time to an answer. A hang that writes no row at all is invisible here, so this is a floor on the tail.
+# compat: rows up to 30 days old carry the old `rig_` prefix on the stamps below (now `fl_`): each is read as the new key, else the old one
+# (latency_plan.stored_text_sql / stored_array_sql). The three lines that name the old prefix are removed before the public release.
+LINK_START="coalesce(metadata->'spend_logs_metadata'->>'fl_link_start', metadata->'spend_logs_metadata'->>'rig_link_start')"
+WAIT_STAMP="coalesce(metadata->'spend_logs_metadata'->>'fl_wait_s', metadata->'spend_logs_metadata'->>'rig_wait_s')"
+BOX_CUTS_STAMP="(case when jsonb_typeof((l.metadata::jsonb)->'spend_logs_metadata'->'fl_box_cuts') = 'array' then (l.metadata::jsonb)->'spend_logs_metadata'->'fl_box_cuts' when jsonb_typeof((l.metadata::jsonb)->'spend_logs_metadata'->'rig_box_cuts') = 'array' then (l.metadata::jsonb)->'spend_logs_metadata'->'rig_box_cuts' else '[]'::jsonb end)"
+# One answering link's own seconds when chain_deadline stamped `spend_logs_metadata.fl_link_start` (latency_plan.LINK_SECONDS, the same
+# expression), else the request's: a fallback's `endTime - startTime` includes every link before it.
+LINK_SEC="least(extract(epoch from (\"endTime\"-\"startTime\")), coalesce(case when $LINK_START ~ '^[0-9]+([.][0-9]+)?\$' then greatest(0, extract(epoch from \"endTime\") - ($LINK_START)::float8) end, extract(epoch from (\"endTime\"-\"startTime\"))))"
+# The same link's seconds TO THE FIRST TOKEN: `completionStartTime - startTime`, from the link's own start (`fl_link_start`) where chain_deadline stamped one, else the
+# request's. This is what a time-box cuts: a link is cut at its box only while it has produced nothing (`chain_deadline`: "a stream that has started answering is
+# never cut"), so a call that is slow after its first token is not a call the box cuts. A call with no `completionStartTime` (not streamed) has its first token
+# when it ends: its TTFT is its seconds (LINK_SEC). Both columns are `timestamp without time zone` in UTC - `startTime` is naive UTC while this database's session
+# is the host's local time - so the difference needs no zone, and the epoch of one is compared with `fl_link_start` (an epoch) as the line above does.
+TTFT_SEC="coalesce(case when \"completionStartTime\" is not null then least(extract(epoch from (\"completionStartTime\"-\"startTime\")), coalesce(case when $LINK_START ~ '^[0-9]+([.][0-9]+)?\$' then greatest(0, extract(epoch from \"completionStartTime\") - ($LINK_START)::float8) end, extract(epoch from (\"completionStartTime\"-\"startTime\")))) end, $LINK_SEC)"
+# The seconds the call waited in OUR gates (latency_plan.WAIT_SECONDS, the same expression): `fl_wait_s`, stamped by chain_deadline.note_wait. `wait` per
+# deployment is reported beside the provider's own seconds above, which no longer hold the wait inside the answering attempt (the stamp moves `fl_link_start`
+# past it): measured 2026-11-08, a first token in under 1 s asked directly was 10-11 s in rooms, and the two could not be told apart.
+WAIT_SEC="coalesce(case when $WAIT_STAMP ~ '^[0-9]+([.][0-9]+)?\$' then ($WAIT_STAMP)::float8 end, 0)"
+LAT_DAYS=${LAT_DAYS:-3}
+# The time-box evidence (modelplan.evidence.timebox): per deployment, how many answers took over each cut a link may be given (the grid is
+# `modelplan.settings.TIMEBOX_GRID`; tests/test_timebox.py holds the two equal) - `over` by total seconds, `ttft_over` by seconds to the first token, which is the share
+# a box cuts - the p95 of the short half of its outputs against the long half (a stall
+# is slow whatever the output; a long generation is not), and the cuts the chain made at a box (`spend_logs_metadata.fl_box_cuts`, stamped by
+# chain_deadline: a link cut at its box whose fallback answers leaves no failure row, so this stamp on the answering row is the only record of it).
+BOX_GRID=${BOX_GRID:-"45 50 55 60"}
+OVER_COLS=""
+TTFT_COLS=""
+for T in $BOX_GRID; do
+  OVER_COLS="$OVER_COLS${OVER_COLS:+, }'$T', count(*) filter (where d > $T)"
+  TTFT_COLS="$TTFT_COLS${TTFT_COLS:+, }'$T', count(*) filter (where tt > $T)"
+done
+psql "$URL" -Atc "
+with b as (
+  select model m, coalesce(api_base, '') ab, ($LINK_SEC) d, ($TTFT_SEC) tt, completion_tokens ct, ($WAIT_SEC) w
+  from \"LiteLLM_SpendLogs\"
+  where \"startTime\" > (now() at time zone 'UTC') - interval '$LAT_DAYS days'
+    and coalesce(model_id,'') <> '' and position('/' in model) > 0 and status = 'success'
+), med as (
+  select m, ab, percentile_disc(0.5) within group (order by ct) mct from b where ct > 0 group by m, ab
+), cuts as (
+  select m, json_object_agg(sec, n) c from (
+    select e->>'model' m, round((e->>'seconds')::numeric)::int sec, count(*) n
+    from \"LiteLLM_SpendLogs\" l,
+         jsonb_array_elements($BOX_CUTS_STAMP) e
+    where l.\"startTime\" > (now() at time zone 'UTC') - interval '$LAT_DAYS days' group by 1, 2) q
+  group by m
+)
+select json_build_object('window_days', $LAT_DAYS, 'deployments', coalesce((select json_object_agg(m, d) from (
+  select b.m || chr(9) || b.ab m, json_build_object(
+      'n', count(*),
+      'p50', round(percentile_cont(0.5) within group (order by d)::numeric, 1),
+      'p90', round(percentile_cont(0.9) within group (order by d)::numeric, 1),
+      'p95', round(percentile_cont(0.95) within group (order by d)::numeric, 1),
+      'over60', count(*) filter (where d > 60),
+      'over', json_build_object($OVER_COLS),
+      'ttft', json_build_object('p50', round(percentile_cont(0.5) within group (order by tt)::numeric, 1),
+              'p95', round(percentile_cont(0.95) within group (order by tt)::numeric, 1), 'max', round(max(tt)::numeric, 1)),
+      'ttft_over', json_build_object($TTFT_COLS),
+      'wait', json_build_object('n', count(*) filter (where w > 0),
+              'p50', round((percentile_cont(0.5) within group (order by w) filter (where w > 0))::numeric, 1),
+              'p95', round((percentile_cont(0.95) within group (order by w) filter (where w > 0))::numeric, 1), 'max', round(max(w)::numeric, 1)),
+      'short', json_build_object('n', count(*) filter (where ct > 0 and ct <= mct),
+               'p95', round((percentile_cont(0.95) within group (order by d) filter (where ct > 0 and ct <= mct))::numeric, 1)),
+      'long', json_build_object('n', count(*) filter (where ct > mct),
+              'p95', round((percentile_cont(0.95) within group (order by d) filter (where ct > mct))::numeric, 1)),
+      'cuts', coalesce(max(cuts.c::text)::json, '{}'::json)) d
+  from b left join med on med.m = b.m and med.ab = b.ab left join cuts on cuts.m = b.m group by b.m, b.ab) a), '{}'::json));" > "$OUT_REL.latency" 2>/dev/null
+
+if [ -s "$OUT_REL.daily" ] && grep -q '"deployments"' "$OUT_REL.daily" && [ "$REL_OK" = 1 ]; then
+  python3 - "$OUT_REL.tmp" "$OUT_REL.daily" "$OUT_REL.latency" <<'PY'
+import json
+import os
+import sys
+from datetime import datetime, timezone
+
+sys.path[:0] = ["/etc/litellm", "/usr/local/lib/free-llm"]
+import gateway_store
+
+rel_path, daily_path = sys.argv[1], sys.argv[2]
+
+
+def latency_keys(rows):
+    """The latency rows (`<route>\t<api_base>` from the query) filed under each deployment's store key (`provider_map.store_key`: the account the
+    address proves and the id it is asked for; two providers serving one route string are two rows), else under the route as written (nothing is
+    keyed by guess). Two rows that land on one key keep the one with more calls."""
+    try:
+        import provider_map
+        key_of = provider_map.store_key
+    except Exception:                                           # noqa: BLE001 - no identity: the route as written, as before
+        key_of = lambda params: None                            # noqa: E731
+    out = {}
+    for name, row in rows.items():
+        route, _tab, base = str(name).partition("\t")
+        key = key_of({"model": route, "api_base": base}) or route
+        if key not in out or int((row or {}).get("n") or 0) > int((out[key] or {}).get("n") or 0):
+            out[key] = row
+    return out
+
+
+with open(rel_path, encoding="utf-8") as handle:
+    rel = json.load(handle)
+with open(daily_path, encoding="utf-8") as handle:
+    daily = json.load(handle)
+
+providers = daily.get("providers") or {}
+deployments = daily.get("deployments") or {}
+window = int(daily.get("window_days") or 7)
+days = sorted({d for rows in providers.values() for d in rows})
+as_of = days[-1] if days else ""
+
+# The sequence beside the mean, because reading `ok_rate` as a current condition is the failure being
+# fixed and the day-by-day is the query that catches it. It was run by hand, after the fact, once.
+for name, rows in providers.items():
+    row = rel.get(name)
+    if not isinstance(row, dict):
+        row = {}
+        rel[name] = row
+    row["ok_rate_means"] = ("a flat %d-day mean over every logged row: a description of the window, "
+                            "not of now. Read by_day before quoting it." % window)
+    row["by_day"] = " ".join(
+        ("%s %d%%" % (d[5:], round(100.0 * rows[d][1] / rows[d][0])) if rows[d][0] else "%s -" % d[5:])
+        for d in sorted(rows))
+    row["as_of"] = as_of
+
+out = {"_meta": {
+    "written_by": "model-reliability",
+    "generated_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+    "as_of": as_of,
+    "window_days": window,
+    "counts": "deployment rows only (model_id present); provider is identity's answer for the row (the account), never the log's provider column",
+    "read_by": "model-plan weights _daily by age at read time - see reliability_record()",
+}}
+for name in sorted(k for k in rel if not str(k).startswith("_")):
+    out[name] = rel[name]
+out["_daily"] = {"providers": providers, "deployments": deployments}
+# requests that exhausted a lane, by lane and error class, and the failed calls nothing proves a provider for: no provider's record, kept for whoever asks
+out["_lane_failures"] = {"lanes": daily.get("lanes") or {}, "unattributed": daily.get("unattributed") or {}}
+# the-planner-reads-a-heads-latency-tail: p50/p95 per deployment, successful rows, `window_days` days.
+try:
+    with open(sys.argv[3], encoding="utf-8") as handle:
+        latency = json.load(handle)
+    if isinstance(latency, dict) and isinstance(latency.get("deployments"), dict):
+        latency["deployments"] = latency_keys(latency["deployments"])
+        latency["as_of"] = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        latency["counts"] = ("successful deployment rows only (model_id present); seconds, endTime - startTime (`over`, p50-p95); "
+                             "ttft: seconds to the first token, completionStartTime - startTime (`ttft_over`, `ttft`); "
+                             "wait: seconds the whole request waited in the gateway's own gates (`fl_wait_s`, every attempt's, on its answering "
+                             "deployment's row; n = calls that waited), not in any of the above")
+        out["_latency"] = latency
+except (IndexError, OSError, ValueError):
+    pass                                                        # no latency this run; model-plan says so
+
+gateway_store.write_json("reliability", out)          # the one door: lock, atomic install, the mode kept
+print("Wrote %s with day-by-day for %d provider(s) and %d deployment(s), read to %s"
+      % (gateway_store.store_path("reliability"), len(providers), len(deployments), as_of or "no day at all"))
+PY
+  rm -f "$OUT_REL.tmp" "$OUT_REL.daily" "$OUT_REL.latency"
+else
+  if [ "$REL_OK" = 1 ]; then install_store reliability "$OUT_REL.tmp" && echo "Wrote $OUT_REL (flat mean only)"; fi
+  rm -f "$OUT_REL.tmp" "$OUT_REL.daily" "$OUT_REL.latency"
+  echo "  [!] per-day buckets not written - model-plan will fall back to the flat mean and say so"
+fi

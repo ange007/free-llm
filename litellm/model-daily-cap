@@ -1,0 +1,2210 @@
+#!/usr/bin/env python3
+"""Count what each model spent today, park the ones that are out, and bring back the ones whose window has reset.
+
+2026-10-04 - what pauses anything is only what a provider SAID or what the owner CAPPED on a band he pays for. A per-day limit its own
+429 named (`plan_limits`) is the gateway's: it counts the model in its provider's day and holds it there, paced (`call_meter.day_next`;
+until 2026-11-04 this script parked such a model, which re-planned the lanes); a 402 or a quota body is `quota_gate`'s and the planner's; the
+owner's `paid_daily_cap` on a `paid` band parks that basket. A declared `capacity:` / `model_capacity:` / `provider_token_cap:` is a
+guess at what a provider gives and parks nothing: it only orders candidates and sizes probes. Measured: `capacity: 2000` paused a
+provider that had answered 2909 of 3046 attempts and had never refused one for its day.
+
+Two facts used to live only in comments. First, `model_capacity` says how many requests a day a model is good for, and
+nothing ever compared that number with reality — so Gemini's twenty-a-day was spent on benchmarking and every tier kept
+routing to it, paying a 429 per step before falling through. Second, a provider whose window is exhausted was being commented
+out of the config by hand, which treats «not this month» as «never»: Mistral's 402 means its free tier's monthly billion
+tokens are gone, and that resets.
+
+So this runs on a timer and does both:
+
+  * requests today, per model, straight from LiteLLM's own `LiteLLM_SpendLogs`; anything at or over its daily allowance gets
+    a dated `deny` entry and is rebuilt out of the chains. Entries from an earlier day are removed first, so a model returns
+    by itself when the provider's day rolls over;
+  * pauses whose `retry_after` has arrived get one cheap request. Answered — the pause lifts and the chains rebuild. Still
+    refused — the date moves to the first of the next month, with the reason recorded.
+
+The token cap per provider is not SpendLogs alone, either. `provider-state`'s own health-check probe
+and this script's own `model-probe` calls are deliberately direct to the provider, bypassing LiteLLM on purpose so a
+fallback chain is never what gets measured - but a direct call still spends the same account-level quota, invisible
+to a query that only reads what the gateway logged. Measured 2026-09-14: a probe spent real llm7 tokens against the
+first model in its catalogue while this cap's own count of llm7 read zero, and the next real request got the
+provider's own 429 with nothing in our counters to explain it. Both direct-probe scripts now write what they spent
+to `/etc/litellm/probe-spend.json`; this one reads it back and adds it to the SpendLogs total before comparing
+against `provider_token_cap`.
+
+2026-09-16 — this tool's "remove the entry when the day rolls over" was the only recovery any ban in this
+policy had, and it only ever applied to its own. The owner looked at the panel's Policy card and found
+bans made 36 days ago still sitting there: measured the same day, `/etc/litellm/providers.yaml` held 32
+deny entries and not one of them carried an `until`, so nothing in the file said *how long* anything was
+excluded for. So every deny entry now says what kind of ban it is — `temporal`, `structural`,
+`capability` or `policy`, see `deny_kind` — and what kind it is decides both the honest answer to "for how
+long" and whether anything may lift it:
+
+  * `temporal` carries a real `until`, written beside the dated reason by `add_block`, and this tool lifts
+    it exactly as it always has;
+  * `structural` and `capability` carry `recheck_after`;
+  * `policy` carries neither date and is never touched: `-contributor` is the owner's own decision, and a
+    tool that could sweep it is a tool that will.
+
+`kind` can only ever narrow what is lifted, never widen it — see `NEVER_LIFT`.
+
+2026-09-21 — and `recheck_after` is now a **lifetime**, not only a date to look again on. Until today
+nothing in this gateway could lift a ban that was not `temporal`; `model-deny-recheck.service` said so in its
+own description ("lifts nothing") and meant it. A deny therefore outlived the condition that justified
+it until a person edited YAML, and the orchestrator could only ever narrow its own pool. Measured the same day: 22
+live deny entries, the oldest from 2026-08-11, none removable by anything that runs here.
+
+So on the day a `structural` deny's `recheck_after` arrives, `--recheck` re-measures it and lifts it if it
+has earned it — see `recheck_denies`, `lift_verdict` and `LIFT_KINDS` for the bar. A `capability` deny
+is re-decided the same night by a tool-call bench at the lanes' size instead (`BENCH_LIFT_KINDS`,
+`recheck_capability`), because the spend log cannot see what it was denied for. Three things bound the risk:
+
+  * a ban is lifted on **evidence of success**, counted at the exact scope the deny names, and never on
+    the mere absence of recent failure — 23 of the 30 entries have no rows at all in `LiteLLM_SpendLogs`,
+    and a rule that lifted on quiet would have lifted all of them on its first night;
+  * the first re-admission is **provisional**: the model goes into `agent_unfit` for a week, so it can
+    carry real traffic as a fallback and never heads an agent lane;
+  * `check_relapse` runs on every pass, costs no requests, and puts the ban straight back the moment the
+    failures resume — with twice the previous horizon, so a flapping route is asked about less often.
+
+`recheck_after: never` marks a deny permanent: no lifetime, never measured, never lifted.
+
+`--dry-run` prints what it would do and changes nothing.
+"""
+# The spend log's `startTime` is naive UTC while this database's session is local time (+03).
+# Every window over that column therefore uses `(now() at time zone 'UTC')`:
+# with a bare `now()` the last 30 minutes selected 0 rows while 300 requests
+# were in it, and "today" began at 21:00 the previous day.
+import argparse
+# The dates here are the provider's, not ours (`day_window`: an allowance resets at the end of ITS day, 00:00 UTC unless its registry entry names a zone): the
+# host's local date dropped every dated deny three hours early - at 00:00 local time (the host ran at UTC+3), while the counters that would re-impose them read zero until 03:00.
+import datetime
+import io
+import os
+import json
+import re
+import subprocess
+import sys
+
+for _base in (os.path.dirname(os.path.abspath(__file__)), "/usr/local/lib/free-llm", "/etc/litellm"):
+    if os.path.isfile(os.path.join(_base, "provider_map.py")):
+        sys.path.insert(0, _base)
+        break
+import provider_map                                                # noqa: E402
+import identity                                                    # noqa: E402  (provider_map has put the library on the path: who a row was spent at)
+import day_window                                                  # noqa: E402  (a provider's day: its registry `adapter.day_zone`, UTC by default)
+import lane_policy                                                 # noqa: E402
+import gateway_store                                               # noqa: E402  (the only writer of config.yaml and providers.yaml, and the one door to the JSON stores)
+sys.path.append("/usr/local/lib/free-llm")
+import tool_probe                                                  # noqa: E402  (owns the probe-spend ledger)
+# The consumer's notice hook (`lib/notify.py`): the gateway tells nobody by itself, it runs the hook FREE_LLM_NOTIFY names.
+for _lib in (os.environ.get("FREE_LLM_LIB"), os.path.join(os.path.dirname(os.path.abspath(__file__)), "lib"),
+             "/usr/local/lib/free-llm"):
+    if _lib and os.path.isfile(os.path.join(_lib, "notify.py")):
+        sys.path.append(_lib)
+        break
+import notify as hook                                              # noqa: E402
+import env                                                         # noqa: E402  (lib/env.py, beside notify.py: the one reader of `.env`)
+
+POLICY = "/etc/litellm/providers.yaml"
+ENV = "/etc/litellm/.env"
+CATALOG = gateway_store.store_path("model-catalog")
+MARK = "# auto: daily limit"
+
+
+# The same helper every other guard on this gateway carries.  It was used here and never defined, and the tool
+# died with `NameError: name 'say' is not defined` on every run that actually removed a model - after the
+# policy had been written and the proxy restarted, so the work survived and only the report was lost.
+# `[!!]` is the mark the other tools use for a line worth a human's attention; it is kept for that reason.
+def say(text):
+    print(text, flush=True)
+
+
+def route_for(model):
+    """`service:model` for this name — so that the probe measures the route the proxy actually takes."""
+    catalog = gateway_store.read_json(CATALOG, {})
+    for provider, items in (catalog.get("models") or {}).items():
+        for item in items:
+            if item.get("id") == model or str(item.get("id", "")).endswith("/" + model):
+                return "%s:%s" % (provider, item["id"])
+    return None
+
+
+def _database():
+    """`(user, password, host, port, database)` of the spend log's DATABASE_URL, or None."""
+    match = re.match(r".*://([^:]+):([^@]+)@([^:/]+):?(\d*)/(\S+)", env.env_value("DATABASE_URL", ENV) or "")
+    return match.groups() if match else None
+
+
+def _psql_lines(query):
+    """The output lines of `query` against the spend log, or None when there is no DATABASE_URL or psql failed."""
+    found = _database()
+    if found is None:
+        return None
+    user, password, host, port, database = found
+    result = subprocess.run(["psql", "-h", host, "-p", port or "5432", "-U", user, "-d", database, "-tAc", query],
+                            capture_output=True, text=True,
+                            env={"PGPASSWORD": password, "PATH": "/usr/bin:/bin"})
+    return None if result.returncode != 0 else result.stdout.splitlines()
+
+
+NOT_HEALTH_CHECK = "coalesce(metadata->>'user_api_key_alias','') <> 'litellm-internal-health-check'"
+
+
+SPEND_COLUMNS = ("api_base", "provider", "model", "model_id", "model_group", "status")      # what `identity.SPEND_SELECT` selects, in its order
+_LIVE = {}
+
+
+def _deployments():
+    """The live config's `model_list`, read once a run (what `identity` joins a row's `model_id` to and reads a route by), or []."""
+    if "list" not in _LIVE:
+        try:
+            import yaml
+            _LIVE["list"] = (yaml.safe_load(io.open("/etc/litellm/config.yaml", encoding="utf-8").read()) or {}).get("model_list") or []
+        except Exception:                                    # noqa: BLE001 - the rows' own endpoints still say most of it
+            _LIVE["list"] = []
+    return _LIVE["list"]
+
+
+def spend_row(parts):
+    """The `identity.SPEND_SELECT` columns of one `day_rows` line as a dict (the line's later fields are the caller's own)."""
+    return {name: (parts[place].strip() if place < len(parts) else "") for place, name in enumerate(SPEND_COLUMNS)}
+
+
+def day_rows(template, now=None):
+    """`(rows, ok)` of a spend-log query counted in each row's own provider's day, not in the UTC day; a row is `(account, fields)`.
+
+    `template` has one `%s`, the lower bound of `startTime` (`day_window.since_sql`); it selects `identity.SPEND_SELECT` first (`SPEND_COLUMNS`), then
+    its own columns, and the fields are `|`-separated. `account` is who the row was spent at (`identity.of_spend`: its endpoint, else its route, else
+    where its deployment answered - a failed row's own address is the last link's - else `_provider_of` its route), None for a request that exhausted
+    its lane and reached nobody. A provider's allowance counts from ITS midnight (a registry `adapter.day_zone`: Pacific for one provider), so the query
+    runs once per distinct day start and a row is kept from the run its provider's day starts at. Measured 2026-10-20: counted from 00:00 UTC, 34 calls
+    to one model read 170% of a 20-a-day limit while the provider's day held 21. `ok` is False when there is no spend log or a run failed (the rows of
+    the runs that worked are still returned)."""
+    if _database() is None:
+        return [], False
+    known, registry = {}, provider_map.load().registry
+
+    def fetch(since):
+        lines = _psql_lines(template % day_window.since_sql(since))
+        if lines is None:
+            return None
+        rows = [line.split("|") for line in lines if "|" in line]
+        rows = [row for row in rows if len(row) > len(SPEND_COLUMNS)]
+        known.update(identity.known_endpoints([spend_row(row) for row in rows]))
+        return rows
+
+    def account(parts):
+        fields = spend_row(parts)
+        who = identity.of_spend(registry, fields, _deployments(), known)
+        if who.lane:
+            return None
+        return identity.spend_account(who) or _provider_of(fields["model"]) or None
+    now = datetime.datetime.now(datetime.timezone.utc).timestamp() if now is None else now
+    rows, ok = day_window.by_day(fetch, account, now)
+    return [(account(parts), parts) for parts in rows], ok
+
+
+def day_of_route(route, now=None):
+    """The ISO date it is NOW in the day of the provider a route (`prefix/model`, a catalogue id) belongs to."""
+    now = datetime.datetime.now(datetime.timezone.utc).timestamp() if now is None else now
+    return day_window.day_key(_provider_of(str(route or "")), now)
+
+
+def allowance(model, policy_text):
+    """The daily number this model is allowed, by the planner's matcher (`lane_policy.pick_pattern`: the exact name first)."""
+    caps, inside = {}, False
+    for line in policy_text.splitlines():
+        if line.startswith("model_capacity:"):
+            inside = True
+            continue
+        if inside:
+            if line and not line.startswith(" "):
+                break
+            found = re.match(r"\s+([^#\s:]+):\s*(\d+)", line)
+            if found:
+                caps[found.group(1)] = int(found.group(2))
+    pattern = lane_policy.pick_pattern(caps, (model, model.split("/")[-1]))
+    return (pattern, caps[pattern]) if pattern is not None else (None, None)
+
+
+# What makes a date inside a deny reason an *expiry* rather than a *citation*.
+#
+# Almost every reason in this policy carries a date, and almost none of them is a deadline. "NIM returns
+# 404 for this model - checked twice on 2026-08-11", "Groq retires it on 2026-08-16", "the owner's
+# decision of 2026-09-04", "auto: refuses our requests (2026-09-08), 6/7 failed at ~58k tokens": each of
+# those dates says when we looked, not when the ban stops being true. Sweeping one of them would put a
+# genuinely dead route back into the chains, which is a far worse failure than the stranded ban this
+# guards against. So a date on its own is never enough. It counts as an expiry only when it sits inside
+# one of the two sentences this gateway writes for an allowance that a clock reopens:
+#
+#   * `daily limit (YYYY-MM-DD)`               - what `add_block()` writes, quoted or in the old comment;
+#   * `... window is spent ... on YYYY-MM-DD`  - the refusal-storm phrasing.
+#
+# Both name a counter that resets at a known hour. Everything else is evidence, and evidence does not
+# expire.
+EXPIRY_SHAPES = (
+    re.compile(r"daily limit\s*\((\d{4}-\d{2}-\d{2})\)"),
+    re.compile(r"window is spent\b[^\n]*?\bon (\d{4}-\d{2}-\d{2})"),
+)
+
+# What kind of ban an entry is - written into the entry, not guessed from its prose.
+#
+# The derivation above is correct and it is still the only thing a *new* entry is judged by, but it can
+# only ever answer one question: does this reason name a counter a clock resets? Measured on the live
+# policy 2026-09-16, that question leaves 29 of 32 entries in one undifferentiated heap, and the owner
+# read that heap off the panel's Policy card and asked what he was looking at. Three unlike things are in
+# it, and only one of them may ever be lifted without a person:
+#
+#   temporal    - a window that resets. A daily allowance, a spent monthly free tier. It carries a real
+#                 `until`, and it is the only kind this tool ever removes on its own.
+#   structural  - the route is gone, or our account cannot reach it: a 404, a 410, a retirement, a
+#                 `403 tier_not_allowed`, a key with no quota. It has no expiry - "indefinite" is the
+#                 honest answer - but it is worth re-probing, so it carries `recheck_after`.
+#   capability  - the model answers perfectly well and cannot do our work: it does not call tools, it
+#                 returns prose where a tool call belongs, it takes two minutes a step. Thirteen of the
+#                 thirty-two. Folding these into `structural` would tell the owner "the route is gone"
+#                 about a route that answers in a second, so they are their own kind; they share
+#                 structural's posture (never auto-lifted) and a longer `recheck_after`.
+#   policy      - a judgement a person made, that no measurement overturns: `-contributor` ("collects our
+#                 data for training - the owner's decision of 2026-09-04"), and the three
+#                 subscription-scoping rules that keep a 16-a-day allowance for the paid lane. These are
+#                 never lifted, never probed, and carry no date at all: a date on one would be exactly
+#                 the lie the owner is complaining about.
+#
+# An entry with no `kind` keeps the behaviour it has always had, and is reported as unclassified rather
+# than guessed at. That is deliberate: two live entries cannot be classified from their own recorded text
+# (`minimax-m3` on opencode-go, `nvidia_nim/moonshotai/kimi-k3`) and both stay denied.
+KIND_TEMPORAL = "temporal"
+KIND_STRUCTURAL = "structural"
+KIND_CAPABILITY = "capability"
+KIND_POLICY = "policy"
+DENY_KINDS = (KIND_TEMPORAL, KIND_STRUCTURAL, KIND_CAPABILITY, KIND_POLICY)
+
+# The kinds that veto an automatic lift, whatever the prose says. `kind` is a brake and never an
+# accelerator: it can only ever *stop* this tool removing an entry it would otherwise have removed. That
+# asymmetry is the whole safety argument - a mislabelled entry costs a ban that outlives its cause, which
+# is the complaint this work answers; the other direction costs a re-opened dead route, a failed room and
+# real requests, which is the failure it must not create.
+NEVER_LIFT = (KIND_STRUCTURAL, KIND_CAPABILITY, KIND_POLICY)
+
+# The kinds a re-check may probe at all. `policy` is absent on purpose and must stay absent: probing the
+# owner's own data-collection decision would spend a request to learn nothing he did not already decide.
+# `capability` is absent because one cheap liveness probe cannot re-decide "does not call tools". Its
+# instrument is a tool-call bench at the lanes' size - `BENCH_LIFT_KINDS`, `recheck_capability`.
+RECHECK_PROBES = (KIND_STRUCTURAL,)
+RECHECK_KINDS = (KIND_STRUCTURAL, KIND_CAPABILITY)
+
+KIND_SHAPE = re.compile(r"^\s{4}kind:\s*[\"']?([a-z]+)", re.M)
+UNTIL_SHAPE = re.compile(r"^\s{4}until:\s*[\"']?(\d{4}-\d{2}-\d{2})", re.M)
+RECHECK_SHAPE = re.compile(r"^\s{4}recheck_after:\s*[\"']?(\d{4}-\d{2}-\d{2})", re.M)
+
+# ==================================================================================================
+# A deny gets a lifetime, and the lifetime is `recheck_after`.
+#
+# 2026-09-21 - until today nothing in this gateway could ever lift a ban that was not `temporal`. This
+# tool's own `--recheck` said so in the systemd unit's description - "lifts nothing" - and meant it:
+# it probed, wrote down what it found, and left every entry exactly where it was. So a deny outlived the
+# condition that justified it until a person edited YAML, and the orchestrator could only ever narrow its own
+# choice of models. Measured the same day on the live policy: 30 deny entries, the oldest dated
+# 2026-08-11, none of them removable by anything that runs here.
+#
+# The owner's decision is that a deny re-measures itself and lifts when the thing is working again,
+# accepting the risk of lifting one that only recovered briefly.
+#
+# **Where the lifetime lives: `recheck_after`, an absolute date, on the entry itself.** It already exists
+# on 20 of the 22 entries, it is already a date, it is already what the nightly unit reads, and it is
+# already what this tool writes when it postpones - so making it the lifetime needs no migration and
+# invents no second date for a reader to disagree about. What changes is only its meaning: it used to say
+# "look again and report", and it now says "look again, and lift if the evidence bar below is cleared".
+#
+#   * Not a relative `expires_after: 7d`. A duration needs a base date to add itself to, and `expiry_day`
+#     spends sixty lines above explaining that the dates in these reasons are *citations* - when we
+#     looked - and not deadlines. There is no trustworthy base date in this file to anchor a duration to.
+#   * Not a global default with `measured_on:`. The four kinds already want different horizons and the
+#     owner already gave them different ones (capability 2026-10-07, structural 2026-10-16). A single
+#     default would flatten a distinction he made deliberately.
+#
+# **Permanent denies say so: `recheck_after: never`.** Some bans are not measurements and must never
+# expire. `kind: policy` is already one such class and is already vetoed twice over. The other is a
+# structural fact about entitlement rather than about health - `mistral-large-2512`'s
+# `403 tier_not_allowed`, "not available in our Mistral subscription tier": no number of quiet days makes
+# our account entitled to it, and only a subscription change does. `never` is a string, so every date
+# comparison against it simply fails to match; there is no arithmetic that can turn it into a due date.
+NEVER = "never"
+RECHECK_NEVER_SHAPE = re.compile(r"^\s{4}recheck_after:\s*[\"']?never\b", re.M)
+
+# The days on which a liveness probe answered, kept on the entry so a streak can be counted across runs.
+OK_DAYS_SHAPE = re.compile(r"^\s{4}recheck_ok_days:\s*[\"']?([0-9,\-\s]*)", re.M)
+
+# The kinds a lift may ever apply to - a third list beside NEVER_LIFT and RECHECK_PROBES, and narrower
+# than either.
+#
+#   `structural` - yes. A structural ban is a claim that the route is gone or unreachable ("NIM returns
+#       404", "the free window ended", "our key has no quota"). Twenty successful calls through that exact
+#       route is a direct contradiction of that claim, and it is the only kind for which counting
+#       successes answers the question the ban actually asks.
+#   `capability` - **no**, and not because it is unimportant but because this evidence cannot see it. A
+#       capability ban says the model answers fine and cannot do our work: it writes prose where a tool
+#       call belongs, it invents namespaces. `model-guard`'s own note in this policy
+#       (`poolside/laguna-xs-2.1`) states the reason in one line: *"The gateway counts such a call as a
+#       success, so nothing that measures failures can see it."* That is not a worry, it is measured:
+#       run the bar below over the live policy on 2026-09-21 and **three capability entries clear it
+#       outright** - `codestral-2508` at 198 of 198, `nemotron-3-nano-omni` at 122 of 128 (95%), and
+#       `muse-glimmer-30b` at 28 of 28 - while their own recorded reasons are "prose at agent request
+#       size", "answers with non-text tokens on agent work" and "does not call tools". A success count
+#       says these three are perfect. They are denied precisely because they are not.
+#       Re-run 2026-10-19 on the live log the same hazard is still there (`muse-glimmer-30b` 114 of 114
+#       over 8 days), so a `capability` ban is never lifted on this evidence. It has its own door:
+#       `BENCH_LIFT_KINDS` below, which asks the model to call a tool at the size of the lanes it was
+#       banned from.
+#   `temporal`   - already lifted, by `expiry_day`/`drop_block`, and nothing here changes that path.
+#   `policy`     - never. The owner's own decision; no measurement overturns it.
+#   (no kind)    - never. Two live entries cannot be classified from their own recorded text, and a lift
+#       is exactly the wrong thing to guess at.
+LIFT_KINDS = (KIND_STRUCTURAL,)
+
+# The kinds a lift may apply to on the strength of a tool-call bench, the other door: `capability`. A
+# capability ban is a claim about what the model does when asked to act, and only asking it can contradict
+# that. The question is the one the lanes put, so it is asked at their size and judged by their bar.
+#
+#   * the size is the smallest `request_tokens` among the agent lanes the deny covers (the lanes it names,
+#     or every lane when it names none), the most every one of them asks. The lane sweep's probes are sized
+#     the same way; a small-fixture verdict is the wrong instrument here (measured 2026-10-19: most of
+#     the capability denies already read `tools_ok: true` at 200 tokens, and were denied at 30-60k);
+#   * the bar is the policy's own `min_tool_rate_tail`: this door only ever admits a *fallback* (the lift
+#     lands in `agent_unfit`), and a head needs `min_tool_rate`, which the lane's own probes decide after
+#     the probation, never this tool;
+#   * an answer slower than `tool_probe.SLOW_SECONDS` is a refusal, because a room does not finish on it:
+#     five of the fifteen live capability denies are about time, not about the call, and a tool call that
+#     arrives in 80 s answers the wrong question.
+BENCH_LIFT_KINDS = (KIND_CAPABILITY,)
+# When the policy states no lane size or no tail rate.
+BENCH_FALLBACK_TOKENS = 30000
+# One request of the bench is three attempts and a forced fourth, each carrying the whole prompt. At most
+# this many entries a night (`--recheck-tools-max`), oldest `recheck_after` first, on top of the probes.
+BENCH_DEFAULT_MAX = 2
+# A refusal is looked at again in a month; an answer that proved nothing (a limit, a timeout) in a week.
+BENCH_REFUSED_DAYS = 30
+BENCH_UNKNOWN_DAYS = 7
+
+# ------------------------------------------------------------------------------------------------
+# The evidence bar.
+#
+# **Successes, counted, at the scope the deny names.** Not the absence of recent failure. A denied model
+# is pruned out of `config.yaml` by `model-plan` and is therefore called by nobody, so "no failures in
+# the last seven days" is true of almost every entry in this file on almost every day: measured
+# 2026-09-21, 23 of the 30 live entries have no row at all in `LiteLLM_SpendLogs` over any window. A rule
+# that lifted on quiet would have lifted all seventeen on its first night.
+LIFT_WINDOW_DAYS = 7
+# Twenty successes, from this file's own precedents for what counts as a verdict: `mistral-large-2512`
+# was denied on 13 of 13, `nvidia/nemotron-3-ultra` on 6 of 7, `minimax-m3` on daily samples of 5, 3, 2
+# and 1. Below about twenty a success rate sits inside the noise of those samples, and a lane head serves
+# several hundred calls a day, so anything genuinely back clears twenty without trying.
+LIFT_MIN_OK = 20
+# On at least two distinct days. The risk the owner accepted is "it only recovered briefly", and one good
+# hour inside one day is exactly that shape. Two days is the cheapest test that an hour cannot pass.
+LIFT_MIN_OK_DAYS = 2
+# 95% over the window. The lanes are judged at `min_tool_rate: 1.0` and `min_tool_rate_tail: 0.6`; a
+# route the planner may put at a chain head is expected near-perfect. This admits one failure in twenty.
+LIFT_MIN_OK_RATE = 0.95
+# And nothing in the last three days may be a total-failure day with three or more calls. A route that
+# failed everything yesterday is not back, whatever the week before it says. Measured 2026-09-21 this is
+# the clause that refuses `minimax-m3` on its own: 09-16 0/3, 09-19 0/2, 09-20 0/1, 09-21 1/1.
+LIFT_QUIET_TAIL_DAYS = 3
+LIFT_TAIL_MIN_CALLS = 3
+
+# The other door, for a ban with no traffic at all to measure - which is most of them, and is the
+# deadlock this whole design has to break: a denied model is not routed, so it never earns the evidence
+# that would un-deny it. A liveness probe can speak where the log is silent, and the owner's own words in
+# the task this closes are the rule: "it should be checked several times (maybe several days in a
+# row)". So one probe is never enough and three probes in one evening are not either - the entry
+# records the *days* on which a probe answered, and a lift needs three separate ones.
+PROBE_LIFT_OK_DAYS = 3
+
+# Whichever door it came through, the first re-admission is provisional: the model is written into
+# `agent_unfit` for a week. That is not a new mechanism - `model-plan` already moves an `agent_unfit`
+# model below the fit ones in every agent chain and refuses it as a pinned head, and `policy-drift`
+# already reports one found at a head ("A tail position is defensible - an imperfect answer beats none.
+# A head is not."). So a route that has just come back can carry real traffic in fallback position and
+# earn its own evidence, without a single lane depending on it. Full re-admission is the *second*
+# decision, taken a week later from what that traffic actually did.
+PROBATION_DAYS = 7
+
+# And it comes back by itself. Every pass - not only the nightly one, because this costs a database read
+# and no requests - re-measures anything inside its probation and re-denies it the moment the failures
+# resume. Deliberately looser than the lift bar in both directions: a short window, so a relapse is
+# caught the same day, and a low call floor, because five failures out of five is already an answer.
+RELAPSE_WINDOW_DAYS = 2
+RELAPSE_MIN_CALLS = 5
+RELAPSE_MIN_OK_RATE = 0.70
+
+# Every line this tool writes into the policy carries it, dated, exactly as `model-guard` writes
+# `# auto: model-guard on <date>`. An automated edit nobody can find is an automated edit nobody can undo.
+RECHECK_MARK = "# auto: model-deny-recheck"
+
+
+def deny_kind(entry_text):
+    """The kind written on this deny entry, or None when it carries none.
+
+    Read off the entry's own lines rather than through `yaml.safe_load`, for the same reason every other
+    reader in this tool is textual: the policy is edited line by line by three automated writers, and a
+    load/dump round trip erases the comments that carry the reasoning (65 comments lost).
+    """
+    found = KIND_SHAPE.search(entry_text)
+    if found and found.group(1) in DENY_KINDS:
+        return found.group(1)
+    return None
+
+
+def deny_entry_texts(policy_text):
+    """`{name: entry body}` for every mapping entry under `deny:` - one place that joins the lines."""
+    lines, entries = deny_entries(policy_text)
+    return dict((name, "".join(lines[start + 1:end])) for name, start, end in entries)
+
+
+def deny_entries(policy_text):
+    """`(name, key line, one past the last line)` for every mapping entry under `deny:`.
+
+    One reader for both `current_blocks` and `drop_block`, on purpose: the bug this replaces was those
+    two disagreeing about what a daily-limit entry looks like, and a ban the tool can see but not remove
+    is no better than one it cannot see at all.
+    """
+    lines = policy_text.splitlines(True)
+    first = None
+    for number, line in enumerate(lines):
+        if line.rstrip("\n") == "deny:":
+            first = number + 1
+            break
+    if first is None:
+        return lines, []
+    found, index = [], first
+    while index < len(lines):
+        if lines[index].strip() and not lines[index].startswith(" "):
+            break                                            # the next top-level key ends the section
+        head = re.match(r"^  (\S+):\s*$", lines[index])
+        if not head:
+            index += 1                                       # a one-line `name: reason`, a blank, a comment
+            continue
+        body = index + 1
+        while body < len(lines) and (lines[body].startswith("    ") or lines[body].startswith("  #")):
+            body += 1
+        found.append((head.group(1), index, body))
+        index = body
+    return lines, found
+
+
+def expiry_day(entry_text):
+    """The day a deny entry expires, or None when its ban is structural.
+
+    The marker comment `# auto: daily limit` is still honoured - but it is no longer required, and that
+    is the whole point. It was a fragile key: any writer that recorded a dated daily-limit reason without
+    that exact comment (an older copy of this tool, a different guard, a human editing by hand) produced
+    a ban nothing could ever lift, because `current_blocks` and `drop_block` both matched on the comment
+    rather than on what the entry says. Measured on the live policy 2026-09-15: three entries -
+    `moonshotai/kimi-k3`, `google/gemma-4-26b-a4b-it:free` and `gemma-4-26b-a4b-it:free` - carried a
+    daily-limit reason dated 2026-09-08 with no marker and had sat there for seven days, against a window
+    that resets nightly. All three denied `code` and `review`, the two lanes that ran out of usable
+    models that evening.
+
+    Since 2026-09-16 an explicit `kind` on the entry can veto all of that, and can only ever veto: a
+    `structural`, `capability` or `policy` entry has no expiry however its prose reads. Nothing here lets
+    a `kind` *create* an expiry - `kind: temporal` still has to be backed by one of the shapes above - so
+    labelling the policy can never widen what this tool removes, only narrow it.
+    """
+    if deny_kind(entry_text) in NEVER_LIFT:
+        return None
+    days = [found.group(1) for shape in EXPIRY_SHAPES for found in shape.finditer(entry_text)]
+    if days:
+        return max(days)
+    # A marker with its date somewhere else in the entry: an older hand-written form. Accepting a bare
+    # date here is safe only because the marker itself has already said this is a daily limit.
+    if MARK in entry_text:
+        found = re.search(r"(\d{4}-\d{2}-\d{2})", entry_text)
+        if found:
+            return found.group(1)
+    return None
+
+
+def current_blocks(policy_text):
+    """Models parked by an allowance a clock reopens, and the day each was parked on.
+
+    Two forms, because the writer moved and the reader did not. `add_block()` puts the date in a quoted
+    scalar - `reason: "daily limit (2026-09-10), spent 25 of 20"` - after `reason: # auto: ...` was found
+    to parse to null. This function kept looking for that null-parsing comment form and so matched nothing
+    on the very file it writes: measured 2026-09-12, `{}` against a policy holding eight dated denies, the
+    oldest from 2026-09-08. Nothing was ever restored, and because `blocked_now` is built from this dict
+    every pass appended another copy of a rule already in the file - 28 of `gemini-3.5-flash`, 22 of
+    `gemini-3.6-flash`. The legacy form is kept so an older policy file still reads.
+
+    The newest date wins. A model parked days ago and parked again today must not be restored by the old
+    copy, and `drop_block()` removes every copy at once.
+
+    Since 2026-09-15 the entry decides, through `expiry_day`, instead of the marker comment - see that
+    function for the three entries a marker-only reader had stranded for a week. The two marker-anchored
+    expressions below are kept and merged in, so a policy shaped in some way this rewrite has not seen
+    still reads exactly as it used to.
+    """
+    blocks = {}
+    lines, entries = deny_entries(policy_text)
+    for name, start, end in entries:
+        day = expiry_day("".join(lines[start + 1:end]))
+        if day and day > blocks.get(name, ""):
+            blocks[name] = day
+    quoted = (r"\n  (\S+?):\n\s+%s\n(?:\s+#[^\n]*\n)*"
+              r"\s+reason:\s*[\"']?daily limit \(([0-9-]+)\)" % re.escape(MARK))
+    legacy = r"\n  (\S+?):\n(?:\s+#[^\n]*\n)*\s+reason: %s \(([0-9-]+)\)[^\n]*\n" % MARK
+    for expression in (quoted, legacy):
+        for match in re.finditer(expression, policy_text):
+            name, day = match.group(1), match.group(2)
+            if day > blocks.get(name, ""):
+                blocks[name] = day
+    # The two expressions above read the raw text and so walk straight past `expiry_day`'s `kind` veto.
+    # Nothing in the live policy can reach them without also carrying the `# auto: daily limit` marker, so
+    # this changes nothing today - but the veto has to hold on every path into this dict or it is not a
+    # veto, and this dict is what decides what gets removed.
+    for name, body in deny_entry_texts(policy_text).items():
+        if deny_kind(body) in NEVER_LIFT:
+            blocks.pop(name, None)
+    return blocks
+
+
+def drop_block(policy_text, model):
+    """Remove every temporal deny entry for this model, and leave a structural one exactly where it is.
+
+    The test is `expiry_day`, the same one `current_blocks` reads with. That matters in both directions.
+    A ban this tool can see but not remove stays forever; and now that seeing no longer needs the marker,
+    removing must not need it either, or the newly visible entries would be found every run and dropped
+    never. It matters the other way too: `add_block` calls this first so that parking a model twice is
+    idempotent rather than additive, and a key that also carries a permanent decision - `kimi-k3`, "16
+    requests/day on the subscription - plan-paid only" - has to survive being parked and unparked. Only
+    entries whose reason names a resetting allowance are touched.
+
+    That `kimi-k3` sentence is now written down rather than relied upon: the entry says `kind: policy`,
+    and the second test below refuses to remove it on that ground alone. `expiry_day` already returns None
+    for it, so the check is redundant today - deliberately. A ban the owner made and a tool lifted is the
+    one failure in this whole area that cannot be walked back by looking at a file, so it gets two locks.
+    """
+    lines, entries = deny_entries(policy_text)
+    doomed = set()
+    for name, start, end in entries:
+        body = "".join(lines[start + 1:end])
+        if deny_kind(body) in NEVER_LIFT:
+            continue
+        if name == model and expiry_day(body):
+            doomed.update(range(start, end))
+    if not doomed:
+        return policy_text, False
+    return "".join(line for number, line in enumerate(lines) if number not in doomed), True
+
+
+def catalogue_id_for(model):
+    """The catalogue's own id for a routed model name, so a deny key can bind.
+
+    The guard sees `nvidia_nim/moonshotai/kimi-k3` in the spend log; the planner matches
+    `moonshotai/kimi-k3`. Writing the routed name produced four rules that could never fire, one of them
+    against a route that took 3,793 calls at 84% failure.
+    """
+    catalogue = gateway_store.read_json(CATALOG, {})
+    ids = [str(row.get("id")) for rows in (catalogue.get("models") or {}).values()
+           for row in rows or [] if isinstance(row, dict) and row.get("id")]
+    bare = str(model).split("/")[-1]
+    for candidate in ids:
+        if candidate == model or candidate.split("/")[-1] == bare:
+            return candidate
+    return model
+
+
+def already_parked(model, blocked):
+    """Is this model already parked - under whatever name `add_block` would have written it?
+
+    `add_block` keys the entry by `catalogue_id_for(model)`, while the callers asked `model in blocked`
+    with the name they happened to hold: `LiteLLM_SpendLogs` says `gemini/gemini-3.6-flash`, the entry
+    says `gemini-3.6-flash`. The check never matched, so every pass parked the same model again with a
+    fresh `spent N of M`, rewrote the policy and re-planned the config. Measured 2026-09-23 over seven
+    days: 185 passes rebuilt the config, 163 of them had done nothing but that, and 118 of those restarted
+    the gateway every room depends on.
+    """
+    bare = str(model).split("/")[-1]
+    return (model in blocked or bare in {str(name).split("/")[-1] for name in blocked}
+            or catalogue_id_for(model) in blocked)
+
+
+def ensure_block_deny(policy_text):
+    """Turn a fresh install's flow-style `deny: {}` into the block-style `deny:` `add_block` splices after.
+
+    `deny: {}` (or `deny: null` / `deny: ~`) is the same empty mapping as a bare `deny:` to every reader
+    in this gateway - they all do `.get("deny") or {}`. But `add_block`'s own `.replace("deny:\n", ...)` only
+    matches the block form, and a fresh install (free-llm's own example policy) ships flow-style, so
+    the first park after a reset silently no-op'd. Same idiom `provider_budgets` already uses just above,
+    for `paused:`.
+    """
+    for empty in ("\ndeny: {}\n", "\ndeny: null\n", "\ndeny: ~\n"):
+        if empty in policy_text:
+            return policy_text.replace(empty, "\ndeny:\n", 1)
+    return policy_text
+
+
+def block_day(name, now=None):
+    """The date a temporal deny of the catalogue id `name` is read against: the date it is now in its provider's day (the catalogue
+    names the provider; a model it does not list, or a provider with no zone, is the UTC date)."""
+    route = route_for(name)
+    return day_of_route(route.split(":", 1)[0], now) if route else day_of_route("", now)
+
+
+def add_block(policy_text, model, used, cap, today):
+    model = catalogue_id_for(model)
+    # `until` is the answer to the owner's question - "for how long is it excluded" - and it is a declaration,
+    # not the trigger. What lifts this entry is still the dated reason read by `expiry_day`, exactly as
+    # before; `until` is written beside it and always equals that day plus one, because a daily allowance
+    # parked on the 15th reopens on the 16th. Keeping the trigger where it was is the point: a second
+    # mechanism for removing a ban is a second way to remove the wrong one.
+    entry = (
+        "  %s:\n"
+        "    %s\n"
+        "    # Spent %d of %d in a day — after that the provider returns 429, and every step pays with an\n"
+        "    # error before the chain moves on. It clears itself the next day.\n"
+        # A quoted scalar, not a comment: `reason: # auto: …` parses to null, and every reader then
+        # printed "forbidden by the policy" instead of the evidence.
+        "    reason: \"daily limit (%s), spent %d of %d\"\n"
+        "    kind: temporal\n"
+        "    exact: true\n"
+        "    until: '%s'\n"
+        "    tiers: [code, review, reasoning, plan, fast, bulk, plan-paid]\n"
+        % (model, MARK, used, cap, today, used, cap, day_window.day_after(today)))
+    # Update in place, not append beside: a second `<model>:` key under `deny:` does not add a second
+    # rule, it silently shadows the first - measured, this is how `gemini-3.5-flash` reached six copies
+    # in one day. `drop_block` already finds and removes every existing auto-daily-limit
+    # copy of this exact model; doing that first makes a repeated call idempotent instead of additive,
+    # and self-heals any copies that accumulated before this fix existed.
+    policy_text, _ = drop_block(policy_text, model)
+    policy_text = ensure_block_deny(policy_text)
+    if "\ndeny:\n" not in policy_text:
+        say("  [!!] the policy has no deny section - %s was not parked" % model)
+        return policy_text
+    return policy_text.replace("deny:\n", "deny:\n" + entry, 1)
+
+
+def next_month_first(today):
+    """The first day of next month — the usual window for monthly allowances."""
+    if today.month == 12:
+        return datetime.date(today.year + 1, 1, 1).isoformat()
+    return datetime.date(today.year, today.month + 1, 1).isoformat()
+
+
+def probe_route(route):
+    """One cheap request: does this route answer at all? Returns (ok, why-not).
+
+    Without the cache, necessarily: a probe's cache lives for a day, and a daily quota is exactly what we
+    are checking — from the cache an exhausted model would answer "ok" until tomorrow.
+
+    2026-09-16 — `or result.returncode == 0` used to be the second half of this verdict, and it made the
+    function answer "it answers" for every route that was not a 402 or a 429. `model-probe` reports per
+    route in its own output (`ok  ` or `FAIL`, model-probe:303) and **always exits 0**; there is no
+    failing exit code for that clause to catch. Measured directly the same day:
+    `model-probe --force nim:moonshotai/kimi-k2.6` printed `FAIL 221 ms HTTP 404 Not Found` and exited 0,
+    and this function called it an answer. That reading reached two callers - `check_pauses`, which lifts
+    a pause on it, and the new deny re-check, which reported a route 404ing for 36 days as having come
+    back. So the verdict is now taken from what the probe printed, and an output this cannot read at all
+    counts as a failure: for every caller here, "we could not tell" and "it did not answer" want the same
+    conservative outcome - the ban or the pause stays.
+    """
+    command = "set -a; . /etc/litellm/.env; set +a; model-probe --force %s" % route
+    try:
+        result = subprocess.run(["bash", "-lc", command], capture_output=True, text=True, timeout=180)
+    except subprocess.TimeoutExpired:
+        return False, "we did not wait long enough for an answer"
+    output = " ".join(((result.stdout or "") + (result.stderr or "")).split())
+    # `bash -lc` runs the login shell, and this host's MOTD prints a coloured banner before anything the
+    # probe says. Measured 2026-09-16: the `why` this returned for a failed probe began
+    # "\x1b[1mOpen WebUI LXC Container\x1b[m 🌐 ...", and writing that into `providers.yaml` made the file
+    # unparseable - YAML rejects #x001b outright. The same host already carries a
+    # `model-guard.bak-motd-eats-the-live-traffic`, so this is the second tool the banner has reached.
+    # Strip the escapes, drop every control character, and keep the probe's own line where there is one.
+    output = re.sub(r"\x1b\[[0-9;]*[a-zA-Z]", "", output)
+    output = "".join(char for char in output if char >= " " or char == "\t")
+    # The probe's own verdict is a word on the route's line, `FAIL` or `ok`. Find it, and read everything
+    # after it - a `\bok\b` over the whole output matched the banner as readily as the answer.
+    verdict = re.search(r"\b(FAIL|ok)\b\s+(.*)$", output)
+    if not verdict:
+        return False, (output[-100:] or "the probe said neither ok nor FAIL")
+    said, detail = verdict.group(1), verdict.group(2)[:100]
+    for mark in ("402", "Check your sub", "payment", "insufficient"):
+        if mark.lower() in detail.lower():
+            return False, "402 — the window has not reset yet"
+    if "429" in detail:
+        return False, "429 — the limit is still in force"
+    return (True, "") if said == "ok" else (False, detail or "no answer")
+
+
+def drop_pause(policy_text, name):
+    """Remove one entry from the `paused` section, keeping everything else byte for byte."""
+    lines = policy_text.splitlines(True)
+    out, index, inside_paused, dropped = [], 0, False, False
+    while index < len(lines):
+        line = lines[index]
+        if line.startswith("paused:"):
+            inside_paused = True
+            out.append(line)
+            index += 1
+            continue
+        if inside_paused and line.strip() and not line.startswith(" "):
+            inside_paused = False
+        if inside_paused and line.rstrip("\n") == "  %s:" % name:
+            index += 1
+            while index < len(lines) and lines[index].startswith("    "):
+                index += 1
+            dropped = True
+            continue
+        out.append(line)
+        index += 1
+    return ("".join(out), dropped)
+
+
+
+
+def pol_daily_watch_limit():
+    """Above this daily allowance a model is not worth probing: it cannot exhaust it in a day."""
+    import yaml
+    try:
+        policy = yaml.safe_load(io.open(POLICY, encoding="utf-8")) or {}
+    except Exception:                                        # noqa: BLE001
+        return 2000
+    return int(policy.get("probe_watch_below") or 2000)
+
+def lane_names():
+    """Every name the proxy answers to (`gateway_store.served_names` of the live config): a spend row, or a deny, that names one names a lane."""
+    try:
+        import yaml
+        return gateway_store.served_names(yaml.safe_load(io.open("/etc/litellm/config.yaml", encoding="utf-8").read()) or {})
+    except Exception:                                        # noqa: BLE001 - the row's own `model_group` still tells most of them
+        return set()
+
+
+def outcomes_today(lanes=None):
+    """{route: (successes, failures)} for each deployment route's provider's day so far, straight from the spend log.
+
+    Only a row that names a route and was sent to a provider counts (`provider_map.spend_route`, `spend_upstream`). LiteLLM logs a call the router
+    failed under the lane it was asked for, whatever deployment it had chosen, and a lane whose links were all held answers "No deployments
+    available" itself: measured 2026-11-05, 612 failures of one day logged as `strong` (560 one account's 402, 52 sent to nobody) parked the
+    lane's NAME as a model - `deny: strong: "daily limit (2026-11-05), spent 202 of 202"`."""
+    lanes = lane_names() if lanes is None else lanes
+    rows, _ok = day_rows("select " + identity.SPEND_SELECT + ", count(*) "
+                         "from \"LiteLLM_SpendLogs\" where \"startTime\" >= %s and " + NOT_HEALTH_CHECK + " group by " + identity.SPEND_GROUP + ";")
+    out = {}
+    for _account, parts in rows:
+        row = spend_row(parts)
+        name, status, number = row["model"], row["status"], parts[len(SPEND_COLUMNS)].strip()
+        if not provider_map.spend_route(row, lanes) or not provider_map.spend_upstream(row):
+            continue
+        try:
+            number = int(number)
+        except ValueError:
+            continue
+        ok, bad = out.get(name, (0, 0))
+        out[name] = (ok + number, bad) if status == "success" else (ok, bad + number)
+    return out
+
+
+STORM_FAILURES = 200            # below this it is a bad minute, not a spent window
+STORM_SUCCESS_SHARE = 0.10      # above this the model is still working, just contended
+
+
+def refusal_storms(policy_text, today, dry_run=False):
+    """Park models whose day is almost entirely refusals. Returns (text, notes).
+
+    The threshold is deliberately high. A handful of 429s inside a minute is a burst - LiteLLM retries and
+    moves on, and parking on that would empty the chains every busy hour. Two hundred failures with almost
+    no answers is a window, and a window has a reset time.
+    """
+    notes, changed = [], policy_text
+    blocked = set(current_blocks(changed))
+    for route, (ok, bad) in sorted(outcomes_today().items(), key=lambda row: -row[1][1]):
+        if bad < STORM_FAILURES:
+            continue
+        share = ok / float(ok + bad) if (ok + bad) else 0.0
+        if share >= STORM_SUCCESS_SHARE:
+            continue
+        model = route.split("/")[-1]
+        if not model or already_parked(model, blocked):
+            continue
+        if dry_run:
+            notes.append("%s: would be parked - %d failures, %d answers today (%.0f%%)"
+                         % (model, bad, ok, share * 100))
+            continue
+        changed = add_block(changed, model, bad, bad, day_of_route(route))
+        blocked.add(model)
+        notes.append("parked %s: %d failures against %d answers today (%.0f%%) - the window is spent, and "
+                     "the entry clears itself tomorrow" % (model, bad, ok, share * 100))
+    return changed, notes
+
+
+def owner_cap_reason(basket, attempts, answered, policy):
+    """Why a whole basket is paused for the day by the owner's own cap, or "" when it is not.
+
+    The one declared number that may pause a provider: `paid_daily_cap[basket]`, a setting the owner wrote for a
+    band he PAYS for (`paid[basket]` true) to bound what it costs. `capacity:` is not that: it is a guess at what a
+    provider gives, and a guess never pauses anything - measured 2026-10-04, a `capacity` of 2000 a day paused a
+    provider that had answered 2909 of 3046 attempts and never once said its day was spent, and the lanes lost it.
+    What a provider says (a 402, a quota body, a limit its 429 named) is read from the provider: `quota_gate`,
+    `plan_limits`, and the gateway's day count (`call_meter.day_next`).
+    """
+    cap = (policy.get("paid_daily_cap") or {}).get(basket)
+    if not lane_policy.paid_switches(policy).get(basket) or not isinstance(cap, int) or isinstance(cap, bool) or cap <= 0:
+        return ""
+    if attempts < cap:
+        return ""
+    return "the owner's daily cap on this paid band is reached (%d attempts, %d answered, cap %d)" % (attempts, answered, cap)
+
+
+def owner_cap_pauses(policy_text, now, dry_run=False):
+    """Park a paid basket whose owner-set daily cap is reached, until the next date of ITS provider's day (`day_window`). Returns (text, notes).
+    Nothing else pauses a basket here."""
+    import yaml
+    notes, changed = [], policy_text
+    parsed = lane_policy.normalise(yaml.safe_load(changed) or {})
+    if not parsed.get("paid_daily_cap"):
+        return changed, notes
+
+    attempts = {}
+    for route, (ok, bad) in outcomes_today().items():
+        basket = _provider_of(route)                 # `identity.of_route` over the live config, else the route's own non-generic prefix
+        if not basket:
+            continue
+        used, done = attempts.get(basket, (0, 0))
+        attempts[basket] = (used + ok + bad, done + ok)
+
+    paused = set((parsed.get("paused") or {}).keys())
+    for basket, (used, ok) in sorted(attempts.items()):
+        reason = owner_cap_reason(basket, used, ok, parsed)
+        if not reason or basket in paused:
+            continue
+        if dry_run:
+            notes.append("%s: would be paused for today - %s" % (basket, reason))
+            continue
+        back = day_window.day_after(day_window.day_key(basket, now))      # the provider's own next date, not the UTC one
+        entry = ("  %s:\n"
+                 "    # auto: %s.\n"
+                 "    # Nothing is probed until it resets: a window the owner capped is a fact about a clock.\n"
+                 "    retry_after: %s\n"
+                 "    reason: %s\n"
+                 % (basket, reason, back, reason))
+        # `paused: null` and `paused: {}` are what an earlier `yaml.safe_dump` leaves behind, and neither
+        # matches a plain `paused:` line. Normalise first; never append a second section, because YAML keeps
+        # the last of two duplicate keys and the policy would quietly lose the other half.
+        for empty in ("paused: null\n", "paused: {}\n", "paused:\n"):
+            if empty in changed:
+                changed = changed.replace(empty, "paused:\n" + entry, 1)
+                break
+        else:
+            changed = changed.rstrip() + "\npaused:\n" + entry
+        notes.append("paused `%s` until %s: %s" % (basket, back, reason))
+    return changed, notes
+
+
+def probe_primaries(policy_text, today, dry_run=False):
+    """Park a tier's primary when the provider answers 429 — counting requests cannot see their clock.
+
+    Google resets on Pacific midnight and counts per model, so our own log says «gemini-3.6-flash: 4 today» while the
+    API says the twenty are gone. The only honest source is the provider: one cheap call, and a refusal parks the model
+    for the day. LiteLLM does walk its fallbacks, but a primary that always answers 429 costs every step a wasted
+    round trip — and tonight it ended with the whole chain returning that 429 to the agent.
+    """
+    import re as _re
+    notes, changed_text = [], policy_text
+    tiers = ("code", "reasoning", "review", "plan")
+    cur, routes = None, {}
+    for line in io.open("/etc/litellm/config.yaml", encoding="utf-8"):
+        t = line.strip()
+        m = _re.match(r"^- model_name:\s*(\S+)$", t)
+        if m:
+            cur = m.group(1)
+        elif t.startswith("model:") and cur:
+            routes[cur] = t.split(":", 1)[1].strip()
+            cur = None
+    blocked = set(current_blocks(changed_text))
+    # One route, one probe: four tiers currently share a primary, and without this we asked the same
+    # model four times per run. At 69 runs a day that is 276 requests out of its own thousand.
+    seen_routes = set()
+    for tier in tiers:
+        route = routes.get(tier)
+        if not route:
+            continue
+        model = route.split("/")[-1]
+        if already_parked(model, blocked) or route in seen_routes:
+            continue
+        seen_routes.add(route)
+        pattern, cap = allowance(model, changed_text)
+        # A model without a daily ceiling cannot exhaust one: at NIM it is 40 requests/min with no daily
+        # cap, and a 429 there means a burst inside a minute, not a spent quota. There is nothing to watch.
+        if not cap or cap > int(pol_daily_watch_limit()):
+            continue
+        if dry_run:
+            notes.append("%s: would probe the primary %s" % (tier, model))
+            continue
+        ok, why = probe_route(route_for(model) or route)
+        if ok or "429" not in why:
+            continue
+        changed_text = add_block(changed_text, model, cap or 0, cap or 0, day_of_route(route))
+        blocked.add(model)
+        notes.append("the primary of tier %s (%s) was parked: the provider returns 429" % (tier, model))
+    return changed_text, notes
+
+def set_entry_field(policy_text, model, field, value, note=""):
+    """Replace one `    <field>: <value>` line inside one deny entry, or add it after `reason:`.
+
+    By line, inside the entry's own span, and never by a bare string replace across the file: three other
+    automated writers own lines in this policy, the same field name occurs in several entries, and a
+    round trip through `yaml.safe_dump` erases every comment in it. Returns the text
+    unchanged when the entry is not there, so a re-check of something another pass has just lifted is a
+    no-op rather than a mangled file.
+
+    A new field goes at the **end** of the entry's span, never after its `reason:` line. Several reasons
+    here are folded scalars whose continuation is indented further - `kimi-k2.6` is "NIM returns 404 for
+    this model - checked twice on 2026-08-11, the route genuinely does not" / "  exist" - and an insert
+    after the `reason:` line lands inside the string. Measured 2026-09-16 on a copy of the live policy:
+    that is exactly what the first version of this function did, and the file stopped parsing.
+    """
+    # Whatever this writes ends up inside a single-quoted YAML scalar, and some of it is a provider's own
+    # error text. Control characters make the file unparseable outright (see `probe_route`), and a bare
+    # apostrophe ends the scalar early - so both are dealt with here rather than trusted to the caller.
+    value = "".join(char for char in str(value) if char >= " ").replace("'", "''")
+    lines, entries = deny_entries(policy_text)
+    for name, start, end in entries:
+        if name != model:
+            continue
+        fresh = "    %s: '%s'%s\n" % (field, value, ("   # " + note) if note else "")
+        for number in range(start + 1, end):
+            if re.match(r"^\s{4}%s:" % re.escape(field), lines[number]):
+                lines[number] = fresh
+                return "".join(lines)
+        lines.insert(end, fresh)
+        return "".join(lines)
+    return policy_text
+
+
+def deny_providers(entry_text):
+    """The `providers:` list a deny entry is scoped to, read off its own lines. Empty means unscoped."""
+    found = re.search(r"^\s{4}providers:\s*\n((?:\s{4}-\s*\S+\n)+)", entry_text, re.M)
+    if found:
+        return [line.strip("- \n") for line in found.group(1).splitlines() if line.strip()]
+    inline = re.search(r"^\s{4}providers:\s*\[([^\]]*)\]", entry_text, re.M)
+    if inline:
+        return [part.strip() for part in inline.group(1).split(",") if part.strip()]
+    return []
+
+
+def scoped_route_for(model, providers):
+    """`service:model` for a re-check, honouring the ban's own `providers:` scope.
+
+    `route_for` returns the first route in the catalogue with a matching id, and for a scoped ban that is
+    very often the wrong provider. Measured on the live catalogue 2026-09-16: `mistral-large-2512` is
+    denied on `mistral` for a `403 tier_not_allowed` against our subscription, and `route_for` resolves it
+    to **`zenmux:mistralai/mistral-large-2512`** - a different account at a different vendor that has
+    nothing to do with the ban. Probing that and reporting "it answered" would be the exact failure this
+    whole change exists to avoid: a re-check saying a dead route is alive because it measured a live one
+    with the same name. `kimi-k2.6` has six routes in the catalogue and is denied on one of them.
+
+    So a scoped ban is probed on its own provider or it is not probed at all.
+    """
+    if not providers:
+        return route_for(model)
+    catalogue = gateway_store.read_json(CATALOG, {})
+    for provider, items in (catalogue.get("models") or {}).items():
+        if provider not in providers:
+            continue
+        for item in items:
+            ident = str(item.get("id", ""))
+            if ident == model or ident.endswith("/" + model):
+                return "%s:%s" % (provider, ident)
+    return None
+
+
+def permanent_deny(entry_text):
+    """True when this deny has no lifetime at all and nothing here may ever lift it.
+
+    Three ways to be permanent, and they are checked in the order of how much a mistake would cost:
+
+      * `kind: policy` - the owner's own decision. Already in `NEVER_LIFT`; repeated here because a ban a
+        person made and a tool removed is the one failure in this area that cannot be walked back by
+        reading a file, so it gets its locks in every function that could reach it.
+      * `recheck_after: never` - written on an entry whose ban is not a measurement of health.
+        `mistral-large-2512` is the live example: `403 tier_not_allowed`, our subscription does not
+        include the model. No number of quiet days changes an entitlement.
+      * no `recheck_after` at all on a kind that carries one. An entry that was never given a lifetime
+        does not acquire one by default - the default is the behaviour it has always had, which is to
+        stay.
+    """
+    if deny_kind(entry_text) == KIND_POLICY:
+        return True
+    if RECHECK_NEVER_SHAPE.search(entry_text):
+        return True
+    return not RECHECK_SHAPE.search(entry_text)
+
+
+def psql_rows(query):
+    """Rows from LiteLLM's own database as lists of strings, or None when it cannot be read.
+
+    None and `[]` are different answers and the callers here depend on the difference: no rows means the
+    route was not called, which is a fact about the route; an unreadable database means we know nothing,
+    and a lift must never be taken on that.
+    """
+    url = env.env_value("DATABASE_URL", ENV)
+    match = re.match(r".*://([^:]+):([^@]+)@([^:/]+):?(\d*)/(\S+)", url or "")
+    if not match:
+        return None
+    user, password, host, port, database = match.groups()
+    result = subprocess.run(["psql", "-h", host, "-p", port or "5432", "-U", user, "-d", database,
+                             "-tAF|", "-c", query],
+                            capture_output=True, text=True, timeout=120,
+                            env={"PGPASSWORD": password, "PATH": "/usr/bin:/bin"})
+    if result.returncode != 0:
+        return None
+    return [line.split("|") for line in result.stdout.splitlines() if "|" in line]
+
+
+def row_basket(model, api_base):
+    """Which allowance one spend-log row spent. The base URL is the only thing that identifies the account:
+    twenty-three providers are written `openai/<model>` and their prefix says nothing. This matters here more
+    than anywhere else in this file - a deny scoped to `opencode-go` must not be lifted by traffic through a
+    different vendor that happens to serve a model of the same name. Measured 2026-09-21: `glm-5.2` is denied on
+    `nim`, and on that day `opencode-go` served `glm-5.2` successfully; counting those rows would have lifted a ban
+    on a route nobody had measured. `provider_map` is the one reading of endpoint and prefix."""
+    return provider_map.deployment_basket({"model": model, "api_base": api_base})      # `identity.of_params`: the endpoint, normalised
+
+
+SAFE_PATTERN = re.compile(r"^[A-Za-z0-9._:/+-]+$")
+
+
+def scope_evidence(pattern, providers, days):
+    """What the spend log says about the exact thing a deny names, over the last `days` days.
+
+    Returns `{"readable": bool, "ok": int, "bad": int, "ok_days": [...], "by_day": {day: (calls, ok)}}`.
+
+    Two narrowings, both of which can only ever *reduce* the evidence for a lift:
+
+      * the model is matched on the **bare** name (`model.split("/")[-1]`), the way `policy-drift` reads
+        these patterns, rather than on every name `model-plan`'s `deny_names` would accept. The wider
+        reading would let a provider prefix match a model pattern and inflate the success count;
+      * a deny carrying `providers:` counts only rows that spent that provider's allowance, decided by
+        `api_base` through the registry - never by the model prefix, which is `openai` for twenty-three
+        different accounts.
+
+    The health-check alias is excluded exactly as every other reader in this file excludes it: LiteLLM's
+    own liveness probe answers on routes no agent could use, and counting it would be this tool proving
+    a route works by watching the proxy talk to itself.
+    """
+    blank = {"readable": False, "ok": 0, "bad": 0, "ok_days": [], "by_day": {}}
+    if not SAFE_PATTERN.match(str(pattern or "")):
+        # A deny key with a quote or a percent in it cannot be put into a LIKE safely, and "we could not
+        # measure it" wants the same answer as "it is still broken".
+        return blank
+    # The bare name, as the docstring says. A deny keyed `vendor/model` used to be matched as the whole
+    # string against `model.split("/")[-1]`, which can never contain a slash: measured 2026-10-19, the
+    # entries `poolside/laguna-xs-2.1` and `nvidia/nemotron-3-ultra-550b-a55b` read 0 calls while the log
+    # held 184 and 5735 - and `check_relapse`, which reads through here, could never have seen a relapse
+    # of a lifted entry named that way.
+    pattern = str(pattern).split("/")[-1]
+    if not pattern:
+        return blank
+    query = ("select date(\"startTime\"), model, coalesce(api_base,''), count(*), "
+             "count(*) filter (where status = 'success') "
+             "from \"LiteLLM_SpendLogs\" "
+             "where model ilike '%%%s%%' "
+             "  and coalesce(metadata->>'user_api_key_alias','') <> 'litellm-internal-health-check' "
+             "  and \"startTime\" >= (now() at time zone 'UTC') - interval '%d days' "
+             "group by 1,2,3;" % (pattern.replace("'", ""), int(days)))
+    rows = psql_rows(query)
+    if rows is None:
+        return blank
+    scope = set(providers or ())
+    found = {"readable": True, "ok": 0, "bad": 0, "ok_days": [], "by_day": {}}
+    for row in rows:
+        if len(row) < 5:
+            continue
+        day, model, api_base, calls, ok = row[0], row[1], row[2], int(row[3]), int(row[4])
+        if str(pattern) not in str(model).split("/")[-1]:
+            continue
+        if scope and row_basket(model, api_base) not in scope:
+            continue
+        was_calls, was_ok = found["by_day"].get(day, (0, 0))
+        found["by_day"][day] = (was_calls + calls, was_ok + ok)
+        found["ok"] += ok
+        found["bad"] += calls - ok
+    found["ok_days"] = sorted(day for day, (_calls, ok) in found["by_day"].items() if ok > 0)
+    return found
+
+
+def lift_verdict(evidence, today):
+    """Does this evidence clear the bar? Returns `(lift, one sentence saying why or why not)`.
+
+    Every clause is a reason to refuse; there is no clause that can force a lift. That asymmetry is the
+    same one `kind` has above, and for the same reason: the cost of a ban that outlives its cause is a
+    narrower pool, and the cost of a wrongly lifted ban is a failed room and a day of real requests.
+    """
+    if not evidence.get("readable"):
+        return False, "the spend log could not be read - nothing is lifted on an unknown"
+    total = evidence["ok"] + evidence["bad"]
+    if evidence["ok"] < LIFT_MIN_OK:
+        return False, ("%d success(es) in %d days, and the bar is %d - a route nobody has called has "
+                       "proven nothing" % (evidence["ok"], LIFT_WINDOW_DAYS, LIFT_MIN_OK))
+    if len(evidence["ok_days"]) < LIFT_MIN_OK_DAYS:
+        return False, ("%d success(es), but all on %d day(s) - a brief recovery looks exactly like this"
+                       % (evidence["ok"], len(evidence["ok_days"])))
+    rate = evidence["ok"] / float(total or 1)
+    if rate < LIFT_MIN_OK_RATE:
+        return False, ("%d of %d succeeded (%.0f%%), below the %.0f%% a chain head is held to"
+                       % (evidence["ok"], total, rate * 100, LIFT_MIN_OK_RATE * 100))
+    for back in range(LIFT_QUIET_TAIL_DAYS):
+        day = (today - datetime.timedelta(days=back)).isoformat()
+        calls, ok = evidence["by_day"].get(day, (0, 0))
+        if calls >= LIFT_TAIL_MIN_CALLS and ok == 0:
+            return False, ("every one of %d calls failed on %s - whatever the week before says, it is "
+                           "not back" % (calls, day))
+    return True, ("%d of %d succeeded (%.0f%%) across %d days (%s) in the last %d"
+                  % (evidence["ok"], total, rate * 100, len(evidence["ok_days"]),
+                     ", ".join(evidence["ok_days"][-4:]), LIFT_WINDOW_DAYS))
+
+
+def probe_ok_days(entry_text):
+    """The days a liveness probe has answered on, off the entry's own `recheck_ok_days:` line."""
+    found = OK_DAYS_SHAPE.search(entry_text)
+    if not found:
+        return []
+    return sorted(set(part.strip() for part in found.group(1).split(",")
+                      if re.match(r"^\s*\d{4}-\d{2}-\d{2}\s*$", part)))
+
+
+def mapping_entries(policy_text, section):
+    """`(name, first line, one past the last)` for every entry under a top-level mapping key.
+
+    `deny_entries` above reads only the block form (`  name:` then indented fields), which is all a deny
+    entry is ever written as. `agent_unfit` is written the other way - `  pattern: a sentence`, folded
+    over as many continuation lines as it takes - so it needs a reader that accepts both, and one that
+    takes the `# auto:` comment lines above an entry as part of it, since that is where this tool's own
+    marker goes and an orphaned marker is worse than none.
+    """
+    lines = policy_text.splitlines(True)
+    first = None
+    for number, line in enumerate(lines):
+        if line.rstrip("\n") == section + ":":
+            first = number + 1
+            break
+    if first is None:
+        return lines, []
+    found, index, pending = [], first, None
+    while index < len(lines):
+        if lines[index].strip() and not lines[index].startswith(" "):
+            break
+        if lines[index].startswith("  #"):
+            pending = index if pending is None else pending
+            index += 1
+            continue
+        head = re.match(r"^  (\S+):", lines[index])
+        if not head:
+            pending = None
+            index += 1
+            continue
+        body = index + 1
+        while body < len(lines) and (lines[body].startswith("    ") or lines[body].startswith("  #")):
+            # A comment line that introduces the *next* entry belongs to that one, not to this.
+            if lines[body].startswith("  #"):
+                look = body
+                while look < len(lines) and lines[look].startswith("  #"):
+                    look += 1
+                if look < len(lines) and re.match(r"^  (\S+):", lines[look]):
+                    break
+            body += 1
+        found.append((head.group(1), pending if pending is not None else index, body))
+        pending, index = None, body
+    return lines, found
+
+
+def drop_mapping_entry(policy_text, section, name):
+    """Remove one entry, with the comment block above it, from a top-level mapping."""
+    lines, entries = mapping_entries(policy_text, section)
+    doomed = set()
+    for found, start, end in entries:
+        if found == name:
+            doomed.update(range(start, end))
+    if not doomed:
+        return policy_text, False
+    return "".join(line for number, line in enumerate(lines) if number not in doomed), True
+
+
+def add_agent_unfit(policy_text, pattern, sentence, today):
+    """Write a provisional `agent_unfit` note, replacing any this tool wrote before.
+
+    `agent_unfit` and not a narrowed `deny`, because the thing being expressed - *reachable, but never at
+    the head of an agent lane* - is exactly what `agent_unfit` already means to both readers of this
+    file, and a deny cannot express it at all: a deny's `tiers:` names lanes, and a lane's head and its
+    fallbacks carry the same lane name.
+    """
+    policy_text, _ = drop_mapping_entry(policy_text, "agent_unfit", pattern)
+    if "\nagent_unfit:\n" not in policy_text:
+        return policy_text
+    entry = ("  %s on %s: a deny was lifted provisionally - see `deny_lifted`. Reachable as a\n"
+             "  # fallback, and not at the head of an agent lane until the probation ends.\n"
+             "  %s: '%s'\n" % (RECHECK_MARK, today, pattern, str(sentence).replace("'", "''")))
+    return policy_text.replace("\nagent_unfit:\n", "\nagent_unfit:\n" + entry, 1)
+
+
+def lifted_records(policy_text):
+    """The `deny_lifted:` ledger, read with the YAML parser. Written textually, like everything else."""
+    try:
+        import yaml
+        parsed = yaml.safe_load(policy_text) or {}
+    except Exception:                                            # noqa: BLE001
+        return {}
+    found = parsed.get("deny_lifted") or {}
+    return found if isinstance(found, dict) else {}
+
+
+def write_lifted(policy_text, name, fields):
+    """Add or replace one record in `deny_lifted:`, creating the section if this is the first.
+
+    Every field is a single-line scalar or a flow sequence on purpose. A block scalar holding the whole
+    original entry would be a tidier record and a worse one: the three other automated writers of this
+    file all edit it by line, and a multi-line value is the shape most likely to be cut in half by one of
+    them. What a re-deny actually needs is here - the kind, the scope and the sentence the ban was
+    originally written with - and it reconstructs an entry from those.
+    """
+    policy_text, _ = drop_mapping_entry(policy_text, "deny_lifted", name)
+    body = "  %s:\n" % name
+    for key in ("lifted_on", "provisional_until", "kind", "reason", "evidence", "door",
+                "horizon_days", "confirmed_on"):
+        if fields.get(key) in (None, ""):
+            continue
+        value = str(fields[key])
+        value = "".join(char for char in value if char >= " ").replace("'", "''")
+        body += "    %s: '%s'\n" % (key, value)
+    for key in ("providers", "tiers"):
+        if fields.get(key):
+            body += "    %s: [%s]\n" % (key, ", ".join(str(item) for item in fields[key]))
+    if "\ndeny_lifted:\n" in policy_text:
+        return policy_text.replace("\ndeny_lifted:\n", "\ndeny_lifted:\n" + body, 1)
+    header = (
+        "\n# Bans this gateway lifted by itself, and the evidence each was lifted on.\n"
+        "# Written by `model-deny-recheck` (`model-daily-cap --recheck`), never by hand. A record stays\n"
+        "# here after its probation closes: it is what a re-deny reconstructs the original ban from, and\n"
+        "# it is the only place the orchestrator admits to having re-opened something a measurement had shut.\n"
+        "deny_lifted:\n")
+    return policy_text.rstrip("\n") + "\n" + header + body
+
+
+def restore_deny(policy_text, name, record, today, why, horizon_days):
+    """Put a ban back, with the new measurement that re-imposed it and twice the previous horizon.
+
+    Not a verbatim restore of the old entry. What re-denies this is a *new* fact - it failed again, here
+    is how much - and this file's whole convention is that an entry states the evidence that put it
+    there, dated. The sentence the ban was originally written with is carried in the comment so nothing
+    is lost, and the horizon doubles, so a route that flaps does not get re-lifted every week.
+    """
+    policy_text = ensure_block_deny(policy_text)
+    if "\ndeny:\n" not in policy_text:
+        return policy_text, False
+    kind = str(record.get("kind") or KIND_STRUCTURAL)
+    entry = ("  %s:\n"
+             "    %s on %s: re-denied. It was lifted provisionally on %s and the failures resumed.\n"
+             "    # %s\n"
+             "    # The ban this restores originally read: %s\n"
+             "    reason: \"re-denied %s: %s\"\n"
+             "    kind: '%s'\n"
+             % (name, RECHECK_MARK, today, record.get("lifted_on", "?"),
+                str(why).replace("\n", " "),
+                str(record.get("reason") or "(not recorded)").replace("\n", " ")[:160],
+                today, str(why).replace('"', "'")[:160], kind))
+    for key in ("providers", "tiers"):
+        if record.get(key):
+            entry += "    %s: [%s]\n" % (key, ", ".join(str(item) for item in record[key]))
+    entry += "    recheck_after: '%s'\n" % (today + datetime.timedelta(days=horizon_days)).isoformat()
+    return policy_text.replace("\ndeny:\n", "\ndeny:\n" + entry, 1), True
+
+
+def deny_tiers(entry_text):
+    """The `tiers:` list a deny entry is scoped to, block or flow form. Empty means every lane."""
+    found = re.search(r"^\s{4}tiers:\s*\n((?:\s{4}-\s*\S+\n)+)", entry_text, re.M)
+    if found:
+        return [line.strip("- \n") for line in found.group(1).splitlines() if line.strip()]
+    inline = re.search(r"^\s{4}tiers:\s*\[([^\]]*)\]", entry_text, re.M)
+    if inline:
+        return [part.strip() for part in inline.group(1).split(",") if part.strip()]
+    return []
+
+
+def entry_reason(entry_text):
+    """The entry's own `reason:`, flattened to one line - what a re-deny has to be able to quote back."""
+    found = re.search(r"^\s{4}reason:\s*(.*?)\s*$", entry_text, re.M)
+    if not found:
+        return ""
+    return " ".join(found.group(1).strip("\"'").split())
+
+
+def lift_deny(policy_text, name, entry_text, kind, scope, today, why, door):
+    """Take the ban out, put the model back as a fallback only, and write down what was done.
+
+    Three edits, and all three have to land or none of them may: the deny goes, an `agent_unfit` note
+    appears in its place, and a `deny_lifted` record says what was lifted, on what evidence, and until
+    when the probation runs. The caller's parse check asserts exactly that - a lift that produced a
+    removed deny and no `agent_unfit` entry would be an unconditional re-admission, which is the one
+    outcome this whole design exists to prevent.
+
+    Nothing here can empty a lane: a lift only ever *adds* a candidate. The direction that can empty one
+    is a re-deny, and `model-plan` already refuses to write a config that leaves a lane it serves with no
+    deployment (2026-09-21) - so the guard is where it belongs and is not duplicated here.
+    """
+    horizon = 30
+    found = RECHECK_SHAPE.search(entry_text)
+    if found:
+        # How long this ban's own author thought it should stand before being looked at again. A relapse
+        # doubles it, so a route that flaps is asked about less and less often rather than every week.
+        try:
+            was = datetime.date(*[int(part) for part in found.group(1).split("-")])
+            horizon = max(7, (was - today).days + 30)
+        except Exception:                                        # noqa: BLE001
+            horizon = 30
+    until = (today + datetime.timedelta(days=PROBATION_DAYS)).isoformat()
+    record = {
+        "lifted_on": today.isoformat(),
+        "provisional_until": until,
+        "kind": kind,
+        "reason": entry_reason(entry_text),
+        "evidence": why,
+        "door": door,
+        "horizon_days": horizon,
+        "providers": scope,
+        "tiers": deny_tiers(entry_text),
+    }
+    policy_text, dropped = drop_mapping_entry(policy_text, "deny", name)
+    if not dropped:
+        return policy_text, ["[!!] %s cleared the bar and its deny entry could not be found to remove"
+                             % name]
+    policy_text = add_agent_unfit(
+        policy_text, name,
+        "a deny lifted provisionally on %s (%s): %s. Not a lane head until %s"
+        % (today.isoformat(), door, why, until), today.isoformat())
+    policy_text = write_lifted(policy_text, name, record)
+    return policy_text, [
+        "[!!] DENY LIFTED: %s (%s) - %s, via %s. It is back as a *fallback only* until %s "
+        "(`agent_unfit`), and returns to `deny` the moment the failures resume."
+        % (name, kind, why, door, until)]
+
+
+def check_relapse(policy_text, today, dry_run=False):
+    """Everything inside a probation, re-measured. Re-deny on relapse, confirm when the week is clean.
+
+    This runs on **every** pass, not only the nightly `--recheck` one, and that is the point: a lift is
+    the only thing in this file that widens what the lanes may route to, so the check that takes it back
+    has to be the cheapest and most frequent thing here. It spends no requests at all - one query against
+    a log the gateway writes anyway.
+    """
+    notes, records = [], lifted_records(policy_text)
+    for name, record in sorted(records.items()):
+        if not isinstance(record, dict) or record.get("confirmed_on"):
+            continue
+        until = str(record.get("provisional_until") or "")
+        scope = record.get("providers") or []
+        fresh = scope_evidence(name, scope, RELAPSE_WINDOW_DAYS)
+        calls = fresh["ok"] + fresh["bad"]
+        rate = fresh["ok"] / float(calls or 1)
+        where = (" on " + ", ".join(scope)) if scope else ""
+        if fresh["readable"] and calls >= RELAPSE_MIN_CALLS and rate < RELAPSE_MIN_OK_RATE:
+            why = ("%d of %d succeeded%s in the %d days after the lift (%.0f%%, and the floor is %.0f%%)"
+                   % (fresh["ok"], calls, where, RELAPSE_WINDOW_DAYS, rate * 100,
+                      RELAPSE_MIN_OK_RATE * 100))
+            if dry_run:
+                notes.append("[!!] %s: would be re-denied - %s" % (name, why))
+                continue
+            horizon = int(record.get("horizon_days") or 30) * 2
+            policy_text, put_back = restore_deny(policy_text, name, record, today, why, horizon)
+            policy_text, _ = drop_mapping_entry(policy_text, "agent_unfit", name)
+            policy_text = write_lifted(policy_text, name, dict(
+                record, confirmed_on="", evidence=why,
+                reason=str(record.get("reason") or ""),
+                lifted_on=str(record.get("lifted_on") or ""),
+                provisional_until="", horizon_days=horizon))
+            policy_text, _ = drop_mapping_entry(policy_text, "deny_lifted", name)
+            notes.append("[!!] DENY RESTORED: %s - %s. Next look in %d days." % (name, why, horizon)
+                         if put_back else
+                         "[!!] %s relapsed (%s) but the deny could not be written back" % (name, why))
+            continue
+        if not until or until > today.isoformat():
+            notes.append("%s: provisional until %s - %d of %d succeeded%s in the last %d day(s)"
+                         % (name, until or "?", fresh["ok"], calls, where, RELAPSE_WINDOW_DAYS))
+            continue
+        if str(record.get("kind") or "") in BENCH_LIFT_KINDS:
+            # Relapse above is still read from the log, because hard failures (a refusal, a timeout) are
+            # visible there. Confirmation is not: the log cannot see what a capability ban was about, so
+            # a clean week of "successes" confirms nothing. It stays a fallback - never a lane head -
+            # until the lanes' own tool-call probes (`model-guard`, `min_tool_rate`) say otherwise.
+            notes.append("%s: probation over, and it stays a fallback - the spend log cannot confirm a "
+                         "capability lift, so it is never a lane head on traffic alone" % name)
+            continue
+        # The probation is over. Full re-admission is a second decision and it wants the full bar again,
+        # measured on the traffic the model carried while it was only ever a fallback.
+        proven = scope_evidence(name, scope, LIFT_WINDOW_DAYS)
+        good, why = lift_verdict(proven, today)
+        if not good:
+            if dry_run:
+                notes.append("%s: probation over, would stay a fallback - %s" % (name, why))
+                continue
+            policy_text = write_lifted(policy_text, name, dict(
+                record, provisional_until=(today + datetime.timedelta(days=PROBATION_DAYS)).isoformat(),
+                evidence="probation extended %s: %s" % (today.isoformat(), why)))
+            notes.append("%s: probation extended to %s - %s"
+                         % (name, (today + datetime.timedelta(days=PROBATION_DAYS)).isoformat(), why))
+            continue
+        if dry_run:
+            notes.append("%s: would be fully re-admitted - %s" % (name, why))
+            continue
+        policy_text, _ = drop_mapping_entry(policy_text, "agent_unfit", name)
+        policy_text = write_lifted(policy_text, name, dict(
+            record, confirmed_on=today.isoformat(), evidence=why, provisional_until=""))
+        notes.append("[!!] %s is fully re-admitted after a clean probation: %s" % (name, why))
+    return policy_text, notes
+
+
+def sanitised(text, size=100):
+    """One printable line of whatever a subprocess said: the host's MOTD banner carries escape codes that
+    YAML refuses outright (see `probe_route`)."""
+    flat = re.sub(r"\x1b\[[0-9;]*[a-zA-Z]", "", " ".join(str(text or "").split()))
+    return "".join(char for char in flat if char >= " ")[:size]
+
+
+def family_route_for(pattern, providers):
+    """`service:model` to put a capability deny to. A hand-written deny is a family fragment matched by
+    substring (`lane_policy.deny_matches`), so `nemotron-3-nano-omni` names `nvidia/nemotron-3-nano-omni-
+    30b-a3b-reasoning` and `scoped_route_for`, which wants the id itself, finds nothing and would answer "no
+    route" about the very model the ban is on. The exact route first, honouring the deny's `providers:`
+    scope; else the shortest catalogue id that contains the fragment, inside that scope.
+
+    A key a guard wrote carries the route's own prefix (`nvidia_nim/moonshotai/kimi-k3`): that names the
+    account as surely as a `providers:` line, and resolving the bare name instead found another vendor's
+    copy of the model (measured 2026-10-19, in the dry run of this very function)."""
+    head, _, rest = str(pattern).partition("/")
+    owner = provider_map.basket_of(head) if rest else None
+    if owner and provider_map.route_prefix(owner).rstrip("/") == head:
+        pattern, providers = rest, list(providers or []) or [owner]
+    route = scoped_route_for(pattern, providers)
+    if route:
+        return route
+    bare = str(pattern).split("/")[-1]
+    found = []
+    for provider, items in (gateway_store.read_json(CATALOG, {}).get("models") or {}).items():
+        if providers and provider not in providers:
+            continue
+        for item in items:
+            ident = str(item.get("id", ""))
+            if bare and bare in ident:
+                found.append((len(ident), provider, ident))
+    if not found:
+        return None
+    _size, provider, ident = min(found)
+    return "%s:%s" % (provider, ident)
+
+
+def bench_request(policy_text, entry_text):
+    """`(tokens, tool-rate floor)` a capability deny is re-judged by. See BENCH_LIFT_KINDS for why these."""
+    try:
+        import yaml
+        parsed = yaml.safe_load(policy_text) or {}
+    except Exception:                                            # noqa: BLE001
+        parsed = {}
+    tiers = parsed.get("tiers") if isinstance(parsed.get("tiers"), dict) else {}
+    covered = deny_tiers(entry_text) or list(tiers)
+    sizes = {}
+    for lane in covered:
+        row = tiers.get(lane)
+        if isinstance(row, dict) and row.get("request_tokens"):
+            sizes[lane] = int(row["request_tokens"])
+    prefixes = tool_probe.agent_tiers()
+    agent = dict((lane, size) for lane, size in sizes.items() if any(lane.startswith(p) for p in prefixes))
+    pool = agent or sizes
+    rate = parsed.get("min_tool_rate_tail")
+    if rate is None:
+        rate = parsed.get("min_tool_rate")
+    return (min(pool.values()) if pool else BENCH_FALLBACK_TOKENS), (float(rate) if rate is not None else 1.0)
+
+
+def bench_at_size(route, tokens):
+    """Run `model-context-bench --tools-at` on one route. Returns `(its fresh tools_sized_* fields, what it said)`;
+    the fields are empty when the run wrote nothing new - a skipped route, a spent allowance, no key - and a
+    stale record from an earlier run is never mistaken for this one's."""
+    started = tool_probe.stamp()
+    command = "set -a; . /etc/litellm/.env; set +a; model-context-bench --tools-at %d %s" % (tokens, route)
+    try:
+        result = subprocess.run(["bash", "-lc", command], capture_output=True, text=True, timeout=1500)
+    except subprocess.TimeoutExpired:
+        return {}, "the bench did not finish in time"
+    lines = [line for line in ((result.stdout or "") + (result.stderr or "")).splitlines() if line.strip()]
+    said = sanitised(lines[-1] if lines else "")
+    provider, _, model = route.partition(":")
+    row = (tool_probe.load_store() or {}).get("%s|%s" % (provider, model)) or {}
+    if str(row.get("tools_sized_when") or "") < started:
+        return {}, said
+    return row, said
+
+
+def capability_verdict(row, floor):
+    """`(True | False | None, one sentence)` from one `tools_sized_*` record: lift, keep, or no answer.
+
+    Every clause is a reason to refuse, as in `lift_verdict`. `None` is "could not ask" - a limit, a
+    timeout, nothing written - and it is not a verdict about the model, so it never lifts and never counts
+    as a refusal either.
+    """
+    ok, note = row.get("tools_sized_ok"), str(row.get("tools_sized_note") or "")
+    where = "at %s tokens" % (row.get("tools_sized_tokens") or "?")
+    if ok is None:
+        return None, "no verdict %s (%s)" % (where, note or "the bench wrote nothing")
+    if not ok:
+        return False, "does not call a tool %s: %s" % (where, note)
+    rate = row.get("tools_sized_rate")
+    if rate is None or float(rate) < floor:
+        return False, "calls a tool %s on only %s of the attempts, and the floor is %.2f: %s" % (
+            where, rate if rate is not None else "an unread share", floor, note)
+    slowest = float(row.get("tools_sized_slowest") or 0)
+    if slowest > tool_probe.SLOW_SECONDS:
+        return False, ("calls a tool %s, but its slowest answer took %.0f s and a room does not finish "
+                       "above %d s: %s" % (where, slowest, tool_probe.SLOW_SECONDS, note))
+    return True, "%s attempts called a tool %s, slowest answer %.0f s, floor %.2f" % (note, where, slowest, floor)
+
+
+def recheck_capability(policy_text, name, body, when, today, dry_run=False):
+    """One due `capability` deny, asked the question it was banned on. Returns `(policy_text, notes, lifted, asked)`.
+
+    The route is the one the deny's own `providers:` scope names (`family_route_for`), at the size and
+    against the bar of the lanes it covers (`bench_request`). A pass lifts through the same `lift_deny` the
+    structural door uses - into `agent_unfit`, with a `deny_lifted` record carrying the bench's own numbers.
+    A refusal moves `recheck_after` out; an answer that proved nothing moves it out by less.
+    """
+    scope = deny_providers(body)
+    route = family_route_for(name, scope)
+    if not route:
+        where = (" on " + ", ".join(scope)) if scope else ""
+        if not dry_run:
+            policy_text = set_entry_field(policy_text, name, "recheck",
+                                          "%s: no route in the catalogue%s" % (today.isoformat(), where))
+            policy_text = set_entry_field(policy_text, name, "recheck_after",
+                                          (today + datetime.timedelta(days=BENCH_REFUSED_DAYS)).isoformat())
+        return policy_text, ["%s (capability): due since %s, and the catalogue offers no route to ask%s"
+                             % (name, when, where)], False, False
+    tokens, floor = bench_request(policy_text, body)
+    if dry_run:
+        return policy_text, ["%s (capability): due since %s, would ask %s for a tool call at %d tokens"
+                             % (name, when, route, tokens)], False, True
+    row, said = bench_at_size(route, tokens)
+    verdict, why = capability_verdict(row, floor)
+    outcome = "%s: %s - %s" % (today.isoformat(), route, why)
+    if verdict:
+        policy_text, notes = lift_deny(policy_text, name, body, KIND_CAPABILITY, scope, today,
+                                       "a tool-call bench of %s: %s" % (route, why),
+                                       "a tool-call bench at %d tokens" % tokens)
+        return policy_text, notes, True, True
+    days = BENCH_REFUSED_DAYS if verdict is False else BENCH_UNKNOWN_DAYS
+    policy_text = set_entry_field(policy_text, name, "recheck", outcome)
+    policy_text = set_entry_field(policy_text, name, "recheck_after",
+                                  (today + datetime.timedelta(days=days)).isoformat())
+    if verdict is None and said:
+        why += " [%s]" % said
+    return policy_text, ["%s (capability): due since %s and it stays denied - %s, via %s; next look in %d days"
+                         % (name, when, why, route, days)], False, True
+
+
+def recheck_denies(policy_text, today, dry_run=False, limit=3, tools_limit=BENCH_DEFAULT_MAX):
+    """Re-check the expirable-but-not-temporal bans whose `recheck_after` has arrived, and lift what has
+    earned it.
+
+    This is the half of the owner's request that `model-daily-cap` did not already do. It has done the
+    temporal case since it was written - "entries from an earlier day are removed first, so a model
+    returns by itself when the provider's day rolls over" - and that is the behaviour he is asking for,
+    scoped to one kind of ban. The other kinds had no re-check at all, which is why the Policy card showed
+    him bans made 36 days ago, unexamined since.
+
+    Until 2026-09-21 it lifted nothing, and said so in the unit's own description. That was the right
+    caution and the wrong resting place: a ban only a person can remove is a ban that outlives its cause,
+    so this gateway could only ever narrow its own choice of models. The owner's decision is that a deny
+    re-measures itself and lifts when the thing is working again.
+
+    A due entry is now put to two questions, the free one first:
+
+      * **What does the log say about this exact route?** `scope_evidence` reads `LiteLLM_SpendLogs` - no
+        requests spent, the passive posture `model-health` is built on - narrowed to the model's bare name
+        and to the deny's own `providers:` scope, and `lift_verdict` decides. This is the door that
+        matters, because the evidence is real agent work rather than a probe.
+      * **If the log is silent, does the route answer?** Most bans have nothing to read: a denied model is
+        pruned out of the config and called by nobody, which is the deadlock this design has to break. A
+        probe speaks where the log cannot. One answer is still not a verdict - the owner's own words on
+        this are "it should be checked several times (maybe several days in a row)" - so the entry
+        records the days a probe answered on and three separate ones are needed. A failed probe throws
+        the streak away.
+
+    What still never happens here:
+
+      * a `capability` ban is never lifted on the spend log and never on a liveness probe. It says the
+        model answers perfectly well and cannot do our work, and neither a success count nor a probe can
+        contradict that: the gateway records prose-where-a-tool-call-belongs as a success, which is
+        `model-guard`'s own note on `poolside/laguna-xs-2.1` in this very file. Its door is
+        `recheck_capability`: `model-context-bench --tools-at`, a tool call asked for at the size of the
+        lanes it was banned from (three attempts and a forced fourth), at most `tools_limit` entries a
+        pass, oldest first. A pass lifts it as a fallback; a refusal moves `recheck_after` out.
+      * a `policy` ban is never probed and never lifted. It is the owner's own decision; there is no
+        measurement that overturns it, and spending a request to confirm that is worse than useless.
+      * an entry with no `kind`, or carrying `recheck_after: never`, is never lifted.
+      * and no lift is ever a full re-admission. Whichever door it came through, the model returns into
+        `agent_unfit` for a week - reachable as a fallback, never at the head of an agent lane. See
+        `PROBATION_DAYS`, and `check_relapse`, which takes it straight back if the failures resume.
+
+    `limit` bounds the spend: at most that many probes in a run, oldest `recheck_after` first, one request
+    each. At the nightly cadence this tool is wired for, three is at most three requests a night against
+    allowances that are largely spent. A lift taken from the log costs nothing and is not counted against
+    it.
+    """
+    notes, spent, original = [], 0, policy_text
+    texts = deny_entry_texts(policy_text)
+    lifted = []
+    due = []
+    for name, body in texts.items():
+        kind = deny_kind(body)
+        if kind not in RECHECK_KINDS:
+            continue
+        if permanent_deny(body):
+            # Said out loud rather than skipped silently: an entry marked permanent is a decision, and a
+            # reader of this output should be able to see that the tool looked at it and honoured it.
+            notes.append("%s (%s): permanent - `recheck_after: never`, no lifetime, nothing measures it"
+                         % (name, kind))
+            continue
+        found = RECHECK_SHAPE.search(body)
+        if not found or found.group(1) > today.isoformat():
+            continue
+        due.append((found.group(1), name, kind))
+    benched = 0
+    for when, name, kind in sorted(due):
+        if kind in BENCH_LIFT_KINDS:
+            # The spend log is not consulted for these at all: it counts prose-where-a-tool-call-belongs as
+            # a success (see LIFT_KINDS), and a liveness probe cannot see it either. Only a tool call asked
+            # for at the lanes' size can.
+            if benched >= tools_limit:
+                notes.append("%s (%s): due since %s, deferred - %d bench runs is this pass's budget"
+                             % (name, kind, when, tools_limit))
+                continue
+            policy_text, bench_notes, did_lift, asked = recheck_capability(
+                policy_text, name, texts[name], when, today, dry_run=dry_run)
+            benched += 1 if asked else 0      # a dry run counts too: it says what a real one would do
+            notes.extend(bench_notes)
+            if did_lift:
+                lifted.append(name)
+            continue
+        if kind not in RECHECK_PROBES:
+            notes.append("%s (%s): a re-check has been due since %s and nothing here measures that kind"
+                         % (name, kind, when))
+            continue
+
+        # Door one: what our own traffic says about this exact route. Free, and it outranks a probe for
+        # the same reason `model-plan.denied()` lets traffic outrank one - a probe is a single synthetic
+        # request and the log is every real one.
+        scope = deny_providers(texts[name])
+        evidence = scope_evidence(name, scope, LIFT_WINDOW_DAYS)
+        good, why = lift_verdict(evidence, today)
+        if good and kind in LIFT_KINDS:
+            if dry_run:
+                notes.append("[!!] %s (%s): would be lifted provisionally - %s" % (name, kind, why))
+                continue
+            policy_text, lift_notes = lift_deny(policy_text, name, texts[name], kind, scope, today,
+                                                why, "the spend log")
+            notes.extend(lift_notes)
+            lifted.append(name)
+            continue
+        if evidence.get("readable") and (evidence["ok"] + evidence["bad"]) > 0:
+            # There is traffic and it did not clear the bar. That is a measurement, and it is worth more
+            # than a probe would be, so no request is spent: the entry records why and waits a week.
+            notes.append("%s (%s): due since %s and it stays denied - %s" % (name, kind, when, why))
+            if not dry_run:
+                policy_text = set_entry_field(policy_text, name, "recheck",
+                                              "%s: %s" % (today.isoformat(), why))
+                policy_text = set_entry_field(policy_text, name, "recheck_after",
+                                              (today + datetime.timedelta(days=7)).isoformat())
+            continue
+
+        if spent >= limit:
+            notes.append("%s (%s): due since %s, deferred - %d probes is this run's budget"
+                         % (name, kind, when, limit))
+            continue
+        scope = deny_providers(texts[name])
+        route = scoped_route_for(name, scope)
+        if not route:
+            notes.append("%s (%s): due since %s, and the catalogue offers no route to probe%s - which is "
+                         "itself the answer a structural ban was waiting for"
+                         % (name, kind, when, (" on %s" % ", ".join(scope)) if scope else ""))
+            policy_text = set_entry_field(
+                policy_text, name, "recheck",
+                "%s: no route in the catalogue%s"
+                % (today.isoformat(), (" on " + ", ".join(scope)) if scope else ""))
+            policy_text = set_entry_field(policy_text, name, "recheck_after",
+                                          (today + datetime.timedelta(days=30)).isoformat())
+            continue
+        if dry_run:
+            notes.append("%s (%s): due since %s, would probe %s" % (name, kind, when, route))
+            continue
+        ok, why = probe_route(route)
+        spent += 1
+        # The route is written into the outcome, not just the verdict. A re-check that says "answered"
+        # without saying *what* answered is the finding that reads as a lifted ban and is not one.
+        outcome = ("%s: %s answered" % (today.isoformat(), route)) if ok else \
+                  ("%s: %s - %s" % (today.isoformat(), route, (why or "no answer")[:50]))
+        policy_text = set_entry_field(policy_text, name, "recheck", outcome)
+        if ok:
+            # Door two. A streak, counted in days rather than in answers, and kept on the entry so it
+            # survives between nightly runs. Three days is not a number picked for its own sake: one
+            # answer after a month of 404s is an outage recovering or a provider load-balancing, and
+            # three consecutive nights is the cheapest evidence that is not that. The next check is
+            # *tomorrow* while a streak is building - a 30-day postponement would make a streak
+            # impossible to accumulate, which is how the previous version of this could look at an entry
+            # for a month and never conclude anything.
+            days = sorted(set(probe_ok_days(texts[name]) + [today.isoformat()]))[-PROBE_LIFT_OK_DAYS:]
+            policy_text = set_entry_field(policy_text, name, "recheck_ok_days", ", ".join(days))
+            if len(days) >= PROBE_LIFT_OK_DAYS and kind in LIFT_KINDS:
+                reason = ("a liveness probe answered on %s via %s, and the spend log has nothing to "
+                          "contradict it" % (", ".join(days), route))
+                policy_text, lift_notes = lift_deny(policy_text, name, texts[name], kind, scope, today,
+                                                    reason, "%d probes on separate days"
+                                                    % PROBE_LIFT_OK_DAYS)
+                notes.extend(lift_notes)
+                lifted.append(name)
+                continue
+            policy_text = set_entry_field(policy_text, name, "recheck_after", day_window.day_after(today.isoformat()))
+            notes.append("%s (%s) answered a probe on %s via %s - %d of the %d separate days a lift "
+                         "needs; it stays denied and is asked again tomorrow"
+                         % (name, kind, today.isoformat(), route, len(days), PROBE_LIFT_OK_DAYS))
+        else:
+            # The streak is thrown away, not decremented. Two good nights and a bad one is not two
+            # thirds of a recovery.
+            policy_text = set_entry_field(policy_text, name, "recheck_ok_days", "")
+            policy_text = set_entry_field(policy_text, name, "recheck_after",
+                                          (today + datetime.timedelta(days=30)).isoformat())
+            notes.append("%s (%s) still refuses (%s) - denied, the probe streak is reset, next check in "
+                         "30 days" % (name, kind, (why or "no answer")[:60]))
+    # A re-check is the least important thing this tool does and it edits the file every other tool reads.
+    # If its edits did not survive a parse, throw them away and keep the rest of the pass: the first
+    # version of `set_entry_field` inserted into the middle of a folded reason and produced exactly this.
+    try:
+        import yaml
+        parsed = yaml.safe_load(policy_text)
+        if not parsed:
+            raise ValueError("the policy did not parse at all")
+        # The size check used to be "the deny map must not change size", which was the right assertion
+        # while nothing here could lift anything. Now exactly the entries this pass lifted may be gone,
+        # and nothing else may be: an accounting identity rather than a constant.
+        left = set(parsed.get("deny") or {})
+        gone = set(texts) - left
+        if gone != set(lifted):
+            raise ValueError("the deny map lost %s, and this pass lifted %s"
+                             % (sorted(gone) or "nothing", sorted(lifted) or "nothing"))
+        if left - set(texts):
+            raise ValueError("a re-check added deny entries: %s" % sorted(left - set(texts)))
+        for name in lifted:
+            if name not in (parsed.get("agent_unfit") or {}):
+                raise ValueError("%s was lifted without landing in agent_unfit - a first re-admission "
+                                 "is never unconditional" % name)
+            if name not in (parsed.get("deny_lifted") or {}):
+                raise ValueError("%s was lifted with no record in deny_lifted" % name)
+    except Exception as error:                                   # noqa: BLE001
+        return original, notes + ["[!!] the re-check's own edits did not parse (%s) - discarded, the "
+                                  "policy is untouched by this pass" % str(error)[:120]]
+    return policy_text, notes
+
+
+def check_pauses(policy_text, today, dry_run=False, now=None):
+    """Pauses whose date has arrived: probe once, then lift or postpone.
+
+    `provider_budgets()` -
+    the only writer of a `paused:` entry - has never once written a `probe` field, and its own comment
+    says why none is needed: "Nothing is probed until it resets: a spent window is a fact about a
+    clock." But this function, until now, required one unconditionally - `route = rule.get("probe");
+    if not route: ...continue` - so every entry `provider_budgets()` has ever written was a silent
+    permanent no-op: due date reached, nothing to probe, note printed, nothing changed, forever.
+
+    Measured live on the gateway 2026-09-27: `openrouter` paused on 2026-09-23 with
+    `retry_after: 2026-09-25`, still present and unchanged two days after its own date, having been
+    checked roughly 96 times on the timer's 30-minute cadence with no effect. Unlike `deny:`
+    (`current_blocks`/`drop_block`, compared against `today` on every pass in `main()`), `paused:` had
+    no fallback path that drops a due entry when it names no route to check first - so the date this
+    entry's own reason calls a fact about a clock was never actually read as one.
+
+    So a due entry that names no `probe` now lifts on the date alone, exactly as its own comment always
+    said it would - the same "the date is the fact" a `temporal` `deny:` entry already lifts on. An
+    entry that *does* name a `probe` is unchanged: it is still asked before anything is decided.
+    """
+    import yaml
+    now = datetime.datetime.now(datetime.timezone.utc).timestamp() if now is None else now
+    parsed = yaml.safe_load(policy_text) or {}
+    notes = []
+    for name, rule in sorted((parsed.get("paused") or {}).items()):
+        if not isinstance(rule, dict):
+            continue
+        due = str(rule.get("retry_after") or "")
+        if not due or not day_window.arrived(name, due, now):        # the date is read in the provider's own calendar
+            continue
+        route = rule.get("probe")
+        if not route:
+            if dry_run:
+                notes.append("%s: would lift - retry_after (%s) has passed and the entry names no "
+                             "`probe` to check first (a dated window, not a route health question)"
+                             % (name, due))
+                continue
+            policy_text, dropped = drop_pause(policy_text, name)
+            notes.append(
+                ("PAUSE LIFTED: %s - retry_after (%s) has passed and the entry names no `probe`, so "
+                 "the date alone is the lift" % (name, due)) if dropped
+                else "%s: retry_after (%s) has passed but no pause entry was found to drop" % (name, due))
+            continue
+        if dry_run:
+            notes.append("%s: would probe the route %s" % (name, route))
+            continue
+        ok, why = probe_route(route)
+        if ok:
+            policy_text, dropped = drop_pause(policy_text, name)
+            notes.append("PAUSE LIFTED: %s answers again" % name if dropped
+                         else "%s answers, but no pause entry was found" % name)
+        else:
+            moved = next_month_first(today)
+            policy_text = policy_text.replace(
+                "    retry_after: %s" % due,
+                "    retry_after: %s   # %s: %s" % (moved, today.isoformat(), why), 1)
+            notes.append("%s stays paused (%s), next check %s" % (name, why, moved))
+    return policy_text, notes
+
+
+def save(policy_text, original):
+    """Write the policy, but only if it still parses and still has the sections everything else depends on.
+
+    `original` is the text this run started from. A run takes minutes (live probes), and the guard, the refusal check,
+    quota-watch and unpin write the same file meanwhile: only what this run changed against `original` is laid onto
+    the file as it is now, under the plan lock, which is not held during the probes."""
+    refusal = gateway_store.write_policy(policy_text, "dailycap", path=POLICY, require=("deny", "tiers", "enabled"),
+                                         base=original)
+    if refusal:
+        print("[!!] %s" % refusal)
+        return False
+    return True
+
+
+def rebuild():
+    result = gateway_store.request_plan(reload_urgent=True)       # a capped (parked) route: no waiting
+    # `[!!]` too: the planner now refuses to install a config that would leave a lane with no deployment,
+    # and a refusal that only this function's filter can see is a refusal nobody reads in the journal.
+    tail = [line for line in result.stdout.splitlines()
+            if "Wrote" in line or "restart" in line or "[!!]" in line]
+    return "\n".join(tail) or (result.stderr or "")[-200:]
+
+
+def _provider_of(route):
+    """The account a written route is spent at: the one provider the live config carries it at (`identity.of_route`: its non-generic prefix, else the
+    deployments that carry exactly that route), else `provider_map.deployment_basket` of the route alone (a prefix the registry does not know stays as
+    written; a generic one names nobody: ''). Never a head guessed for an OpenAI-compatible route: twenty providers share `openai/`."""
+    who = identity.of_route(provider_map.load().registry, route, _deployments())
+    return identity.account_of(who) if who.sure else provider_map.deployment_basket({"model": str(route or "")})
+
+
+def tokens_today():
+    """Tokens (prompt + completion) per provider since local midnight.
+
+    Per provider, not per model: a token allowance is metered on the account. Who a row was spent at is `identity`'s answer (`day_rows`), never the
+    head of its route.
+    """
+    rows, _ok = day_rows("select " + identity.SPEND_SELECT + ", coalesce(sum(prompt_tokens),0) + coalesce(sum(completion_tokens),0) "
+                         "from \"LiteLLM_SpendLogs\" where \"startTime\" >= %s and status = 'success' and " + NOT_HEALTH_CHECK
+                         + " group by " + identity.SPEND_GROUP + ";")
+    per_provider = {}
+    for account, parts in rows:
+        try:
+            used = int(parts[-1])
+        except ValueError:
+            continue
+        if account:
+            per_provider[account] = per_provider.get(account, 0) + used
+    return per_provider
+
+
+def requests_today_by_provider():
+    """Every call attempted today, per provider - success or failure alike, since local midnight.
+
+    For `budget_gate.py`: a sweep that is about to ask a provider needs to know how
+    many of today's requests are already spent, not just how many tokens - most of the caps this gateway
+    actually has (`capacity:` in the policy) are request counts, not token counts. Counted the same way
+    `model-usage-json`'s own `allowances()` counts them (every attempt, not only the successful ones - a
+    provider's own 429 still spent one of its request slots), so the dashboard and the gate never disagree
+    about what "today" already cost.
+
+    `None`, not `{}`, when the count could not be taken at all (no `DATABASE_URL`, `psql` failed) - a
+    caller that cannot tell how much is spent must not read a `None` as "nothing spent yet".
+    """
+    rows, ok = day_rows("select " + identity.SPEND_SELECT + ", count(*) from \"LiteLLM_SpendLogs\" where \"startTime\" >= %s and " + NOT_HEALTH_CHECK
+                        + " group by " + identity.SPEND_GROUP + ";")
+    if not ok:
+        return None
+    per_provider = {}
+    for account, parts in rows:
+        try:
+            count = int(parts[-1])
+        except ValueError:
+            continue
+        if account:                                   # a request that exhausted its lane reached nobody: no provider's request
+            per_provider[account] = per_provider.get(account, 0) + count
+    return per_provider
+
+
+def capacity_caps(policy_text):
+    """`capacity:` from the policy: provider -> requests a day. The same number `model-usage-json`'s
+    dashboard divides by for its own percent-used column (`allowances()`, `per_day = rules.get("capacity")`)
+    - read here rather than re-typed, so the gate and the dashboard can never carry two different numbers
+    for what one provider's day holds."""
+    out = {}
+    inside = False
+    for line in policy_text.splitlines():
+        if line.startswith("capacity:"):
+            inside = True
+            continue
+        if inside:
+            if line.startswith((" ", "\t")):
+                bare = line.strip()
+                if not bare or bare.startswith("#"):
+                    continue
+                name, _, value = bare.partition(":")
+                value = value.split("#", 1)[0].strip()
+                digits = "".join(ch for ch in value if ch.isdigit())
+                if digits:
+                    out[name.strip()] = int(digits)
+            else:
+                break
+    return out
+
+
+def probe_tokens_today():
+    """Direct-provider probe tokens recorded today by `provider-state`'s probe() and by `model-probe`
+    (which this script itself calls, via `probe_route`/`probe_primaries`) - traffic that never reaches
+    LiteLLM's own gateway and so never appears in `tokens_today()`'s `LiteLLM_SpendLogs` query.
+
+    Measured 2026-09-14: a `provider-state` health-check probe spent real llm7 tokens
+    against the first model in its catalogue - not whatever the tiers actually route to - while this
+    cap's own count of llm7 read zero, because the probe never touched the gateway. The provider then
+    answered a real request with its own "HTTP 429 - Daily token quota exceeded. Retry after 7715
+    seconds", with nothing in `LiteLLM_SpendLogs` to explain why. The ledger both scripts write closes
+    that gap: this cap now adds the probe's own spend to the gateway's, so the shared account-level quota
+    is judged by its total consumption rather than only the half that went through us.
+    """
+    return tool_probe.probe_spend_today(datetime.datetime.now(datetime.timezone.utc).timestamp())      # each provider counts in its own day (`day_window`)
+
+
+def token_caps(policy_text):
+    """`provider_token_cap` from the policy: provider -> tokens a day."""
+    out = {}
+    inside = False
+    for line in policy_text.splitlines():
+        if line.startswith("provider_token_cap:"):
+            inside = True
+            continue
+        if inside:
+            if line.startswith((" ", "\t")):
+                bare = line.strip()
+                if not bare or bare.startswith("#"):
+                    continue
+                name, _, value = bare.partition(":")
+                # The comment first: `1000000   # docs.llm7.io/limits` scraped to 10000007 without this.
+                value = value.split("#", 1)[0].strip()
+                digits = "".join(ch for ch in value if ch.isdigit())
+                if digits:
+                    out[name.strip()] = int(digits)
+            else:
+                break
+    return out
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument("--dry-run", action="store_true", help="only show, change nothing")
+    parser.add_argument("--recheck", action="store_true",
+                        help="also re-check structural and capability bans whose `recheck_after` has come,"
+                             " and lift a structural one that has earned it - provisionally, as a"
+                             " fallback and never as a lane head (see recheck_denies)")
+    parser.add_argument("--recheck-max", type=int, default=3,
+                        help="how many probes a re-check run may spend (default 3, one request each)")
+    parser.add_argument("--recheck-tools-max", type=int, default=BENCH_DEFAULT_MAX,
+                        help="how many capability bans a re-check run may put to the tool-call bench "
+                             "(default %d; each is three requests and a forced fourth at the lanes' size)"
+                             % BENCH_DEFAULT_MAX)
+    parser.add_argument("--remaining-json", action="store_true",
+                        help="print today's spend and the policy's caps, per provider, as JSON - changes "
+                             "nothing, takes no lock. The read-only source budget_gate.py uses instead of "
+                             "re-deriving these numbers a second way")
+    args = parser.parse_args()
+
+    if args.remaining_json:
+        policy_text = io.open(POLICY, encoding="utf-8").read()
+        req_used = requests_today_by_provider()
+        tok_used = tokens_today()
+        for provider, extra in probe_tokens_today().items():
+            if extra:
+                tok_used[provider] = tok_used.get(provider, 0) + extra
+        req_caps = capacity_caps(policy_text)
+        tok_caps = token_caps(policy_text)
+        providers = set(req_caps) | set(tok_caps) | set(tok_used) | set(req_used or {})
+        out = {
+            "as_of": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+            # False means `requests_today_by_provider()` could not run at all (no DATABASE_URL, psql
+            # failed) - every count in `providers` is then None for that dimension, not zero. A caller
+            # must not read a missing count as "nothing spent yet"; see that function's own docstring.
+            "requests_readable": req_used is not None,
+            "providers": {
+                provider: {
+                    "requests_today": (req_used or {}).get(provider) if req_used is not None else None,
+                    "request_cap": req_caps.get(provider),
+                    "tokens_today": tok_used.get(provider, 0),
+                    "token_cap": tok_caps.get(provider),
+                }
+                for provider in sorted(providers)
+            },
+        }
+        print(json.dumps(out))
+        return 0
+
+    policy_text = io.open(POLICY, encoding="utf-8").read()
+    original = policy_text
+    now = datetime.datetime.now(datetime.timezone.utc).timestamp()
+    today_date = datetime.datetime.fromtimestamp(now, datetime.timezone.utc).date()      # the date of denies and probation: bookkeeping, not an allowance
+    today = today_date.isoformat()
+
+    # Pauses first: an exhausted monthly window (a billion tokens at Mistral) resets by itself, and the
+    # service has to come back without a human — otherwise "not yet" stays "never" forever.
+    policy_text, pause_notes = check_pauses(policy_text, today_date, dry_run=args.dry_run, now=now)
+    for note in pause_notes:
+        print(note)
+
+    # Relapse next, and on *every* pass rather than only the nightly one. A lift is the only thing in
+    # this file that widens what the lanes may route to, so the check that takes it back has to be the
+    # cheapest and most frequent thing here - it spends no requests, only one query against a log the
+    # gateway writes anyway. This timer runs every thirty minutes, so a route that comes back broken is
+    # denied again within the half hour rather than at 03:50 the next morning.
+    policy_text, relapse_notes = check_relapse(policy_text, today_date, dry_run=args.dry_run)
+    for note in relapse_notes:
+        print(note)
+    loud_relapse = [note for note in relapse_notes if note.startswith("[!!]")]
+    if loud_relapse and not args.dry_run:
+        hook.notify("deny probation on %s:\n%s" % (os.uname().nodename, "\n".join(loud_relapse[:5])),
+                    "model-daily-cap")
+
+    # Only when asked, and only on the nightly unit: this timer runs every thirty minutes, and a probe on
+    # every pass would be forty-eight real requests a day spent re-confirming month-old 404s.
+    lift_notes = []
+    if args.recheck:
+        policy_text, recheck_notes = recheck_denies(policy_text, today_date, dry_run=args.dry_run,
+                                                    limit=args.recheck_max,
+                                                    tools_limit=args.recheck_tools_max)
+        for note in recheck_notes:
+            print(note)
+        # A re-check that only postpones a date still must not trigger a re-plan - that was true when it
+        # could not lift anything and it is still true. A re-check that *lifted* one must: the routing
+        # changed, and a lift recorded and not applied is the exact failure `policy-drift` exists to
+        # catch. So the two are separated by what the note says rather than lumped together.
+        lift_notes = [note for note in recheck_notes if "DENY LIFTED" in note]
+        loud = [note for note in recheck_notes if note.startswith("[!!]")]
+        if loud and not args.dry_run:
+            hook.notify("deny re-check on %s:\n%s" % (os.uname().nodename, "\n".join(loud[:5])),
+                        "model-daily-cap")
+
+    changed = [note for note in pause_notes if note.startswith("PAUSE LIFTED")]
+    # A lift and a re-deny both move the routing, so both end in `rebuild()` - `model-plan --apply
+    # --write`, which is the only writer of `config.yaml`. A ban lifted in the policy and not applied to
+    # the config is a decision that reads as done and is not, which is the state `policy-drift` was
+    # written for.
+    changed += [note for note in relapse_notes
+                if "DENY RESTORED" in note or "fully re-admitted" in note]
+    changed += lift_notes
+    # The provider knows more about its quotas than our journal: one cheap probe of each tier's primary.
+    policy_text, probe_notes = probe_primaries(policy_text, today, dry_run=args.dry_run)
+    # Only what a provider said, or what the owner capped on a paid band, pauses anything: a declared `capacity:` never does.
+    policy_text, storm_notes = refusal_storms(policy_text, today, dry_run=args.dry_run)
+    policy_text, budget_notes = owner_cap_pauses(policy_text, now, dry_run=args.dry_run)
+    probe_notes = list(probe_notes) + storm_notes + budget_notes
+    for note in probe_notes:
+        print(note)
+    changed += [n for n in probe_notes if "was parked" in n]
+
+    lanes = lane_names()
+    for model, day in current_blocks(policy_text).items():
+        if model in lanes and not route_for(model):      # a lane's name parked as a model (its failures were counted as one model's): never a daily limit
+            policy_text, dropped = drop_block(policy_text, model)
+            if dropped:
+                changed.append("dropped the daily limit on %s (since %s): it is a lane's name, not a model" % (model, day))
+            continue
+        if day != block_day(model):                      # the provider's own date, not the UTC one: its allowance renews at ITS midnight
+            policy_text, dropped = drop_block(policy_text, model)
+            if dropped:
+                changed.append("restored %s (blocked since %s)" % (model, day))
+
+    # A model that came back after a quota reset may have been left without a tool-call verdict.
+    # Three small requests are cheaper than a tier standing silently at the tail of a chain.
+    if not args.dry_run:
+        for note in list(changed):
+            if not note.startswith("restored "):
+                continue
+            route = route_for(note.split()[1])
+            if route:
+                subprocess.run(["bash", "-lc",
+                                "set -a; . /etc/litellm/.env; set +a; "
+                                "model-context-bench --tools-only %s" % route],
+                               capture_output=True, text=True)
+                changed.append("tool calling re-measured: %s" % route)
+
+    # The token dimension: a provider metered in tokens can be spent between two passes without its
+    # request count looking unusual. LLM7 gives a million a day - twelve to twenty-five agent steps.
+    used_tokens = tokens_today()
+    # The gateway's own log is only half the account's spend - a health-check probe against
+    # this same provider can and does run direct, outside LiteLLM, and would otherwise never count here.
+    for provider, extra in probe_tokens_today().items():
+        if extra:
+            used_tokens[provider] = used_tokens.get(provider, 0) + extra
+    for provider, cap in sorted(token_caps(policy_text).items()):
+        if cap:
+            used = used_tokens.get(provider, 0)
+            print("   tokens today %-16s %s of %s declared (%.0f%%) - informational: a provider that is out says so (402, 429)"
+                  % (provider, used, cap, used * 100.0 / cap))
+
+    # A model at the per-day limit its 429s named is not parked here any more: the gateway counts it in its provider's day and holds it, paced
+    # (`call_meter.day_next`, 2026-11-04) - parking it re-planned the lanes and restarted the proxy several times a day.
+    if not changed:
+        print("Nothing to park or restore.")
+        # A moved check date is a change too, and without writing it the tool cheerfully announced
+        # "next check on the first of September" while leaving yesterday's date in the file.
+        if policy_text != original and not args.dry_run:
+            save(policy_text, original)
+        return 0
+
+    notes = [note for note in changed if not note.startswith("PAUSE LIFTED")]
+    print("\n".join(notes) or "")
+    if not args.dry_run and notes:
+        # A removed model is the most consequential thing this tool does and it was journal-only.
+        hook.notify("model-daily-cap on %s:\n%s" % (os.uname().nodename, "\n".join(notes[:8])),
+                    "model-daily-cap")
+    if args.dry_run:
+        print("(--dry-run: the policy was not changed)")
+        return 0
+
+    if not save(policy_text, original):
+        return 1
+    print(rebuild())
+    # Did any of this reach the routing? A pause recorded and not applied kept 13 deployments serving
+    # refusals for ten hours, and nothing said so. This only reports: applying it costs a restart, which
+    # is a decision.
+    if os.path.exists("/usr/local/bin/policy-drift"):
+        drift = subprocess.run(["python3", "/usr/local/bin/policy-drift"],
+                               capture_output=True, text=True, timeout=120)
+        if drift.returncode:
+            say("")
+            for line in (drift.stdout or "").splitlines():
+                say(line)
+            say("  the policy and the applied config disagree - `model-plan --apply --write` applies it")
+
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

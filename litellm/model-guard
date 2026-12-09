@@ -1,0 +1,1343 @@
+#!/usr/bin/env python3
+"""Every twenty minutes: prove the agent lanes still answer a real request, and repair them if they do not.
+
+Why this exists. Everything the orchestrator automates about models watched the wrong thing:
+
+* `model-repair` asks each tier a **200-token** question. A route that answers that and dies on a 25k one
+  passes - which is how `gemma-4-26b:free` stayed at the head of `reasoning` through 489 calls and 21.5M
+  wasted tokens on 2026-09-07.
+* `model-refusals` counts **failures**. A model that answers HTTP 200 with tokens that are not text is a
+  success by that measure - which is how `nemotron-3-nano-omni` kept the same tier while a room filled with
+  `<unk><unk>…`, and how the bridge's own rescue lane turned out to be the same model.
+* `model-daily-cap` counts allowances, `model-autoroute` runs once a day and applies once a week.
+
+So the loop that was missing is this one: ask the lanes the question an agent asks - a request the size of a
+step, with tools offered - judge the answer the way an agent needs it, and act on what comes back.
+
+The decisions, in order, at most one repair per pass:
+
+    1. answers with a tool call                     -> nothing to do
+    2. answers prose or rubbish, twice in a row     -> deny that model for the agent tiers, re-plan, measure
+    3. nothing answers at all                       -> lower the quality floor one step, **once per window**,
+                                                       re-plan, measure
+    4. still nothing                                -> go **on limit** until the next reset: stop paying for
+                                                       probes, write the state, and continue by itself
+                                                       afterwards (one cheap check per pass lifts it early if
+                                                       the allowance comes back sooner)
+    5. all lanes healthy and a floor is below where  -> try one step back up, **at most once a day**, and put
+       it started                                      it straight back if that breaks anything
+
+Three rules keep it from thrashing, each of them a lesson from its own first run:
+
+* **Never act on one sample.** `plan` answered with a fenced ```json block, and ninety seconds later the same
+  lane and the same model answered with a real tool call. A bad verdict is re-asked once; only a repeat counts.
+* **A 429 is not a broken model.** It is a spent allowance, so it never produces a deny - it produces waiting.
+* **Lower once, restore once a day.** The first version re-tried the floor on every healthy pass: it raised 60
+  to 65, hit a 429, put it back, and charged eight full-size probes and two proxy restarts for a round trip to
+  where it started.
+
+Every change is marked (`# auto: model-guard`), dated and reversible; the floor a tier started from is kept in
+the state file so a restore goes back to what the policy said rather than to a number this tool invented. The
+measurements and the paused state go into `/etc/litellm/guard.json`, which `litellm-usage-push` carries out
+and a room client's lane-follow reads on its host. `--dry-run` changes nothing; `--force` ignores
+the once-per-window guards for a check by hand.
+"""
+import argparse
+import datetime
+import io
+import atexit
+import json
+import os
+import re
+import subprocess
+import sys
+import time
+import urllib.error
+import urllib.request
+
+# One identity for every outbound request in this process. `urllib` otherwise announces
+# `Python-urllib/3.x`, which a CDN in front of a provider's API answers with 403 - Cerebras did, with a key
+# that works. Installed as the default opener so helper functions get it too.
+def _install_user_agent():
+    opener = urllib.request.build_opener()
+    opener.addheaders = [("User-Agent", "free-llm/1.0 (+https://github.com/free-llm; model routing gateway)")]
+    urllib.request.install_opener(opener)
+
+
+_install_user_agent()
+
+# The tool-call fixture, the prompt and the acceptance check come from the module `model-context-bench`
+# imports as well. Two tools published opposite verdicts about the same model on 2026-09-09 because each
+# kept its own copy of all three.
+sys.path.insert(0, "/usr/local/lib/free-llm")
+for _base in (os.path.dirname(os.path.abspath(__file__)), "/etc/litellm"):   # the gateway's modules sit beside a checkout's tools, in /etc/litellm on a host
+    if os.path.isfile(os.path.join(_base, "provider_map.py")):
+        sys.path.insert(0, _base)
+        break
+import tool_probe                                                # noqa: E402
+import provider_map                                              # noqa: E402  (tool_probe has put it on sys.path)
+import gateway_store                                            # noqa: E402  (the only writer of config.yaml and providers.yaml)
+import filestore as fs                                              # noqa: E402  (gateway_store has put it on the path: the one door every file is written through)
+import day_window                                                # noqa: E402  (the day a provider counts its allowance in: its registry `adapter.day_zone`)
+# The owner's rule, part 2: before a sweep spends real requests, weigh its cost
+# against what is left of the provider's day. Parts 1 and 3 already live here (`live_traffic`, the idle
+# cadence below); this is the missing third leg, in the one module every timer-driven spender shares.
+import budget_gate                                                # noqa: E402
+# The consumer's notice hook (`lib/notify.py`): the gateway tells nobody by itself, it runs the hook FREE_LLM_NOTIFY names.
+for _lib in (os.environ.get("FREE_LLM_LIB"), os.path.join(os.path.dirname(os.path.abspath(__file__)), "lib"),
+             "/usr/local/lib/free-llm"):
+    if _lib and os.path.isfile(os.path.join(_lib, "notify.py")):
+        sys.path.append(_lib)
+        break
+import notify as hook                                              # noqa: E402
+
+POLICY = "/etc/litellm/providers.yaml"
+CONFIG = "/etc/litellm/config.yaml"
+OUT = gateway_store.store_path("guard")
+# The catalogue is what knows how good a model is; the probe only knows how fast.
+CATALOGUE_PATH = gateway_store.store_path("model-catalog")
+LOCK = "/run/model-guard.lock"
+PROXY = "http://127.0.0.1:4000"
+
+# Every lane an agent can run on. `plan` belongs here and not in some reference role: the room client's profiles
+# point at it, and the first dry run of this tool caught its head answering prose - `mistral/codestral-2508`
+# writing the tool call as a ```json block. That is what "the room wrote three tool calls as text" was.
+LANES = ("code", "review", "reasoning", "plan")
+# The size of a real agent step, measured rather than assumed: 13,547 requests over seven days on the four
+# lanes give a median of 46,745 prompt tokens (p90 62,955, largest 105,202). Health-check traffic and
+# anything under 2,000 tokens - titles, one-line summaries - are excluded from that number.
+AGENT_REQUEST_TOKENS = 46000
+# When this pass began, so that only rows it measured itself are filed as evidence: `write_state` is also
+# called with rows read back out of the state file, and those were measured hours ago.
+STARTED = int(time.time())
+# The sweep asks at that size, because the whole point is not to ask a smaller question than the work asks.
+PROBE_TOKENS = AGENT_REQUEST_TOKENS
+# And so does the rotation. It used to ask 8,000 to stay out of the rooms' way, but a lane that answered
+# real traffic inside LIVE_MINUTES is skipped entirely - so the probe is only paid for when the lane is
+# idle, and an idle lane competes with nothing. What the small question cost us is measurable: one route
+# returned "Request too large" on 88 of 88 real attempts while passing every 8,000-token rotation.
+ROTATE_TOKENS = AGENT_REQUEST_TOKENS
+# How long a real answer counts as proof that a lane works. Long enough to cover the gap between rooms'
+# steps, short enough that a lane which died ten minutes ago still gets asked.
+LIVE_MINUTES = 40
+MARK = "# auto: model-guard"
+# One owner of a floor. The floor of `code`, `review` and `reasoning` is derived by the planner from the pool each run
+# (`model-plan resolve_lane_rules`, a quantile) and the policy carries no `min_quality` for them, so `floors()` finds none and the
+# stepping below never touches those lanes; it moves only a lane whose floor is a constant the policy states (`plan`). To move a
+# derived floor, change the lane's `floor_quantile` in the policy: that is the one knob, and it is the owner's.
+FLOOR_STEP = 5
+FLOOR_MIN = 55
+# The floor each tier started from is remembered in the state file the first time one is lowered, so a
+# restore never invents a number: it goes back to what the policy actually said.
+
+
+# Lines a human would act on. Anything else a guard prints belongs to the journal.
+NOTIFY_MARKS = ("[!!]", "=== ", "denied ", "lifted ", "paused ", "restor", "still dead", "rested ", "removed ")
+_NOTABLE = []
+
+
+def _tell_a_human():
+    """One message per run, at exit, describing what changed - or silence."""
+    if not _NOTABLE or "--dry-run" in sys.argv:
+        return
+    body = "%s on %s:\n%s" % (os.path.basename(sys.argv[0]), os.uname().nodename,
+                                "\n".join(_NOTABLE[:8]))
+    hook.notify(body, "model-guard")
+
+
+atexit.register(_tell_a_human)
+
+
+def say(text):
+    print(text)
+    sys.stdout.flush()
+    if any(mark in str(text) for mark in NOTIFY_MARKS):
+        _NOTABLE.append(str(text).strip())
+
+
+def key():
+    for line in io.open("/etc/litellm/.env", encoding="utf-8"):
+        if line.startswith("LITELLM_MASTER_KEY="):
+            return line.split("=", 1)[1].strip().strip('"')
+    return ""
+
+
+def probe(lane, token, size=None):
+    """(verdict, seconds, served model, detail) from the one lane probe, `tool_probe.lane_probe`.
+
+    The verdict rule and the patience are tool_probe's and are the same ones `model-repair` uses. What is this tool's own is
+    the size: the full sweep asks at agent size (PROBE_TOKENS, the whole point of the sweep), a rotation at ROTATE_TOKENS.
+    """
+    return tuple(tool_probe.lane_probe(lane, token, size or PROBE_TOKENS, config=gateway_store.serving_path(CONFIG),
+                                       policy=POLICY, proxy=PROXY))
+
+
+def check_served_lanes(token):
+    """Alert when config.yaml names something the running proxy does not list on `/v1/models`. Returns the names.
+
+    The proxy served 6 of 9 lanes for twelve hours while the file had all 9 and every
+    reload said "unchanged". The `[!!]` line goes to the notice hook at exit like every other guard alert.
+    """
+    # Against the proxy's own copy (config.running.yaml): a row `litellm-reload` holds on purpose for a restart that happens
+    # anyway is in config.yaml and not served, and that is not the drift this alert is for.
+    missing = tool_probe.unserved_names(token, config=gateway_store.serving_path(CONFIG), proxy=PROXY)
+    if missing:
+        say("[!!] the proxy's config names %d name(s) the running proxy does not serve: %s - the next `litellm-reload` "
+            "restarts onto the file" % (len(missing), ", ".join(missing[:12])))
+    return missing or []
+
+
+def served_now(lane):
+    """The deployment currently at the head of a lane, read from the config the running proxy serves (a held change is
+    in config.yaml and not served: the head to deny or probe is the served one)."""
+    text = io.open(gateway_store.serving_path(CONFIG), encoding="utf-8").read()
+    match = re.search(r"^- model_name: %s\n(?:  .*\n)*?    model:\s*(\S+)" % re.escape(lane), text, re.M)
+    return match.group(1) if match else ""
+
+
+def head_params(lane):
+    """The `litellm_params` of the deployment currently at the head of `lane`.
+
+    A lane is a fallback chain, not one deployment - `served_now()` only names the head's `model:`, and two
+    lanes sharing a head do not necessarily share their fallbacks (`review` and `plan` do not, measured
+    2026-09-21). But the probes this tool spends real requests on only ever ask the alias, never a fallback
+    by name, and among entries with the same `model_name` LiteLLM's simple-shuffle router answers from the
+    one with the far larger `weight` almost every time - the first entry in the file, the same one
+    `served_now()`'s regex already matches. So the head, alone, is what an at-size probe actually exercises,
+    and the head is what this reads.
+    """
+    try:
+        import yaml
+        config = yaml.safe_load(io.open(gateway_store.serving_path(CONFIG), encoding="utf-8").read()) or {}
+    except Exception:                                             # noqa: BLE001
+        return None
+    for entry in config.get("model_list") or []:
+        if isinstance(entry, dict) and entry.get("model_name") == lane:
+            return entry.get("litellm_params") or {}
+    return None
+
+
+def fingerprint(lane):
+    """A key two lanes share only when the same probe genuinely answers for both of them.
+
+    Measured on the gateway 2026-09-21: `review` and `plan` share their head model *and* every
+    `litellm_params` byte-for-byte - one probe answers for both. `bulk` and `smart-reserve` share the model
+    id but not the params: `smart-reserve` carries `rpm: 1`, `timeout: 150` and `max_tokens: 8192` where
+    `bulk` has none of the first, `timeout: 120` and no third - so a probe of `bulk` proves nothing about
+    whether `smart-reserve` can pass its own `rpm: 1` limit. Keying on the model id alone would have
+    collapsed that second pair too and silently stopped proving one of them works.
+
+    Returns `None` - never a string - when the head could not be read, so a lane that fails to fingerprint
+    is never mistaken for a duplicate of anything.
+    """
+    params = head_params(lane)
+    if params is None:
+        return None
+    model = params.get("model") or served_now(lane)
+    return json.dumps([model, params], sort_keys=True, default=str)
+
+
+def catalogue_key(served):
+    """A deny key that the planner will actually match: it compares a key against the model id."""
+    ids = []
+    data = gateway_store.read_json(CATALOGUE_PATH)
+    if not isinstance(data, dict):
+        return ""
+    for group in (data.get("models") or {}).values():
+        if isinstance(group, list):
+            ids += [str(item.get("id") or "") for item in group if isinstance(item, dict)]
+    candidates = [served]
+    for prefix in provider_map.route_prefixes():
+        if served.startswith(prefix):
+            candidates.append(served[len(prefix):])
+    for candidate in candidates:
+        if candidate and any(candidate in model_id for model_id in ids):
+            return candidate
+    return ""
+
+
+def ensure_block_deny(text):
+    """Turn a fresh install's flow-style `deny: {}` into the block-style `deny:` this file splices after.
+
+    `deny: {}` (or `deny: null` / `deny: ~`, what an earlier `yaml.safe_dump` can leave behind) is the
+    same empty mapping as a bare `deny:` to every reader in this gateway - they all do `.get("deny") or {}`.
+    But the literal `\ndeny:\n` this tool anchors on only exists in the block form, so a fresh install
+    (free-llm's own example policy ships flow-style) made the very first deny silently no-op:
+    `.replace()` matched nothing, and this function still reported success. Same idiom
+    `provider_budgets` in model-daily-cap already uses to normalise `paused:`.
+    """
+    for empty in ("\ndeny: {}\n", "\ndeny: null\n", "\ndeny: ~\n"):
+        if empty in text:
+            return text.replace(empty, "\ndeny:\n", 1)
+    return text
+
+
+def denied(text, model):
+    """Is `model` a key of the `deny:` block. Scoped to that block: unscoped, this matched any two-space key in the
+    policy - and 43 of the 72 are not denies, including every key under `model_capacity:`. So the guard reported
+    "already in deny" and returned False for 13 models it had never denied, among them gemini-3.5-flash-lite, gemma,
+    kimi-k3 and minimax-m2.7. `model-repair` documents this same trap and scopes its edit."""
+    start = text.find("\ndeny:\n")
+    rest = text[start + 7:] if start >= 0 else ""
+    end = re.search(r"^[a-z_]+:", rest, re.M)
+    return bool(re.search(r"^  %s:" % re.escape(model), rest[:end.start()] if end else rest, re.M))
+
+
+def deny(model, verdict, detail, dry_run):
+    """Take a model out of the agent tiers, with the reason and the date, so it can be lifted later."""
+    text = ensure_block_deny(io.open(POLICY, encoding="utf-8").read())
+    if denied(text, model):
+        say("  %s is already in deny" % model)
+        return False
+    # Every line of the comment carries its own `#`. The first version prefixed only the first one, and
+    # the second line - prose with a colon in it - made the whole policy unparseable for every tool that
+    # reads it.
+    # `kind: capability` and `recheck_after`, so that this guard stops adding to the undifferentiated heap
+    # the owner read off the Policy card on 2026-09-15 - 32 entries, none of which said what kind of ban
+    # it was. What this function writes is always the same kind: the model answered, and answered wrongly
+    # for agent work. That is never a window a clock reopens, so `model-daily-cap` must never lift it -
+    # `kind: capability` is in its `NEVER_LIFT` set and says so in the file rather than relying on the
+    # reason's prose failing to match a daily-limit shape. `recheck_after` is 21 days, `model-widen`'s own
+    # `RETRY_AFTER_DAYS`: the number this gateway already argued for how long a negative tool-call verdict is
+    # remembered before a model is worth asking again. It is a re-check date, not an expiry - the ban
+    # stands past it; what expires is our confidence in it.
+    recheck_after = (datetime.date.today() + datetime.timedelta(days=21)).isoformat()
+    entry = ('  %s:\n'
+             '    %s on %s: a %sk-token request with tools got "%s" (%s).\n'
+             '    # The gateway counts such a call as a success, so nothing that measures failures can see\n'
+             '    # it. Left in `fast` and `bulk`.\n'
+             '    reason: "%s at agent request size (%s)"\n'
+             '    kind: capability\n'
+             '    recheck_after: \'%s\'\n'
+             '    tiers: [code, review, reasoning, plan, plan-paid]\n'
+             % (model, MARK, datetime.date.today().isoformat(), PROBE_TOKENS // 1000, verdict,
+                detail[:60].replace('"', "'").replace("\n", " "), verdict,
+                datetime.date.today().isoformat(), recheck_after))
+    if dry_run:
+        say("  would deny %s (%s)" % (model, verdict))
+        return True
+    if "\ndeny:\n" not in text:
+        say("  [!!] the policy has no deny section - leaving it alone")
+        return False
+
+    def splice(current):
+        """The policy as it is now, with the entry in: read again under the plan lock, so a write made since the
+        probe (the daily cap, the refusal check) is kept."""
+        current = ensure_block_deny(current)
+        if denied(current, model) or "\ndeny:\n" not in current:
+            return None
+        return current.replace("\ndeny:\n", "\ndeny:\n" + entry, 1)
+    # `update_policy` parses before writing. Twice tonight a tool of mine left this file unreadable for every other
+    # tool; a failed check costs one skipped deny, an unparseable policy costs the whole gateway.
+    refusal = gateway_store.update_policy(splice, "guard", path=POLICY)
+    if refusal:
+        say("  [!!] the deny entry was not written: %s" % refusal)
+        return False
+    say("  denied %s for the agent tiers: %s" % (model, verdict))
+    return True
+
+
+def floors():
+    """The `min_quality` of each agent tier, as written."""
+    text = io.open(POLICY, encoding="utf-8").read()
+    out, tier = {}, ""
+    for line in text.splitlines():
+        if line.startswith("  ") and not line.startswith("    ") and line.rstrip().endswith(":"):
+            tier = line.strip().rstrip(":")
+        match = re.match(r"^    min_quality:\s*(\d+)", line)
+        if match and tier:
+            out[tier] = int(match.group(1))
+    return out
+
+
+def with_floor(text, tier, value, why):
+    """`text` with the tier's `min_quality` set to `value` and our note above it; None when the tier has none."""
+    out, inside, changed = [], False, False
+    for line in text.splitlines(True):
+        if line.startswith("  ") and not line.startswith("    ") and line.rstrip().endswith(":"):
+            inside = line.strip().rstrip(":") == tier
+        if inside and re.match(r"^    min_quality:\s*\d+", line):
+            out.append("    %s on %s: %s\n" % (MARK, datetime.date.today().isoformat(), why))
+            out.append("    min_quality: %d\n" % value)
+            changed = True
+            continue
+        # drop a previous note of ours so they do not pile up
+        if inside and line.strip().startswith(MARK):
+            continue
+        out.append(line)
+    return "".join(out) if changed else None
+
+
+def set_floor(tier, value, why, dry_run):
+    if with_floor(io.open(POLICY, encoding="utf-8").read(), tier, value, why) is None:
+        return False
+    if dry_run:
+        say("  would set %s min_quality to %d" % (tier, value))
+        return True
+    refusal = gateway_store.update_policy(lambda current: with_floor(current, tier, value, why), "guard-floor",
+                                          path=POLICY)
+    if refusal:
+        say("  [!!] the floor was not changed: %s" % refusal)
+        return False
+    say("  %s min_quality -> %d (%s)" % (tier, value, why))
+    return True
+
+
+# --- restart-and-verify, through the one door that waits ("what is still owed") -----------
+READINESS = PROXY + "/health/readiness"
+# Readiness is measured at 20-40 s after a restart, which itself waits up to 150 s for in-flight requests first
+# (litellm-reload DEFER_MAX); see model-repair's SETTLE_WAIT for the restart that outlived 180 s.
+SETTLE_WAIT = 270
+
+
+def proxy_ready(seconds=5):
+    """Is the proxy answering its own readiness endpoint right now?"""
+    try:
+        with urllib.request.urlopen(READINESS, timeout=seconds) as answer:
+            return answer.status == 200
+    except Exception:                                             # noqa: BLE001 - not up is the answer
+        return False
+
+
+# The local gateway itself, absent or
+# mid-restart, must never read as a lane's verdict - the question was never actually asked. Measured in
+# the journal of model-guard.service, 19:25-19:34 UTC on 2026-09-28: a full sweep got
+# `<urlopen error [Errno 111] Connection refused>` on two lanes because the proxy was not accepting
+# connections at all; the guard nonetheless lowered every floor and, ninety seconds after asking for a
+# reload, re-probed while litellm was still restarting - `code` answered HTTP 400, `reasoning`/`plan`
+# refused the connection again - and concluded "nothing fit", pausing the orchestrator for hours over an outage
+# that a manual restart cleared in seconds. `gateway_fault()` is the same classification `model-repair`'s
+# `proxy_fault()` already uses for exactly this question.
+GATEWAY_WAIT_SECONDS = 300        # up to five minutes - bounded, so a genuinely dead host does not hang
+                                  # this pass forever; the timer fires again regardless.
+
+
+def gateway_fault(detail):
+    """Was this probe failure the local gateway itself, not the model behind the lane?
+
+    Same markers `model-repair`'s `proxy_fault()` uses for the same question there: a tier that says
+    "Connection refused" while the proxy is restarting has not regressed - it has not been asked.
+    """
+    text = str(detail).lower()
+    return any(mark in text for mark in (
+        "connection refused", "connection reset", "remote end closed", "invalid model name",
+        "cannot assign", "bad gateway", "service unavailable", "502", "503", "504"))
+
+
+def confirm_gateway(reason, seconds=GATEWAY_WAIT_SECONDS):
+    """Block until the gateway answers its own readiness endpoint, or give up after `seconds`.
+
+    `settle()` already polls `/health/readiness` for up to `SETTLE_WAIT` (three minutes) once, right
+    after asking for a reload. On 2026-09-28 that was not long enough - "another reload is in the door
+    right now" - and whatever called `settle()` went on to probe a proxy that was still down. This is the
+    second, longer look a caller takes before it lets a still-absent gateway read as a verdict about any
+    lane.
+    """
+    if proxy_ready():
+        return True
+    say("  waiting up to %ds for the gateway to answer /health/readiness (%s)" % (seconds, reason))
+    deadline = time.time() + seconds
+    while time.time() < deadline:
+        time.sleep(10)
+        if proxy_ready():
+            return True
+    return False
+
+
+def settle(why, seconds=SETTLE_WAIT):
+    """Do not return from a re-plan until the proxy answers again, instead of guessing how long that takes.
+
+    `model-plan --apply --write` ends in a debounced `litellm-reload` that can print `ok` for a restart that
+    was only scheduled - the belief that made `model-repair` roll back a healthy config once.
+    `--now` is the one door that both skips the debounce and waits for readiness; the poll below covers the
+    one case it cannot - another caller already holding the lock, which makes `litellm-reload` return 0 at
+    once regardless of `--now`.
+    """
+    try:
+        result = subprocess.run(["/usr/local/bin/litellm-reload", "--now", "--why", str(why)[:120]],
+                                capture_output=True, text=True, timeout=seconds + 120)
+        output = (result.stdout or "") + (result.stderr or "")
+    except Exception as error:                                    # noqa: BLE001
+        output = str(error)[:200]
+    first = next((line.strip() for line in output.splitlines() if line.strip()), "")
+    if first:
+        say("  reload: %s" % first[:140])
+    deadline = time.time() + seconds
+    while time.time() < deadline:
+        # Readiness alone is the old proxy's while a deferred reload is still waiting (gateway_store.reload_pending).
+        if proxy_ready() and not gateway_store.reload_pending():
+            return True
+        time.sleep(3)
+    say("  [!!] the proxy is not answering /health/readiness %d s after the reload (%s)" % (seconds, why))
+    return False
+
+
+def replan(dry_run, urgent=None):
+    """Re-plan and restart the proxy. Returns whether the gateway is confirmed live afterwards.
+
+    `urgent` ({lane: the head route measured dead, or "" for a lane with nothing usable}) is this pass's verdict,
+    handed to the planner (`gateway_store.request_plan`): those lanes are re-planned without any hold, and the dead
+    head does not lead even when the planner's own probe reads it busy.
+
+    Until 2026-09-28 this discarded `settle()`'s own answer and every caller measured again regardless -
+    see `GATEWAY_WAIT_SECONDS` above for the incident that read a still-restarting proxy as "nothing fit".
+    `confirm_gateway()` gives `settle()`'s three-minute poll a second, longer look before a caller gives
+    up on the gateway coming back at all.
+    """
+    if dry_run:
+        say("  would re-plan and restart the proxy")
+        return True
+    result = gateway_store.request_plan(urgent=urgent, timeout=1800)
+    for line in (result.stdout or "").splitlines():
+        if "Wrote" in line or "restart" in line:
+            say("  " + line.strip())
+    # `--now` skips litellm-reload's debounce and waits for readiness itself - see `settle()`. The fixed
+    # sleep this replaced (twelve seconds, then forty-five) was a guess at how long a restart takes; a
+    # debounced call inside MIN_GAP (180 s) only schedules one, so any fixed guess can still return while
+    # the proxy is mid-restart or running the previous config.
+    settled = settle("model-guard: re-plan")
+    if not settled:
+        settled = confirm_gateway("model-guard's own re-plan")
+    return settled
+
+def point_agent_alias(lane, rows):
+    """`agent` in `router_settings.model_group_alias` -> the lane that answers, for clients that are not a room.
+
+    `model-plan` rewrites only `router_settings.fallbacks`, so this table survives re-planning; and it is
+    written only on a change. The running proxy re-applies `model_group_alias` by itself within 30 s
+    (gateway_store.LIVE_ROUTER_KEYS), so a move no longer restarts it.
+    """
+    if not lane or lane_is_unfit(rows, lane):
+        return False
+    try:
+        config = gateway_store.load_config(CONFIG)
+    except Exception as error:                                    # noqa: BLE001
+        say("  [!!] could not read the config for the alias: %s" % str(error)[:70])
+        return False
+    router = config.setdefault("router_settings", {})
+    table = router.get("model_group_alias") or {}
+    if table.get("lane") == lane:
+        return False
+    # Move it only when the lane it points at has got worse, not when another one merely ranks higher this
+    # pass. Measured 2026-09-23 over seven days: 49 moves, each a restart of the gateway; 28 away from a lane
+    # the same pass had not measured badly at all (the rotation probes one lane per pass and `best_lane`
+    # ranks by the model that happened to answer), 7 between two lanes both `ok`. Only 13 left a lane that
+    # was `slow` or `dead`. `recommended_lane` in the state still follows `best_lane` every pass.
+    current, rank = table.get("lane"), {"ok": 2, "slow": 1}
+    held = rank.get((rows.get(current) or {}).get("verdict"), 0) if current in LANES else 0
+    if held and held >= rank.get((rows.get(lane) or {}).get("verdict"), 0) \
+            and not lane_is_unfit(rows, current):
+        return False
+    try:
+        # Only the alias table changes - the lanes' rows are not touched, so no lane's order can move.
+        gateway_store.update_config(lambda cfg: cfg.setdefault("router_settings", {}).setdefault(
+            "model_group_alias", {}).__setitem__("lane", lane), "model-guard", path=CONFIG, reload="debounced")
+    except Exception as error:                                    # noqa: BLE001
+        say("  [!!] the alias was not moved: %s" % str(error)[:70])
+        return False
+    say("  `lane` now means %s - workstations follow without being told" % lane)
+    return True
+
+
+def merge_lane(state, lane, row):
+    """The `lanes` dict as it stands on `state`, plus one fresh measurement - never a wholesale replace.
+
+    The paused branch's early lift used to *replace* the whole `lanes` dict with
+    this one entry, discarding the other three lanes' last known verdicts - so `usable(rows)` could never
+    again equal all four lanes in one pass, and the once-a-day floor restore (which requires exactly
+    that, see `main()`'s "healthy: try the floor back up") never ran. Measured live on the gateway
+    2026-09-28: `floors` still at 55 with `floor_original` at 60 five days after `code` had already come
+    back (`guard.json`'s own `lanes` held only `code`, the other three keys gone).
+    """
+    rows = dict(state.get("lanes") or {})
+    rows[lane] = row
+    return rows
+
+
+def load_state():
+    return gateway_store.read_json(OUT, {})                    # a missing file is a fresh start
+
+
+def next_reset(rows=None):
+    """When the thing that is refusing us becomes available again.
+
+    A daily allowance renews at the end of ITS provider's day (`day_window`: the registry's `adapter.day_zone`, UTC without one;
+    DST-safe), not at 00:00 UTC for everyone: a provider that counts in Pacific time renews seven or eight hours later than
+    that. The pause waits for the first of the providers whose lane did not answer to renew; with no such lane (or none that
+    can be read) it is the UTC day's end. The opencode purse has its own longer window; that one is not this tool's business -
+    `quota-watch` owns it.
+    """
+    heads = []
+    for lane in out_of_capacity(rows or {}):
+        try:
+            heads.append(served_now(lane))
+        except OSError:                                           # the config cannot be read: this lane names no provider
+            continue
+    return int(day_window.next_reset([head for head in heads if head], time.time()))
+
+
+def when(ts, fmt="%m-%d %H:%M"):
+    return datetime.datetime.fromtimestamp(int(ts), datetime.timezone.utc).strftime(fmt)
+
+
+def measure(token, confirm_bad=True):
+    """One probe per *distinct* (model + params) among the lanes, and a second one before believing bad news.
+
+    Two lanes that resolve to the same head and the same `litellm_params` are answered by the same request
+    (`fingerprint()`) - `review` and `plan` currently collapse this way. The second lane is never silently
+    skipped: it is filed with the first one's verdict, timing and served model, and carries `answered_by` so
+    it still shows a result, attributed - a lane's row is read by `write_state()`, the dashboard and
+    `record_lane_verdicts()`, and none of them should see a lane with no result at all.
+
+    A single sample is noise: on the first run of this tool `plan` answered with a fenced ```json block
+    (verdict `prose`) and ninety seconds later the same lane, same model, answered with a real tool call.
+    Denying a model on one sample would have taken a working head out of the pool. So a bad verdict is
+    re-asked once, and only a verdict that repeats counts - only for a lane actually probed, never for one
+    that only inherited a verdict from another.
+    """
+    rows = {}
+    proved = {}                                     # fingerprint -> lane that was actually asked this sweep
+    for lane in LANES:
+        fp = fingerprint(lane)
+        source = proved.get(fp) if fp is not None else None
+        if source is not None:
+            row = dict(rows[source])
+            row["answered_by"] = source
+            row["detail"] = "same head+params as %s - not re-probed: %s" % (source, row.get("detail") or "")
+            rows[lane] = row
+            say("  %-10s %-8s %5.1fs  %-46s answered by %s's probe (same head+params)"
+                % (lane, row["verdict"], row["seconds"], (row.get("served") or "")[:46], source))
+            continue
+
+        verdict, took, served, detail = probe(lane, token)
+        if confirm_bad and verdict in ("prose", "garbage", "dead"):
+            if verdict == "dead" and "429" not in str(detail):
+                # Not a rate limit: either the route is gone or the proxy is still coming up. Give it a
+                # moment - the same "one sample is noise" rule, applied to the seconds after a restart.
+                time.sleep(20)
+            second, took2, served2, detail2 = probe(lane, token)
+            if second in ("ok", "slow"):
+                say("  %-10s %-8s %5.1fs  (first answer was %s - not repeated, so it does not count)"
+                    % (lane, second, took2, verdict))
+                verdict, took, served, detail = second, took2, served2, detail2
+            else:
+                # Two different complaints still mean unusable; keep the second, it is the fresher one.
+                verdict, took, served, detail = second, took2, (served2 or served), detail2
+                say("  %-10s %-8s %5.1fs  confirmed" % (lane, verdict, took2))
+        rows[lane] = {"verdict": verdict, "seconds": round(took, 1), "checked": int(time.time()),
+                      "served": served or served_now(lane), "detail": detail}
+        if fp is not None:
+            proved[fp] = lane
+        say("  %-10s %-8s %5.1fs  %-46s %s" % (lane, verdict, took, (served or "")[:46], detail[:40]))
+    return rows
+
+
+def measure_guarded(token):
+    """`measure()`, but a `dead` verdict that looks like the local gateway itself is not a lane verdict.
+
+    The 19:25 full sweep timed out on `code` and got a connection refused on
+    `reasoning`/`plan` because the local gateway was not accepting connections at all - nothing downstream
+    of `measure()` can tell that apart from "every lane is broken" without asking. `gateway_fault()` reads
+    the failure text; `not proxy_ready()` also catches a case the text does not name (a bare read timeout
+    with no body). Returns `(rows, gateway_down)`: when `gateway_down` is True, `rows` must not be used to
+    deny a model, lower a floor, or spend the pause window - nothing in it was actually asked.
+    """
+    rows = measure(token)
+    # `tool_probe.lane_probe` already restarted the proxy once for a lane that config.yaml names and the router
+    # does not serve, and still got `Invalid model name`: the gateway is broken, whatever the lanes' models are.
+    missing = [lane for lane in LANES if (rows.get(lane) or {}).get("verdict") == "gateway"]
+    if missing:
+        say("[!!] the proxy does not serve %s although config.yaml names it, even after a forced reload - "
+            "a gateway fault, not a lane verdict: nothing is denied, lowered or paused" % ", ".join(missing))
+        return rows, True
+    dead = [lane for lane in LANES if (rows.get(lane) or {}).get("verdict") == "dead"]
+    if not dead:
+        return rows, False
+    suspect = not proxy_ready() or all(
+        gateway_fault((rows.get(lane) or {}).get("detail") or "") for lane in dead)
+    if not suspect:
+        return rows, False
+    say("== %s failed and look like the local gateway itself, not the lanes" % ", ".join(dead))
+    if confirm_gateway("full sweep"):
+        say("  the gateway answers again - re-probing before deciding anything")
+        return measure(token), False
+    say("[!!] the gateway has not answered its own readiness endpoint for %ds - not a lane verdict"
+        % GATEWAY_WAIT_SECONDS)
+    return rows, True
+
+
+def live_traffic(lane):
+    """Real calls on this lane in the last `LIVE_MINUTES`: (successes, failures, avg seconds, served).
+
+    Free, and better evidence than a probe: a lane carrying a room's steps is answering by definition. The
+    query is the same table `model-usage-json` reads.
+    """
+    sql = ('SELECT count(*) FILTER (WHERE status = \'success\'), '
+           'count(*) FILTER (WHERE status <> \'success\'), '
+           'coalesce(round(avg(EXTRACT(EPOCH FROM ("endTime" - "startTime")))::numeric, 1), 0), '
+           'coalesce(max(model), \'\') '
+           'FROM "LiteLLM_SpendLogs" '
+           'WHERE coalesce(nullif(model_group,\'\'), model) = \'%s\' '
+           'AND "startTime" > (now() AT TIME ZONE \'UTC\') - interval \'%d minutes\''
+           % (lane.replace("\'", ""), LIVE_MINUTES))
+    try:
+        result = subprocess.run(
+            ["su", "-", "postgres", "-c",
+             "psql -d litellm -P pager=off -A -F'|' -t -c \"%s\"" % sql.replace('"', '\\"')],
+            capture_output=True, text=True, timeout=120)
+        # `su - postgres` runs a login shell and this container prints its banner from the profile
+        # into stdout, so the answer is the last line that looks like one and not the whole blob.
+        # Measured: 63 guard passes in which this rule could never fire, because `parts[0]` was
+        # "\x1b[1mOpen WebUI LXC Container" and `.isdigit()` said no.
+        for line in reversed((result.stdout or "").splitlines()):
+            parts = [p.strip() for p in line.split("|")]
+            if len(parts) == 4 and parts[0].isdigit():
+                return int(parts[0]), int(parts[1]), float(parts[2] or 0), parts[3]
+    except Exception:                                             # noqa: BLE001 - then we simply ask instead
+        pass
+    return 0, 0, 0.0, ""
+
+
+
+# How long without a single real call before the orchestrator counts as idle. Longer than `LIVE_MINUTES`, because
+# that one asks "is this lane in use right now" and this one asks "is anybody working at all"; a gap
+# between two rooms is not idleness.
+IDLE_AFTER_MIN = int(os.environ.get("GUARD_IDLE_AFTER_MIN", "120"))
+# How often a scheduled rotation still probes while the orchestrator is idle. Measured 2026-09-21: at full cadence
+# an idle gateway paid 28-82 calls a day of 15k-37k tokens each - about 29% of Gemini's daily allowance spent
+# proving lanes ready for work that never came. At six hours that is one probe per lane every day or so,
+# which is enough to keep a verdict from going stale without anybody waiting on it.
+IDLE_EVERY_MIN = int(os.environ.get("GUARD_IDLE_EVERY_MIN", "360"))
+
+
+def rig_is_idle():
+    """True when no key has made a real call for `IDLE_AFTER_MIN`. Unknown counts as busy.
+
+    Deliberately asked of the spend log rather than of the panel: this host already reads that table for
+    `live_traffic`, it costs nothing, and it needs no other service to be up. A deployment whose gateway cannot
+    answer this question is not a deployment that should then be spending probes on itself, but "cannot tell" is
+    still answered as busy - refusing to probe on missing data is how a dead lane stays undiscovered.
+    """
+    sql = ('SELECT count(*) FROM "LiteLLM_SpendLogs" '
+           'WHERE "startTime" > (now() AT TIME ZONE \'UTC\') - interval \'%d minutes\' '
+           "AND coalesce(nullif(metadata->>'user_api_key_alias',''),'') <> ''" % IDLE_AFTER_MIN)
+    try:
+        result = subprocess.run(
+            ["su", "-", "postgres", "-c",
+             "psql -d litellm -P pager=off -A -F'|' -t -c \"%s\"" % sql.replace('"', '\\"')],
+            capture_output=True, text=True, timeout=120)
+        # Same banner problem `live_traffic` documents: the profile prints into stdout, so the answer is
+        # the last line that actually looks like one.
+        for line in reversed((result.stdout or "").splitlines()):
+            said = line.strip()
+            if said.isdigit():
+                return int(said) == 0
+    except Exception:                                             # noqa: BLE001
+        return False
+    return False
+
+
+def rotate(state, token):
+    """One lane per pass, in turn - a full sweep costs 100k tokens of the allowance it is protecting.
+
+    Four lanes at 25k tokens each, every twenty minutes, would be seven million tokens a day spent on
+    watching rather than on work: the watchdog would be the thing exhausting the quota. So a scheduled pass
+    asks **one** lane, and a bad answer escalates to the full sweep immediately - which is the only case
+    where the whole picture is worth paying for.
+
+    A lap of `LANES` can still ask the same (model + params) twice, the way `review` and `plan` do right
+    now: by the time the rotation reaches the second one, `fingerprint()` already has the first one's
+    verdict on file for this lap, and the second is filed as answered by it instead of spending a probe.
+    `state["rotate_lap_fp"]` carries that bookkeeping between passes and resets whenever `state["rotate"]`
+    wraps back to the start of `LANES`, so it never reaches across a day or past the four lanes this lap
+    is actually walking.
+    """
+    # Nobody is working: the answer to this probe has no reader, and an idle gateway is exactly where the
+    # `live_traffic` skip below can never fire. Ask far less often instead of every pass - see
+    # `IDLE_EVERY_MIN` for the measurement behind the number.
+    last = float(state.get("idle_probe_at") or 0)
+    if rig_is_idle():
+        since = (time.time() - last) / 60.0
+        if last and since < IDLE_EVERY_MIN:
+            say("== nothing has run for %d min and the last idle probe was %d min ago - skipping "
+                "(idle cadence: one every %d min)" % (IDLE_AFTER_MIN, since, IDLE_EVERY_MIN))
+            return dict(state.get("lanes") or {}), ""
+        state["idle_probe_at"] = time.time()
+
+    index = int(state.get("rotate") or 0) % len(LANES)
+    lane = LANES[index]
+    if index == 0:
+        state["rotate_lap_fp"] = {}                # a new lap starts here - forget the last lap's proofs
+    lap_fp = state.setdefault("rotate_lap_fp", {})
+    state["rotate"] = (index + 1) % len(LANES)
+
+    # Evidence before questions: a lane that just carried real work does not need a synthetic request.
+    good, bad, avg, served = live_traffic(lane)
+    if good >= 2 and good > bad:
+        rows = dict(state.get("lanes") or {})
+        rows[lane] = {"verdict": "ok", "seconds": round(avg, 1), "checked": int(time.time()),
+                      "served": served or served_now(lane), "detail": "%d live calls, %d failed" % (good, bad),
+                      "evidence": "traffic"}
+        fp = fingerprint(lane)
+        if fp is not None:
+            lap_fp[fp] = {"lane": lane, "row": rows[lane]}
+        say("== %s: %d real calls in the last %d min (%d failed) - no probe needed"
+            % (lane, good, LIVE_MINUTES, bad))
+        return rows, lane
+
+    # Same head and the same `litellm_params` as a lane already asked this lap: the request this pass would
+    # send is identical to one already sent, so the answer on file for it answers for this lane too - see
+    # `fingerprint()`. Filed as this lane's own row, attributed, not left blank.
+    fp = fingerprint(lane)
+    seen = lap_fp.get(fp) if fp is not None else None
+    if seen and seen["lane"] != lane:
+        rows = dict(state.get("lanes") or {})
+        row = dict(seen["row"])
+        row["answered_by"] = seen["lane"]
+        row["detail"] = "same head+params as %s - not re-probed this lap: %s" % (
+            seen["lane"], row.get("detail") or "")
+        rows[lane] = row
+        say("== %s (this pass's turn): same head+params as %s - answered by its probe, not re-asked"
+            % (lane, seen["lane"]))
+        return rows, lane
+
+    # Part 2 of the owner's rule: this one request still costs a real slice of the head deployment's
+    # provider allowance. `served_now(lane)` is the deployment the planner currently has at the head, the
+    # same address this probe is about to name.
+    decision = budget_gate.gate([(lane, served_now(lane), 1, ROTATE_TOKENS)], say=say)
+    allowed, why = decision.get(lane, (True, ""))
+    if not allowed:
+        say("== %s (this pass's turn): skipping - %s" % (lane, why))
+        rows = dict(state.get("lanes") or {})
+        return rows, ""
+
+    verdict, took, served, detail = probe(lane, token, ROTATE_TOKENS)
+    say("== %s (this pass's turn): %s %.1fs  %s" % (lane, verdict, took, detail[:50]))
+    if verdict == "gateway":
+        say("  [!!] %s: the proxy does not serve it although config.yaml names it - a gateway fault, "
+            "the state is left as it was" % lane)
+        return dict(state.get("lanes") or {}), lane
+    if verdict in ("dead", "prose", "garbage"):
+        say("  escalating to a full sweep")
+        return None, lane
+    rows = dict(state.get("lanes") or {})
+    rows[lane] = {"verdict": verdict, "seconds": round(took, 1), "checked": int(time.time()),
+                  "served": served or served_now(lane), "detail": detail,
+                  "evidence": "probe %dk" % (ROTATE_TOKENS // 1000)}
+    if fp is not None:
+        lap_fp[fp] = {"lane": lane, "row": rows[lane]}
+    return rows, lane
+
+
+def usable(rows):
+    return [lane for lane in LANES if (rows.get(lane) or {}).get("verdict") in ("ok", "slow")]
+
+
+def broken(rows):
+    """Lanes whose head answers, but not with something an agent can use."""
+    return [lane for lane in LANES if (rows.get(lane) or {}).get("verdict") in ("prose", "garbage")]
+
+
+def out_of_capacity(rows):
+    """Lanes that did not answer at all. A 429 is not a broken model - it is a spent allowance."""
+    return [lane for lane in LANES if (rows.get(lane) or {}).get("verdict") == "dead"]
+
+
+def only_quota(rows):
+    """Every failure is a rate limit - so there is nothing to fix, only something to wait for.
+
+    This distinction is why the first forced run misbehaved: it read `HTTP 429` as "nothing above the floor
+    answers" and stepped three floors down. No floor makes a spent allowance answer; it only leaves a worse
+    pool behind for tomorrow.
+    """
+    bad = [lane for lane in LANES if (rows.get(lane) or {}).get("verdict") not in ("ok", "slow")]
+    if not bad:
+        return False
+    return all("429" in str((rows.get(lane) or {}).get("detail") or "") for lane in bad)
+
+
+def unfit():
+    """Model ids that must not lead a lane the rooms use, from `agent_unfit` in the policy."""
+    try:
+        import yaml
+        data = yaml.safe_load(io.open(POLICY, encoding="utf-8").read()) or {}
+        return list((data.get("agent_unfit") or {}).keys())
+    except Exception:                                             # noqa: BLE001 - then nothing is excluded
+        return []
+
+
+def best_lane(rows):
+    """The lane to send rooms to: fastest that answers **and** is not led by a model measured to give up.
+
+    A lane whose head is in `agent_unfit` still gets reported as it measured - it does answer - it just stops
+    being recommended, because what a room needs is a hundred steps and not one.
+    """
+    barred = unfit()
+    def fit(lane):
+        served = str((rows.get(lane) or {}).get("served") or "")
+        return not any(name in served for name in barred)
+
+    def quality(lane):
+        """What the catalogue says about the model actually serving this lane.
+
+        This is the ranking that matters. Sorting by latency picked the smallest model in the catalogue
+        every time - on 2026-09-08 that was `ministral-8b` at 1.7 s, and four rooms in a row finished
+        within minutes having done nothing. Speed is a tie-break, not a criterion.
+        """
+        served = str((rows.get(lane) or {}).get("served") or "").split("/")[-1].split(":")[0]
+        if not served:
+            return 0.0
+        data = gateway_store.read_json(CATALOGUE_PATH)             # no catalogue: nothing is known
+        if not isinstance(data, dict):
+            return 0.0
+        for group in (data.get("models") or {}).values():
+            if not isinstance(group, list):
+                continue
+            for item in group:
+                if isinstance(item, dict) and str(item.get("id") or "").split("/")[-1].split(":")[0] == served:
+                    return float(item.get("quality") or 0)
+        return 0.0
+
+    for want in ("ok", "slow"):
+        pool = [lane for lane in LANES
+                if (rows.get(lane) or {}).get("verdict") == want and fit(lane)]
+        if pool:
+            # Best quality first; among equals, the faster one.
+            return max(pool, key=lambda lane: (quality(lane), -rows[lane]["seconds"]))
+    # Everything that answers is unfit for a room. Name it anyway - the dashboard should show what there
+    # is - but the caller learns it is unfit and holds the work rather than feeding it to a model measured
+    # to abandon tasks in minutes.
+    for want in ("ok", "slow"):
+        pool = [lane for lane in LANES if (rows.get(lane) or {}).get("verdict") == want]
+        if pool:
+            return min(pool, key=lambda lane: rows[lane]["seconds"])
+    return ""
+
+
+def lane_is_unfit(rows, lane):
+    """Is this lane's head one of the models measured to give up on a task?"""
+    served = str((rows.get(lane) or {}).get("served") or "")
+    return any(name in served for name in unfit())
+
+
+def fit_usable(rows):
+    """`usable(rows)` answers "does anything respond"; this answers "does anything a room can run on".
+
+    Measured 2026-09-15:
+    `code`, `review` and `reasoning` timed out and `plan` answered - `usable(rows) == ["plan"]`, so
+    `paused_until` stayed 0 - but `plan`'s head that hour was `ling-3.0-flash-vl`, an unmeasured sibling of
+    a model already in `agent_unfit` for burning a room's full 300-iteration budget with zero edits. A lane
+    led by an `agent_unfit` head still counts as "usable" (it does answer, `best_lane` reports it honestly)
+    but not as fit to carry a room - the same distinction `recommended_unfit` already makes for the single
+    recommended lane, applied here to the pause decision so it does not depend on which lane happened to
+    survive.
+    """
+    return [lane for lane in usable(rows) if not lane_is_unfit(rows, lane)]
+
+
+# What a lane probe says about tool calling, in the bench store's language. `prose` and `garbage` are the
+# guard's own "answers, but not with something an agent can use" bucket, which is a verdict; `dead` is a
+# timeout, a 429 or a 503, which is the provider's capacity and no verdict at all.
+GUARD_VERDICT = {"ok": True, "slow": True, "prose": False, "garbage": False, "dead": None}
+
+
+def record_lane_verdicts(rows):
+    """File this pass's tool-call verdicts in `bench-big.json` as `tools_ok_guard`.
+
+    The third verdict on a record, and the only one measured at the size a room sends. `tools_ok` is the
+    bench through the gateway at a few hundred tokens; `tools_ok_direct` is the provider's own endpoint;
+    this is the gateway on a lane alias at `PROBE_TOKENS`. They are three questions, so they get three
+    keys - the owner's decision of 2026-09-10 keeps this one at 46k precisely because a room's step is that
+    big, and averaging it into the others would lose the only figure that describes production.
+
+    Written through `tool_probe.update_store`, which holds an exclusive lock and re-reads the file before
+    it mutates it, because `model-bench-refresh` (04:40 + up to 600 s, up to 30 min long) and
+    `model-guard-sweep` (04:55) overlap by design, and this timer fires every 45 minutes besides.
+
+    Nothing the bench owns is touched: only the `tools_guard_*` fields are set, and a missing record is
+    created rather than a foreign one edited.
+    """
+    fresh = {}
+    for lane, row in sorted((rows or {}).items()):
+        if not isinstance(row, dict):
+            continue
+        if str(row.get("evidence") or "").startswith("traffic"):
+            continue                      # a lane carrying real work proves it answers, not that it called
+        if int(row.get("checked") or 0) < STARTED:
+            continue                      # read back out of the state file: measured in an earlier pass
+        verdict = row.get("verdict")
+        if verdict not in GUARD_VERDICT:
+            continue
+        served = str(row.get("served") or "")
+        store_key = tool_probe.store_key_served(served, lane=lane, path=gateway_store.serving_path(CONFIG))     # the provider the config proves, not the string's prefix
+        if not store_key:
+            say("  bench store: %s serves %s, which is not a key this store names - not recorded"
+                % (lane, served or "nothing"))
+            continue
+        tokens = PROBE_TOKENS
+        size = re.search(r"probe (\d+)k", str(row.get("evidence") or ""))
+        if size:
+            tokens = int(size.group(1)) * 1000
+        # One deployment can lead several lanes - on 2026-09-10 `poolside/laguna-xs-2.1` led three - so a
+        # single pass produces two or three verdicts for one record. Measured while building this: `code`
+        # said `ok tool call` and `reasoning` timed out on the same model, and last-writer-wins threw the
+        # call away. A demonstrated call outranks prose (the model can call; the lane could not), and both
+        # outrank no answer at all.
+        ok = GUARD_VERDICT[verdict]
+        rank = {True: 2, False: 1, None: 0}
+        held = fresh.get(store_key)
+        if held is not None and rank[held[1]] >= rank[ok]:
+            continue
+        fresh[store_key] = (lane, ok, row, tokens)
+    if not fresh:
+        return {}
+
+    def install(store):
+        written = {}
+        for store_key, (lane, ok, row, tokens) in sorted(fresh.items()):
+            record = store.get(store_key)
+            if record is None:
+                record = {}
+                store[store_key] = record
+                say("  bench store: no record for %s - one was created" % store_key)
+            if ok is None:
+                # No answer is not a verdict. Whatever is known stays; the failure is filed beside it,
+                # which is how `merge_record` treats the same case for the other two paths.
+                record["tools_guard_last_error"] = str(row.get("detail") or "")[:120]
+                record["tools_guard_when"] = tool_probe.stamp()
+            else:
+                record.update({
+                    "tools_ok_guard": ok,
+                    "tools_guard_note": str(row.get("detail") or "")[:120],
+                    "tools_guard_lane": lane,
+                    "tools_guard_path": "proxy:lane:%s" % lane,
+                    "tools_guard_served": str(row.get("served") or ""),
+                    "tools_guard_tokens": tokens,
+                    "tools_guard_seconds": row.get("seconds"),
+                    "tools_guard_fixture": tool_probe.fixture_id(),
+                    "tools_guard_when": tool_probe.stamp(),
+                })
+            written[store_key] = ok
+        return written
+
+    try:
+        written = tool_probe.update_store(install)
+    except Exception as error:                                    # noqa: BLE001 - a store is not a lane
+        say("  [!!] the bench store was not updated: %s" % str(error)[:80])
+        return {}
+    for store_key, ok in sorted(written.items()):
+        say("  bench store: %s tools_ok_guard=%s"
+            % (store_key, {True: "yes", False: "no", None: "unchanged (no answer to judge)"}[ok]))
+    return written
+
+
+# The keys of guard.json that `model-plan` owns (docs/contract.md): this tool never writes them, it only carries what is on disk.
+PLANNER_KEYS = ("served", "degraded", "lane_floors", "lane_roles", "lane_order", "lane_cards")
+
+
+def write_state(state, rows, actions, paused_until, note, best, gateway_down=False):
+    state.update({
+        # The shape consumers read. See docs/contract.md: add a field freely, change one and bump this.
+        "version": 1,
+        "written": int(time.time()),
+        "lanes": rows,
+        "actions": actions,
+        "agent_lanes_ok": bool(usable(rows)),
+        "usable_lanes": usable(rows),
+        # The lanes this guard measured and found not answering. A lane it does not measure (the consumer's config names
+        # more room lanes than LANES) is unknown, not dead: read as "not usable", every room on `strong` was
+        # held, reported stranded and - with an empty branch - deleted (2026-10-10).
+        "dead_lanes": [lane for lane in LANES if lane in rows and lane not in usable(rows)],
+        "recommended_lane": best,
+        # True when the only lane that answers cannot carry a room: the follower holds instead of moving
+        # the profiles there, because a room on such a model ends in minutes with nothing written.
+        "recommended_unfit": bool(best) and lane_is_unfit(rows, best),
+        "paused_until": paused_until,
+        "paused_reason": note if paused_until else "",
+        "floors": floors(),
+        # What a dispatcher should read as "the gateway itself is down" rather
+        # than a multi-hour limit - always written, so a healthy pass clears a stale True back to False.
+        "gateway_down": gateway_down,
+    })
+    # `model-plan` writes `served`, `degraded`, `lane_floors` and `lane_roles` into this file under the store's lock, and `replan()` runs it in the middle of a pass: the state loaded at the
+    # start of the pass holds the old ones. Re-read under the lock and keep those keys as they are on disk; everything else is this tool's.
+    def put(current):
+        current = current if isinstance(current, dict) else {}
+        for key in PLANNER_KEYS:                                  # the in-memory state follows the file for these keys, so a later write of this pass keeps them too
+            state.pop(key, None)
+            if key in current:
+                state[key] = current[key]
+        return dict(state)
+    gateway_store.update_json(OUT, put, default=dict)
+    record_lane_verdicts(rows)
+    return state
+
+
+# How often `model-guard.timer` itself runs (`OnUnitActiveSec=45min`). A pause this file sets is not
+# looked at again until then, by default - see `schedule_recheck()`.
+PAUSE_RECHECK_MIN = 15
+PAUSE_RECHECK_UNIT = "model-guard-paused-recheck.service"
+
+
+def schedule_recheck(minutes=PAUSE_RECHECK_MIN):
+    """Ask systemd to run the guard again in `minutes`, once - so a fresh pause is not stuck until the
+    next scheduled pass.
+
+    `model-guard.timer` fires every 45 minutes; the "one cheap check per pass lifts it early" rule this
+    file already had (see `main()`'s paused branch, below) then could sit on a pause that had already
+    resolved for up to 45 minutes. Measured 2026-09-28: the pause a gateway reload caused was gone within
+    half an hour - a manual `systemctl start model-guard` at 20:01 lifted it "419 min early" - and the
+    smallest way to look sooner without changing the 45-minute cadence that is right for the ordinary case
+    is a one-shot `systemd-run` callback, the same mechanism `litellm-reload`'s own `schedule()` already
+    uses for the same reason.
+    """
+    try:
+        subprocess.run(["systemctl", "reset-failed", PAUSE_RECHECK_UNIT], capture_output=True, check=False)
+        subprocess.run(
+            ["systemd-run", "--quiet", "--unit", PAUSE_RECHECK_UNIT,
+             "--on-active=%ds" % (minutes * 60), "/usr/local/bin/model-guard", "--rotate"],
+            capture_output=True, check=False)
+    except Exception as error:                                    # noqa: BLE001
+        say("  [!!] the early re-check was not scheduled: %s" % str(error)[:70])
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument("--dry-run", action="store_true", help="measure and report, change nothing")
+    parser.add_argument("--force", action="store_true",
+                        help="ignore the once-per-window guards (for checking by hand)")
+    parser.add_argument("--rotate", action="store_true",
+                        help="ask one lane in turn instead of all four; a bad answer escalates by itself")
+    args = parser.parse_args()
+
+    lock = fs.try_lock(LOCK)
+    if lock is None:
+        say("another pass is running")
+        return 0
+
+    token = key()
+    if not token:
+        say("  [!!] no LITELLM_MASTER_KEY")
+        return 1
+
+    state = load_state()
+    now = int(time.time())
+    actions = []
+    paused_until = int(state.get("paused_until") or 0)
+
+    # ---- the file against the router: one GET, before anything is asked of a model --------------------
+    check_served_lanes(token)
+
+    # ---- paused: everything was spent, so wait for the reset instead of paying for probes -------------
+    if paused_until > now and not args.force:
+        # Every lane gets its check, the recommended one first, until one answers: checking only the first
+        # lane held all rooms for 12 h on 2026-10-08 while review/reasoning answered a tool call in 98 s.
+        first = state.get("recommended_lane") or LANES[0]
+        for waiting in [first] + [lane for lane in LANES if lane != first]:
+            verdict, took, served, detail = probe(waiting, token)
+            say("on limit until %s UTC - check of %s: %s (%.1fs)"
+                % (when(paused_until, "%H:%M"), waiting, verdict, took))
+            if verdict in ("ok", "slow"):
+                break
+        if verdict in ("ok", "slow"):
+            # The allowance came back early (a provider window is not always a calendar day).
+            say("  it answers again - lifting the pause %d min early"
+                % ((paused_until - now) // 60))
+            rows = merge_lane(state, waiting, {"verdict": verdict, "seconds": round(took, 1),
+                                               "served": served, "detail": detail,
+                                               "checked": int(time.time())})
+            write_state(state, rows, [{"kind": "resume", "lane": waiting, "early": True}], 0, "", waiting)
+            return 0
+        write_state(state, state.get("lanes") or {}, [], paused_until,
+                    state.get("paused_reason") or "", state.get("recommended_lane") or "")
+        return 0
+    if paused_until and paused_until <= now:
+        say("the reset has passed - measuring again")
+        actions.append({"kind": "resume", "after": paused_until})
+        paused_until = 0
+
+    if args.rotate:
+        rows, lane = rotate(state, token)
+        if rows is not None and not lane:
+            # The idle cadence declined to probe this pass. Keep the state as it is, including the
+            # rotation position, so the next pass asks the lane this one skipped.
+            write_state(state, rows, [], 0, "", state.get("recommended_lane") or "")
+            return 0
+        if rows is not None:
+            best = best_lane(rows) or state.get("recommended_lane") or ""
+            moved = [{"kind": "alias", "lane": best}] if point_agent_alias(best, rows) else []
+            write_state(state, rows, moved, 0, "", best)
+            say("%s is fine; %s next pass" % (lane, LANES[int(state.get("rotate") or 0)]))
+            return 0
+
+    # Part 2 of the owner's rule, for the full sweep: four lanes at PROBE_TOKENS each is the single most
+    # expensive thing this tool does. Decided once, for the whole sweep, all-or-nothing - `measure()`'s own
+    # deny/repair logic reasons about all four lanes together in one pass, and a sweep that quietly asked
+    # only some of them risks a wrong verdict (a lane left unmeasured cannot be told apart from a lane that
+    # is fine), which is worse than skipping the pass and trying again next time. Only the *scheduled*
+    # sweep is gated this way; the re-measurements below that follow a deny or a floor change are not a
+    # timer's blind spend - they are this pass proving its own repair worked, the same "prefer the live
+    # call that needed it" the owner asked for, and skipping those would leave a repair unverified.
+    sweep_cost = [(lane, served_now(lane), 1, PROBE_TOKENS) for lane in LANES]
+    sweep_decision = budget_gate.gate(sweep_cost, say=say)
+    blocked = sorted(lane for lane, (allowed, _why) in sweep_decision.items() if not allowed)
+    if blocked and not args.force:
+        say("== the full sweep would ask %d of %d lanes past what today's allowance leaves for real work: %s"
+            % (len(blocked), len(LANES), ", ".join(blocked)))
+        say("   skipping the whole sweep this pass (asked together, or not at all) - state is unchanged")
+        return 0
+
+    say("== the agent lanes, asked a %dk-token question with tools (the full size, once a day)"
+        % (PROBE_TOKENS // 1000))
+    if args.dry_run:
+        rows = measure(token)
+    else:
+        rows, gateway_down = measure_guarded(token)
+        if gateway_down:
+            write_state(state, rows, [{"kind": "gateway_down"}], int(state.get("paused_until") or 0),
+                        state.get("paused_reason") or "", state.get("recommended_lane") or "",
+                        gateway_down=True)
+            return 0
+
+    # ---- a head that answers rubbish: take it out, once, and let the planner choose again ------------
+    bad = broken(rows)
+    if bad and not args.dry_run:
+        for lane in bad:
+            model = catalogue_key(rows[lane]["served"] or served_now(lane))
+            if not model:
+                say("  %s: no catalogue id matches %s - left alone" % (lane, rows[lane]["served"]))
+                continue
+            if deny(model, rows[lane]["verdict"], rows[lane]["detail"], False):
+                actions.append({"kind": "deny", "model": model, "lane": lane,
+                                "verdict": rows[lane]["verdict"]})
+        if any(action["kind"] == "deny" for action in actions):
+            # The head route as the config names it (what the planner compares), not the answer's own model string.
+            dead = {action["lane"]: served_now(action["lane"]) for action in actions if action["kind"] == "deny"}
+            if not replan(False, urgent=dead):
+                say("[!!] the gateway is still not answering after the re-plan for a deny - "
+                    "writing gateway_down instead of judging the lanes on a dead proxy")
+                write_state(state, rows, actions + [{"kind": "gateway_down"}],
+                            int(state.get("paused_until") or 0), state.get("paused_reason") or "",
+                            state.get("recommended_lane") or "", gateway_down=True)
+                return 0
+            say("== after the re-plan")
+            rows = measure(token)
+    elif bad:
+        say("  would deny the heads of: %s" % ", ".join(bad))
+
+    # ---- nothing answered at all: lower the floor once per window, then wait for the reset -----------
+    if not usable(rows) and only_quota(rows) and not args.dry_run:
+        say("everything that failed failed with 429 - that is a spent allowance, not a floor problem")
+    elif not usable(rows) and not args.dry_run:
+        window = state.get("floor_window") or {}
+        already = int(window.get("until") or 0) > now
+        if already and not args.force:
+            say("the floor was already lowered in this window (until %s UTC) - not touching it again"
+                % when(window["until"]))
+        else:
+            current = floors()
+            original = state.get("floor_original") or {}
+            moved = False
+            for tier in LANES:
+                have = current.get(tier)
+                if have is None:
+                    continue
+                original.setdefault(tier, have)
+                if have - FLOOR_STEP < FLOOR_MIN:
+                    say("  %s is at %d already - %d is as low as this goes" % (tier, have, FLOOR_MIN))
+                    continue
+                if set_floor(tier, have - FLOOR_STEP,
+                             "nothing above %d answered a full-size request; restore %d when it does"
+                             % (have, original[tier]), False):
+                    actions.append({"kind": "floor", "tier": tier, "from": have, "to": have - FLOOR_STEP})
+                    moved = True
+            state["floor_original"] = original
+            if moved:
+                # One lowering, one re-plan, one re-measure. Whatever the answer, the floor is not
+                # touched again until the reset - repeating it every twenty minutes was pure churn:
+                # eight full-size probes and two proxy restarts to end where it started.
+                state["floor_window"] = {"lowered_at": now, "until": next_reset(rows)}
+                if not replan(False, urgent={lane: "" for lane in LANES}):     # nothing usable: every lane is dead
+                    # This is the exact incident - probing here while the reload
+                    # was still in progress read as "nothing fit" and paused the orchestrator for hours over an
+                    # outage that had nothing to do with any lane.
+                    say("[!!] the gateway is still not answering after lowering the floor - "
+                        "writing gateway_down instead of judging the lanes on a dead proxy")
+                    write_state(state, rows, actions + [{"kind": "gateway_down"}],
+                                int(state.get("paused_until") or 0), state.get("paused_reason") or "",
+                                state.get("recommended_lane") or "", gateway_down=True)
+                    return 0
+                say("== after lowering the floor")
+                rows = measure(token)
+
+    if not fit_usable(rows) and not args.dry_run:
+        # `usable(rows)` can still be non-empty here: a lane whose head is in `agent_unfit` answers every
+        # probe and is exactly what this gate exists to catch - see `fit_usable`'s docstring for the
+        # 2026-09-15 measurement (three lanes dead, the fourth answering through a model that had already
+        # burned a room's full iteration budget under a sibling id).
+        best = best_lane(rows)
+        unfit_now = [lane for lane in usable(rows) if lane_is_unfit(rows, lane)]
+        note = ("every agent lane is out or unfit to carry a room: %s"
+                % "; ".join("%s %s (%s)" % (lane, rows[lane]["verdict"],
+                              "agent_unfit head" if lane in unfit_now else rows[lane]["detail"][:40])
+                            for lane in LANES if lane in rows))
+        paused_until = next_reset(rows)
+        say("nothing fit and the floor is spent -> on limit until %s UTC, then it continues by itself"
+            % when(paused_until))
+        actions.append({"kind": "pause", "until": paused_until,
+                        "capacity": out_of_capacity(rows), "broken": broken(rows), "unfit": unfit_now})
+        schedule_recheck()
+        write_state(state, rows, actions, paused_until, note, best)
+        return 0
+
+    # ---- healthy: try the floor back up, but at most once a day ---------------------------------------
+    if usable(rows) == list(LANES) and not args.dry_run:
+        today = day_window.key_in(None, time.time())      # the guard's own once-a-day cadence: one calendar, whatever the host clock says
+        original = state.get("floor_original") or {}
+        current = floors()
+        # A tier the policy no longer floors has nothing to restore: 2026-10-10 the daily sweep died on
+        # KeyError 'code' after `code` lost its `min_quality` while `floor_original` still named it.
+        low = [tier for tier in LANES
+               if tier in original and tier in current and current[tier] < original[tier]]
+        if not low:
+            pass
+        elif state.get("restore_tried_on") == today and not args.force:
+            say("the floor was already tried up today - leaving %s where they are" % ", ".join(low))
+        else:
+            state["restore_tried_on"] = today
+            for tier in low:
+                set_floor(tier, min(original[tier], current[tier] + FLOOR_STEP),
+                          "the lanes answered at %d; trying %d again"
+                          % (current[tier], min(original[tier], current[tier] + FLOOR_STEP)), False)
+                actions.append({"kind": "floor-restore", "tier": tier, "from": current[tier],
+                                "to": min(original[tier], current[tier] + FLOOR_STEP)})
+            if not replan(False):
+                # Do not read a still-restarting proxy as "it broke again" - that would put the floor
+                # right back down over an outage, not a fact about the restored floor. Leave the new
+                # floor in place; the next pass judges it against a gateway that has actually settled.
+                say("[!!] the gateway is still not answering after trying the floor back up - "
+                    "leaving the new floor in place and judging it next pass, not now")
+            else:
+                say("== after trying the floor back up")
+                after = measure(token)
+                if len(usable(after)) < len(LANES):
+                    say("  it broke again - putting the floor back and leaving it until tomorrow")
+                    for action in [a for a in actions if a["kind"] == "floor-restore"]:
+                        set_floor(action["tier"], action["from"],
+                                  "restoring %d broke the lanes again on %s" % (action["to"], today), False)
+                    replan(False, urgent={lane: "" for lane in LANES if lane not in usable(after)})
+                    rows = measure(token)
+                else:
+                    rows = after
+
+    best = best_lane(rows)
+    if point_agent_alias(best, rows):
+        actions.append({"kind": "alias", "lane": best})
+    write_state(state, rows, actions, 0, "", best)
+    say("usable: %s | recommended for the agents: %s"
+        % (", ".join(usable(rows)) or "none", best or "none"))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

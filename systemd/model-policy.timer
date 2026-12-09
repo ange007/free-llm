@@ -1,0 +1,11 @@
+[Unit]
+Description=Every 5 minutes: the policy stages that are due, one policy write, one planner run
+
+[Timer]
+OnBootSec=2min
+OnActiveSec=2min
+OnUnitActiveSec=5min
+AccuracySec=30s
+
+[Install]
+WantedBy=timers.target

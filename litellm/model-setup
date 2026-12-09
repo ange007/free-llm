@@ -1,0 +1,624 @@
+#!/usr/bin/env python3
+"""Pick the model services with checkboxes, prompts or flags instead of editing YAML.
+
+`providers.yaml` is the file that decides what the agent may route to, and expecting someone to write it by
+hand — with the right provider ids, the right capacity numbers and a `tiers` section — is not a setup step,
+it is a trap. This asks the four questions that actually need a human:
+
+  1. which services do we use            (checkboxes; shows whether a key is already present)
+  2. the key, if one is missing          (typed once, appended to /etc/litellm/.env)
+  3. is paid allowed                     (asked separately, because it spends money)
+  4. which local models may be used      (from `ollama list`, with one picked as the floor)
+
+Everything else is derived: the catalog fetches what those services offer, `model-plan` ranks it and builds
+the chains. The live LiteLLM config is never touched here.
+
+Three ways to answer, all ending in the same write (`apply_answers`); the front ends only collect answers:
+
+  whiptail   in a console with whiptail installed: checklists and a password box.
+  plain      `--plain`, or a terminal without whiptail: a numbered list ("1,3,4", Enter keeps the current set),
+             the key through getpass (one line from stdin when stdin is not a terminal), y/N for each paid account.
+  flags      for scripts and CI, combinable in one call, nothing is asked:
+               --list                   every service: free or priced, enabled, key present (never a key)
+               --add NAME [NAME ...]    enable; with --key-stdin (one name) the key is read from stdin
+               --remove NAME [...]      disable (and paid off)
+               --allow-paid NAME        the priced models of an account (only for accounts that offer them)
+               --deny-paid NAME
+               --local-models a,b       the local models allowed as fallbacks;  --floor MODEL  the last link
+               --no-check               do not ask the provider whether a changed key works
+             An unknown name or an invalid combination exits 2 and writes nothing. A key is never a
+             command-line argument: it would land in `ps` and in the shell history.
+
+`--show` prints the current state, and so does a run without a terminal.
+"""
+import argparse
+import getpass
+import json
+import os
+import shutil
+import subprocess
+import sys
+import urllib.error
+import urllib.request
+
+for _base in (os.path.dirname(os.path.abspath(__file__)), "/usr/local/lib/free-llm", "/etc/litellm"):
+    if os.path.isfile(os.path.join(_base, "gateway_store.py")):
+        sys.path.insert(0, _base)
+        break
+import gateway_store                                               # noqa: E402  (the only writer of config.yaml and providers.yaml)
+
+for _base in (os.path.dirname(os.path.abspath(__file__)), os.environ.get("FREE_LLM_LIB") or "/usr/local/lib/free-llm"):   # beside this tool, else $FREE_LLM_LIB
+    if os.path.isfile(os.path.join(_base, "envfile.py")):
+        sys.path.insert(0, _base)
+        break
+import envfile  # noqa: E402  (the one reader and writer of `.env`)
+for _base in (os.path.dirname(os.path.abspath(__file__)), "/usr/local/lib/free-llm", "/etc/litellm"):
+    if os.path.isfile(os.path.join(_base, "provider_map.py")):
+        sys.path.insert(0, _base)
+        break
+import provider_map  # noqa: E402  (a provider's key variable and where a key is checked: the registry's)
+import lane_policy  # noqa: E402  (the owner's paid switch: one reading, `lanes:` included)
+
+# Overridable so the wizard can be run against a copy, and so a different layout is not a fork.
+POLICY = os.environ.get("LITELLM_POLICY", "/etc/litellm/providers.yaml")
+ENVFILE = os.environ.get("LITELLM_ENV", "/etc/litellm/.env")
+
+# The wizard's own words come from the registry, never from a table here: a service is a registry entry the gateway ships (`installed`) that
+# a person may switch on without paying per token (access free_tier, free_tier_topup or local); its name in the policy is its allowance, its
+# label the entry's `name`, its note the entry's own limits, its capacity the daily request limit the entry states. An account that a top-up
+# also opens to priced models (`free_tier_topup`) is asked about once more, on its own, because that spends money.
+FREE_ACCESS = ("free_tier", "free_tier_topup", "local")
+
+
+def _limits_note(entry):
+    """What the entry's limits say, in a line: `<n> requests/min, <n> requests/day`, and where the number comes from."""
+    limits = entry.get("limits") or {}
+    parts = ["%d requests/min" % limits["rpm"] if limits.get("rpm") else "", "%d requests/day" % limits["day"] if limits.get("day") else ""]
+    parts = [part for part in parts if part]
+    if entry.get("access") == "local":
+        return "on this machine: no limits, slow; the floor of every chain"
+    return "%s (%s)" % (", ".join(parts) or "limits not stated", str(entry.get("access") or "free tier").replace("_", " "))
+
+
+def _wizard(registry=None):
+    """({name: (label, env var, note, requests a day)} of the free services, the same of the paid ones), from the registry entries."""
+    free, paid = {}, {}
+    for entry in registry if registry is not None else provider_map.load().entries:
+        if not entry.get("installed") or entry.get("access") not in FREE_ACCESS:
+            continue
+        name = str(entry.get("allowance") or entry.get("id"))
+        day = int((entry.get("limits") or {}).get("day") or 0)
+        topup = entry.get("access") == "free_tier_topup"
+        free[name] = (str(entry.get("name") or name) + (" (free models)" if topup else ""), provider_map.env_of(name) or "", _limits_note(entry), day)
+        if topup:
+            usd = ((entry.get("free_tier") or {}).get("topup") or {}).get("usd")
+            paid[name] = (str(entry.get("name") or name) + " (priced models)", provider_map.env_of(name) or "",
+                          "the priced models of the same account, paid from your own money%s" % (" (a top-up of %s USD lifts the free band)" % usd if usd else ""), day)
+    return free, paid
+
+
+SERVICES, PAID = _wizard()
+
+
+def local_note(model):
+    """What the bench measured of a local model's tool calls, as a note ("" when it never failed or was never measured): a model whose
+    gateway or direct verdict is False is left off by default, the measurement says so - no model name does."""
+    try:
+        import capability_carry
+        measured = capability_carry.bench_verdict(gateway_store.read_json("bench-big", {}))
+        for name in SERVICES:
+            if provider_map.is_local(name) and measured(name, model) is False:
+                return "tool calls failed in the bench"
+    except Exception:                                              # noqa: BLE001 - no bench, no claim
+        pass
+    return ""
+
+DEFAULT_TIERS = {
+    "plan": {"want": "quality", "min_quality": 40},
+    "code": {"want": "quality", "min_quality": 25},
+    "review": {"want": "quality", "min_quality": 40},
+    "reasoning": {"want": "balance", "min_quality": 25},
+    "fast": {"want": "speed", "min_quality": 15},
+    "bulk": {"want": "throughput", "min_quality": 20},
+}
+
+
+def read_policy():
+    """The policy as a mapping: {} when there is none yet. A file that exists and cannot be read as a mapping stops the run (exit 2): it
+    would otherwise be written over as if it were empty, and every key the owner had put in it would be gone."""
+    if not os.path.exists(POLICY):
+        return {}
+    try:
+        import yaml
+        with open(POLICY, encoding="utf-8") as fh:
+            doc = yaml.safe_load(fh) or {}
+    except Exception as error:                                     # noqa: BLE001 - say why, touch nothing
+        sys.exit("%s cannot be read (%s) - nothing changed" % (POLICY, str(error)[:80]))
+    if not isinstance(doc, dict):
+        sys.exit("%s is not a mapping - nothing changed" % POLICY)
+    return doc
+
+
+def env_keys():
+    """Which provider keys the proxy already has, without printing any of them."""
+    return {name: bool(value) for name, value in envfile.read(ENVFILE).items()}
+
+
+def old_paid(old):
+    """The policy's own `paid:` block as written, to edit (the wizard is one of its two writers; readers ask `lane_policy.paid_accounts`)."""
+    return dict(old.get("paid") or {})
+
+
+def key_of(name):
+    """The stored key of a service ("" when it has none or needs none)."""
+    var = dict(SERVICES, **PAID).get(name, ("", "", "", 0))[1]
+    return envfile.get(ENVFILE, var) if var else ""
+
+
+def ollama_models():
+    try:
+        with urllib.request.urlopen("http://localhost:11434/api/tags", timeout=10) as resp:
+            d = json.loads(resp.read().decode())
+        return [m.get("name") for m in (d.get("models") or []) if m.get("name")]
+    except Exception:
+        return []
+
+
+def whiptail(*args):
+    """Run whiptail and return (ok, output). Output comes back on stderr, as whiptail does."""
+    p = subprocess.run(["whiptail"] + list(args), stderr=subprocess.PIPE, text=True)
+    return p.returncode == 0, (p.stderr or "").strip()
+
+
+def check_key(name, key):
+    """One cheap call: does this key actually list models? A wrong key looks exactly like an outage later. Where it is asked is the registry's:
+    the entry's `adapter.key_check` (a listing that answers without a key proves nothing), else its OpenAI-compatible model listing
+    (`provider_map.chat_base` + `/models`), with the key as a bearer token."""
+    if provider_map.is_local(name):
+        return bool(ollama_models()), "local models: %d" % len(ollama_models())
+    base = provider_map.chat_base(name)
+    url = str(provider_map.adapter(name).get("key_check") or (base + "/models" if base else ""))
+    if not url:
+        return True, "no check needed"
+    headers = {"Authorization": "Bearer " + key}
+    try:
+        req = urllib.request.Request(url, headers=headers)
+        with urllib.request.urlopen(req, timeout=25) as resp:
+            resp.read(200)
+        return True, "the key works"
+    except urllib.error.HTTPError as e:
+        return False, "HTTP %s" % e.code
+    except Exception as e:
+        return False, str(e)[:60]
+
+
+def save_key(var, value):
+    """Append or replace a key in the proxy's env file, keeping a copy."""
+    error = envfile.set_values(ENVFILE, {var: value}, backup=".bak-setup", backup_once=False)
+    if error:
+        raise OSError(error)
+
+
+def write_policy(enabled, paid, local_models, floor, old):
+    """Write the policy: everything `old` holds stays (deny, paused, lanes, roles, agent_unfit, request_tokens ... are the owner's), and
+    only the keys the wizard owns are set: enabled, paid, min_context, capacity (new services added), local_models, local_floor, tiers."""
+    import yaml
+    capacity = dict(old.get("capacity") or {})
+    for name, (_, _, _, cap) in dict(SERVICES, **PAID).items():
+        capacity.setdefault(name, cap)
+    doc = dict(old)
+    doc.update({
+        "enabled": sorted(enabled),
+        "paid": paid,
+        "min_context": old.get("min_context", 25000),
+        "capacity": capacity,
+        "local_models": local_models,
+        "local_floor": floor,
+        "tiers": old.get("tiers") or DEFAULT_TIERS,
+    })
+    header = ("# Written by `model-setup`. It can be edited by hand, but re-running the wizard is easier.\n"
+              "# `enabled` — which services may be used at all; `paid` — consent to spend money;\n"
+              "# `local_models` — the local models allowed as fallbacks; `local_floor` — the last link of a chain.\n\n")
+    # The file's comments are not carried over; its keys are.
+    refusal = gateway_store.write_policy(header + yaml.safe_dump(doc, allow_unicode=True, sort_keys=False), "setup",
+                                         path=POLICY)
+    if refusal:
+        sys.exit("the policy was not written: " + refusal)
+    read_as = lane_policy.paid_accounts(doc)
+    for name, on in paid.items():
+        if bool(on) != (name in read_as):
+            print("warning: the `lanes:` block of the policy decides the paid switch of %s, model-setup does not change it" % name, file=sys.stderr)
+
+
+def apply_answers(chosen, paid, local_models, floor, keys, old):
+    """The one write every front end ends in: `chosen` (the wizard's services that are on), `paid` ({account: bool}), the local models and
+    the floor, and `keys` ({env var: value}). Services in the policy that the wizard does not know stay as they are."""
+    owned = set(SERVICES)
+    enabled = (set(old.get("enabled") or []) - owned) | set(chosen)
+    paid_all = old_paid(old)
+    paid_all.update(paid)
+    write_policy(enabled, paid_all, local_models, floor, old)
+    for var, value in keys.items():
+        save_key(var, value)
+
+
+def check_report(names):
+    """['name  ok|FAIL  note'] for services whose key (or local server) is asked now; a service without a key is reported as such."""
+    report = []
+    for name in names:
+        key = key_of(name)
+        good, note = check_key(name, key) if (key or provider_map.is_local(name)) else (False, "no key")
+        report.append("%-16s %s  %s" % (name, "ok " if good else "FAIL", note))
+    return report
+
+
+def show_state():
+    pol = read_policy()
+    have = env_keys()
+    print("Policy: %s" % POLICY)
+    print("  enabled: %s" % ", ".join(pol.get("enabled") or []) or "nothing")
+    print("  paid:    %s" % (", ".join(sorted(lane_policy.paid_accounts(pol))) or "nothing"))
+    print("  local:   %s (floor: %s)" % (", ".join(pol.get("local_models") or []) or "—",
+                                             pol.get("local_floor") or "—"))
+    print()
+    print("Keys in %s:" % ENVFILE)
+    for name, (label, var, limits, _) in dict(SERVICES, **PAID).items():
+        if not var:
+            continue
+        print("  %-16s %-28s %s" % (name, label, "yes" if have.get(var) else "NO"))
+
+
+def list_services():
+    """Every service the wizard knows, one row each: name, label, free or priced, enabled, key present. Never a key."""
+    pol = read_policy()
+    have = env_keys()
+    enabled, paid = set(pol.get("enabled") or []), lane_policy.paid_accounts(pol)
+    print("%-16s %-34s %-7s %-8s %s" % ("name", "label", "kind", "enabled", "key"))
+    for kind, table, on in (("free", SERVICES, enabled), ("priced", PAID, paid)):
+        for name, (label, var, _note, _cap) in table.items():
+            key = "n/a" if not var else ("yes" if have.get(var) else "no")
+            print("%-16s %-34s %-7s %-8s %s" % (name, label, kind, "yes" if name in on else "no", key))
+
+
+def selftest():
+    """Check dialog shapes without drawing anything: whiptail takes triples, and a missing one shifts all."""
+    old = read_policy()
+    have = env_keys()
+    was = set(old.get("enabled") or [])
+    problems = []
+
+    items = []
+    for name, (label, var, limits, _) in SERVICES.items():
+        key_note = "key present" if (not var or have.get(var)) else "no key"
+        items += [name, "%s — %s [%s]" % (label, limits, key_note), "on" if name in was else "off"]
+    print("services checklist: %d items (%d rows)" % (len(items), len(items) // 3))
+    if len(items) % 3:
+        problems.append("the services list is not a multiple of three")
+    for i in range(2, len(items), 3):
+        if items[i] not in ("on", "off"):
+            problems.append("not on/off at position %d: %r" % (i, items[i]))
+
+    found = ollama_models()
+    litems = []
+    for m in found:
+        note = local_note(m)
+        litems += [m, note or "a local model", "off"]
+    print("local checklist: %d items (%d models)" % (len(litems), len(litems) // 3))
+    if len(litems) % 3:
+        problems.append("the local models list is not a multiple of three")
+
+    for name, (label, _var, note, _cap) in PAID.items():
+        args = ["--title", label, "--yes-button", "Allow", "--no-button", "No thanks",
+                "--defaultno", "--yesno", "text", "14", "78"]
+        if "--yesno" not in args:
+            problems.append("%s: no --yesno" % name)
+        print("yesno %s: %s" % (name, " ".join(a for a in args if a.startswith("--"))))
+
+    for name in list(SERVICES) + list(PAID):
+        var = dict(SERVICES, **PAID)[name][1]
+        if var and not have.get(var):
+            print("  no key: %-16s (the wizard will ask)" % name)
+
+    if problems:
+        print("\nPROBLEMS:")
+        for p in problems:
+            print("  - " + p)
+        return 1
+    print("\nThe dialogs' shape is fine. The drawing itself is checked by eye: run `model-setup` in a console.")
+    return 0
+
+
+# --- the two front ends: each only collects answers -------------------------------------------------------------------------------------
+
+def service_rows(have):
+    """[(name, 'label — limits [key note]')] of every service, for both front ends."""
+    return [(name, "%s — %s [%s]" % (label, limits, "key present" if (not var or have.get(var)) else "no key"))
+            for name, (label, var, limits, _) in SERVICES.items()]
+
+
+class Whiptail:
+    """The answers through whiptail dialogs."""
+
+    def services(self, was, have):
+        items = []
+        for name, text in service_rows(have):
+            items += [name, text, "on" if name in was else "off"]
+        ok, out = whiptail("--title", "Model services", "--checklist",
+                           "Space to tick, Enter to continue.\nWhat is ticked is what the agent may use:", "20", "100", "6", *items)
+        return [x.strip('"') for x in out.split()] if ok else None
+
+    def key(self, label, note):
+        text = "The key for %s.\n%s\n\nEmpty to skip (the service stays without a key)." % (label, note) if note else "The %s key:" % label
+        ok, key = whiptail("--title", label, "--passwordbox", text, "14" if note else "10", "78" if note else "70")
+        return key if ok else ""
+
+    def paid(self, label, note, default_on):
+        args = ["--title", label, "--yes-button", "Allow", "--no-button", "No thanks"]
+        if not default_on:
+            args.append("--defaultno")          # money is off unless someone says otherwise
+        args += ["--yesno", "%s\n\n%s\n\nThis spends your own money. The same service's free models "
+                 "work separately and cost nothing." % (label, note), "14", "78"]
+        return whiptail(*args)[0]
+
+    def local(self, found, prev, floor):
+        items = []
+        for m in found:
+            note = local_note(m)
+            items += [m, note or "a local model", "on" if m in prev and not note else "off"]
+        ok, out = whiptail("--title", "Local models", "--checklist", "Which local models may go into the fallbacks:",
+                           "16", "90", str(min(len(found), 8)), *items)
+        models = [x.strip('"') for x in out.split()] if ok else found
+        if models:
+            flat = [x for m in models for x in (m, "the last link of a chain", "on" if m == floor else "off")]
+            ok, out = whiptail("--title", "The local floor", "--radiolist", "Which model goes last, when every service has refused:",
+                               "14", "80", str(len(models)), *flat)
+            floor = out.strip('"') if ok and out else (floor if floor in models else models[0])
+        return models, floor
+
+    def no_ollama(self):
+        whiptail("--title", "Ollama", "--msgbox", "Ollama does not answer on localhost:11434 — there will be no local models.", "9", "70")
+
+    def done(self, report):
+        whiptail("--title", "Done", "--msgbox",
+                 "Wrote %s\n\nService check:\n%s\n\nNext: model-catalog shows what is available, model-plan shows what the tiers "
+                 "would be. The live LiteLLM config was not changed." % (POLICY, "\n".join(report)), "20", "80")
+
+
+class Plain:
+    """The answers through numbered lists and one-line prompts, on a terminal or piped on stdin."""
+
+    def _line(self, prompt):
+        print(prompt, end="", flush=True)
+        text = sys.stdin.readline()
+        if not sys.stdin.isatty():
+            print()
+        return text.strip()
+
+    def _pick(self, prompt, count, keep):
+        """The 1-based numbers answered ("1,3"); `keep` (a list of numbers) for an empty answer. A bad answer re-asks on a terminal, else exits 2."""
+        while True:
+            text = self._line(prompt)
+            if not text:
+                return keep
+            try:
+                numbers = [int(part) for part in text.replace(" ", "").split(",") if part]
+                if all(1 <= n <= count for n in numbers):
+                    return numbers
+            except ValueError:
+                pass
+            print("  answer with numbers from 1 to %d, separated by commas" % count, file=sys.stderr)
+            if not sys.stdin.isatty():
+                sys.exit(2)
+
+    def services(self, was, have):
+        rows = service_rows(have)
+        print("Model services (a key is needed for those marked `no key`):")
+        for number, (name, text) in enumerate(rows, 1):
+            print("  %2d  [%s] %-16s %s" % (number, "x" if name in was else " ", name, text))
+        keep = [n for n, (name, _) in enumerate(rows, 1) if name in was]
+        picked = self._pick("Which to use (numbers, e.g. 1,3; Enter keeps the [x] ones): ", len(rows), keep)
+        return [rows[n - 1][0] for n in picked]
+
+    def key(self, label, note):
+        prompt = "The key for %s (Enter to skip): " % label
+        return getpass.getpass(prompt).strip() if sys.stdin.isatty() else self._line(prompt)
+
+    def paid(self, label, note, default_on):
+        print("%s: %s\nThis spends your own money; the same service's free models cost nothing." % (label, note))
+        answer = self._line("Allow the priced models of %s? [%s]: " % (label, "Y/n" if default_on else "y/N")).lower()
+        return default_on if not answer else answer in ("y", "yes")
+
+    def local(self, found, prev, floor):
+        print("Local models:")
+        for number, m in enumerate(found, 1):
+            print("  %2d  [%s] %-30s %s" % (number, "x" if m in prev and not local_note(m) else " ", m, local_note(m) or "a local model"))
+        keep = [n for n, m in enumerate(found, 1) if m in prev and not local_note(m)]
+        models = [found[n - 1] for n in self._pick("Which may be used (numbers; Enter keeps the [x] ones): ", len(found), keep)]
+        if models:
+            current = models.index(floor) + 1 if floor in models else 1
+            for number, m in enumerate(models, 1):
+                print("  %2d  %s" % (number, m))
+            floor = models[self._pick("Which goes last, when every service has refused (Enter: %d): " % current, len(models), [current])[0] - 1]
+        return models, floor
+
+    def no_ollama(self):
+        print("Ollama does not answer on localhost:11434 — there will be no local models.")
+
+    def done(self, report):
+        pass
+
+
+def ask_keys(asker, names, have, keys):
+    """Add to `keys` ({env var: key}) the keys of `names` that are not stored and not given yet; an empty answer skips one."""
+    for name in names:
+        label, var, note = dict(SERVICES, **PAID)[name][:3]
+        if var and not have.get(var) and var not in keys:
+            key = asker.key(label, note if name in SERVICES else "")
+            if key:
+                keys[var] = key
+
+
+def ask_local(asker, chosen, old):
+    """(local models, floor) from the front end when a local service is chosen and answers; the chosen list is cut when it does not."""
+    models, floor = [], old.get("local_floor")
+    local = [n for n in chosen if provider_map.is_local(n)]
+    if not local:
+        return models, floor, chosen
+    found = ollama_models()
+    if not found:
+        asker.no_ollama()
+        return models, floor, [n for n in chosen if n not in local]
+    models, floor = asker.local(found, set(old.get("local_models") or found), floor)
+    return models, floor, chosen
+
+
+def run_wizard(asker, check=True):
+    """The questions, in order, then the one write. Returns the exit code."""
+    old = read_policy()
+    have = env_keys()
+    chosen = asker.services(set(old.get("enabled") or []) | lane_policy.paid_accounts(old), have)
+    if chosen is None:
+        print("Cancelled, nothing changed.")
+        return 1
+    if not chosen:
+        print("No service selected — the agent cannot work like that. Nothing changed.")
+        return 1
+    keys = {}
+    ask_keys(asker, chosen, have, keys)
+    paid = old_paid(old)
+    paid_on = []
+    for name, (label, _var, note, _cap) in PAID.items():
+        paid[name] = bool(asker.paid(label, note, bool(paid.get(name))))
+        if paid[name]:
+            paid_on.append(name)
+    ask_keys(asker, paid_on, have, keys)
+    models, floor, chosen = ask_local(asker, chosen, old)
+    apply_answers(chosen, paid, models, floor, keys, old)
+    report = check_report(chosen + paid_on) if check else []
+    asker.done(report)
+    print("Wrote %s" % POLICY)
+    for line in report:
+        print("  " + line)
+    print("\nNext:\n  model-catalog          # what is available under the new policy\n"
+          "  model-plan             # what the tiers would be (it changes nothing)")
+    return 0
+
+
+# --- the flags --------------------------------------------------------------------------------------------------------------------------
+
+def parse_args(argv):
+    ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    ap.add_argument("--show", action="store_true", help="show the current state and exit")
+    ap.add_argument("--selftest", action="store_true", help="check the dialogs' shape without drawing or writing anything")
+    ap.add_argument("--plain", action="store_true", help="numbered lists and prompts instead of whiptail (answers may be piped on stdin)")
+    ap.add_argument("--list", action="store_true", help="every service: free or priced, enabled, key present (never a key)")
+    ap.add_argument("--add", nargs="+", action="extend", default=[], metavar="NAME", help="enable these services")
+    ap.add_argument("--key-stdin", action="store_true", help="with one --add: read its key from stdin (never from the command line)")
+    ap.add_argument("--remove", nargs="+", action="extend", default=[], metavar="NAME", help="disable these services (and paid off)")
+    ap.add_argument("--allow-paid", nargs="+", action="extend", default=[], metavar="NAME", help="allow the priced models of these accounts")
+    ap.add_argument("--deny-paid", nargs="+", action="extend", default=[], metavar="NAME", help="forbid the priced models of these accounts")
+    ap.add_argument("--local-models", metavar="a,b", help="the local models allowed as fallbacks")
+    ap.add_argument("--floor", metavar="MODEL", help="the last link of a chain; one of the local models")
+    ap.add_argument("--no-check", action="store_true", help="do not ask the provider whether a changed key works")
+    return ap.parse_args(argv)
+
+
+def changes_policy(args):
+    return bool(args.add or args.remove or args.allow_paid or args.deny_paid or args.local_models is not None or args.floor)
+
+
+def split_models(text):
+    return [m.strip() for m in (text or "").split(",") if m.strip()]
+
+
+def flag_problem(args, old):
+    """The first reason these flags cannot be run, as a sentence; None when they can. Nothing has been written yet."""
+    for flag, names, known in (("--add", args.add, SERVICES), ("--remove", args.remove, SERVICES),
+                               ("--allow-paid", args.allow_paid, PAID), ("--deny-paid", args.deny_paid, PAID)):
+        unknown = [n for n in names if n not in known]
+        if unknown:
+            return "%s: unknown %s %s (known: %s)" % (flag, "name" if len(unknown) == 1 else "names", ", ".join(unknown), ", ".join(known))
+    if args.key_stdin and len(args.add) != 1:
+        return "--key-stdin needs exactly one --add NAME (it carries the key of that one service)"
+    if args.key_stdin and not SERVICES[args.add[0]][1]:
+        return "%s takes no key" % args.add[0]
+    for first, second, why in ((args.add, args.remove, "--add and --remove"), (args.allow_paid, args.deny_paid, "--allow-paid and --deny-paid"),
+                               (args.allow_paid, args.remove, "--allow-paid and --remove (a removed service is not paid)")):
+        both = sorted(set(first) & set(second))
+        if both:
+            return "%s name the same service: %s" % (why, ", ".join(both))
+    models = split_models(args.local_models) if args.local_models is not None else list(old.get("local_models") or [])
+    if args.floor and args.floor not in models:
+        return "--floor %s is not among the local models (%s)" % (args.floor, ", ".join(models) or "none")
+    return None
+
+
+def read_key_stdin():
+    return sys.stdin.read().strip()
+
+
+def flag_answers(args, old):
+    """(chosen, paid, local models, floor) the flags ask for, over the policy as it is."""
+    chosen = ({n for n in old.get("enabled") or [] if n in SERVICES} | set(args.add)) - set(args.remove)
+    paid = {n: bool(old_paid(old).get(n)) for n in PAID}       # stated for every priced account, as the wizard does
+    paid.update({n: False for n in args.remove if n in PAID})
+    paid.update({n: True for n in args.allow_paid})
+    paid.update({n: False for n in args.deny_paid})
+    models = split_models(args.local_models) if args.local_models is not None else list(old.get("local_models") or [])
+    floor = args.floor or old.get("local_floor")
+    if floor not in models:
+        floor = models[0] if models else None
+    return sorted(chosen), paid, models, floor
+
+
+def run_flags(args):
+    old = read_policy()
+    problem = flag_problem(args, old)
+    key = read_key_stdin() if args.key_stdin and not problem else ""
+    if not problem and args.key_stdin and not key:
+        problem = "--key-stdin: no key on stdin"
+    if problem:
+        print("model-setup: " + problem, file=sys.stderr)
+        return 2
+    changed = []
+    if changes_policy(args):
+        chosen, paid, models, floor = flag_answers(args, old)
+        keys = {SERVICES[args.add[0]][1]: key} if key else {}
+        apply_answers(chosen, paid, models, floor, keys, old)
+        print("Wrote %s" % POLICY)
+        changed = list(dict.fromkeys(args.add + args.allow_paid))
+        have = env_keys()
+        for name in args.add:
+            if SERVICES[name][1] and not have.get(SERVICES[name][1]):
+                print("warning: %s is enabled but has no key (add it with: printf '%%s' \"$KEY\" | model-setup --add %s --key-stdin)" % (name, name), file=sys.stderr)
+        if not chosen:
+            print("warning: no service is enabled now", file=sys.stderr)
+    if changed and not args.no_check:
+        for line in check_report([n for n in changed if key_of(n) or provider_map.is_local(n)]):
+            print("  " + line)
+    if args.show:
+        show_state()
+    if args.list:
+        list_services()
+    return 0
+
+
+def main(argv=None):
+    args = parse_args(argv)
+    if args.selftest:
+        return selftest()
+    if changes_policy(args) or args.list or args.key_stdin:
+        return run_flags(args)
+    if args.show:
+        show_state()
+        return 0
+    if args.plain or sys.stdin.isatty():
+        asker = Whiptail() if not args.plain and shutil.which("whiptail") and sys.stdout.isatty() else Plain()
+        return run_wizard(asker, check=not args.no_check)
+    show_state()
+    print("\n(no terminal — the wizard did not run; start `model-setup` in a console, or use --plain / --add / --list)")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -1,0 +1,38 @@
+{
+  "brief": "review",
+  "recordedAt": "2026-11-20T00:00:00.000Z",
+  "_note": "Synthetic: shaped from the plugin's run-record schema to exercise the offline expectations. Replace it with a live recording: node eval/run.js --live --only <id> --save-records eval/recorded",
+  "run": {
+    "runId": "fl-review",
+    "mode": "read",
+    "paidDispatches": 0,
+    "costUsd": 0,
+    "diagnostics": [],
+    "state": "done",
+    "taskInfo": {
+      "kind": "review",
+      "writes": false,
+      "difficulty": "normal",
+      "classifiedBy": "model",
+      "confidence": "high",
+      "reason": "r",
+      "needsInput": false
+    },
+    "childSessions": 1,
+    "stages": [
+      {
+        "id": "review",
+        "role": "reviewer",
+        "status": "passed",
+        "band": "free",
+        "lane": "plan-free",
+        "result": {
+          "stageId": "review",
+          "status": "pass",
+          "summary": "reviewer done"
+        }
+      }
+    ],
+    "task": "Review util.js for bugs and missing edge cases. Report findings only; do not change any file."
+  }
+}

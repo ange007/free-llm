@@ -1,0 +1,5814 @@
+{
+ "data": [
+  {
+   "architecture": {
+    "input_modalities": [
+     "text",
+     "image"
+    ],
+    "instruct_type": null,
+    "modality": "text+image->text",
+    "output_modalities": [
+     "text"
+    ],
+    "tokenizer": "Other"
+   },
+   "benchmarks": {
+    "artificial_analysis": {
+     "agentic_index": null,
+     "coding_index": null,
+     "intelligence_index": 30.6
+    },
+    "design_arena": []
+   },
+   "canonical_slug": "thinkingmachines/inkling-2-small-20261107",
+   "context_length": 1048576,
+   "created": 1794261847,
+   "default_parameters": {
+    "frequency_penalty": null,
+    "presence_penalty": null,
+    "repetition_penalty": null,
+    "temperature": null,
+    "top_k": null,
+    "top_p": null
+   },
+   "description": "Inkling 2 Small is a multimodal mixture-of-experts reasoning model from Thinking Machines Lab, with 17B active parameters out of 594B total. It is the first model in the second Inkling...",
+   "endpoints": [
+    "/api/v1/chat/completions",
+    "/api/v1/completions",
+    "/api/v1/messages",
+    "/api/v1/responses"
+   ],
+   "expiration_date": null,
+   "hugging_face_id": null,
+   "id": "thinkingmachines/inkling-2-small:free",
+   "knowledge_cutoff": null,
+   "links": {
+    "details": "/api/v1/models/thinkingmachines/inkling-2-small-20261107/endpoints"
+   },
+   "name": "Thinking Machines: Inkling 2 Small (free)",
+   "per_request_limits": null,
+   "pricing": {
+    "completion": "0",
+    "prompt": "0"
+   },
+   "reasoning": {
+    "default_effort": "high",
+    "default_enabled": true,
+    "mandatory": true,
+    "supported_efforts": [
+     "max",
+     "high",
+     "medium",
+     "low",
+     "minimal"
+    ]
+   },
+   "supported_parameters": [
+    "include_reasoning",
+    "max_tokens",
+    "reasoning",
+    "reasoning_effort",
+    "seed",
+    "stop",
+    "temperature",
+    "tools",
+    "top_p"
+   ],
+   "supported_voices": null,
+   "top_provider": {
+    "context_length": 1048576,
+    "is_moderated": false,
+    "max_completion_tokens": 131072
+   }
+  },
+  {
+   "architecture": {
+    "input_modalities": [
+     "text",
+     "image",
+     "file"
+    ],
+    "instruct_type": null,
+    "modality": "text+image+file->text",
+    "output_modalities": [
+     "text"
+    ],
+    "tokenizer": "Claude"
+   },
+   "benchmarks": {
+    "artificial_analysis": {
+     "agentic_index": null,
+     "coding_index": null,
+     "intelligence_index": 64.6
+    },
+    "design_arena": []
+   },
+   "canonical_slug": "anthropic/claude-fable-5.2-20261109",
+   "context_length": 1000000,
+   "created": 1794253781,
+   "default_parameters": {},
+   "description": "Claude Fable 5.2 is Anthropic's most capable model for the most demanding technical work, with gains over Fable 5.1 in coding, reasoning, and vision. In prerelease testing it completed otherwise-infeasible...",
+   "endpoints": [
+    "/api/v1/chat/completions",
+    "/api/v1/completions",
+    "/api/v1/messages",
+    "/api/v1/responses"
+   ],
+   "expiration_date": null,
+   "hugging_face_id": null,
+   "id": "anthropic/claude-fable-5.2",
+   "knowledge_cutoff": null,
+   "links": {
+    "details": "/api/v1/models/anthropic/claude-fable-5.2-20261109/endpoints"
+   },
+   "name": "Anthropic: Claude Fable 5.2",
+   "per_request_limits": null,
+   "pricing": {
+    "completion": "0.00004",
+    "input_cache_read": "0.0000002",
+    "input_cache_write": "0.00001",
+    "input_cache_write_1h": "0.000016",
+    "prompt": "0.000008",
+    "web_search": "0.01"
+   },
+   "reasoning": {
+    "default_effort": "high",
+    "mandatory": true,
+    "supported_efforts": [
+     "max",
+     "xhigh",
+     "high",
+     "medium",
+     "low"
+    ]
+   },
+   "supported_parameters": [
+    "include_reasoning",
+    "max_completion_tokens",
+    "max_tokens",
+    "reasoning",
+    "reasoning_effort",
+    "response_format",
+    "stop",
+    "structured_outputs",
+    "tool_choice",
+    "tools",
+    "verbosity"
+   ],
+   "supported_voices": null,
+   "top_provider": {
+    "context_length": 1000000,
+    "is_moderated": true,
+    "max_completion_tokens": 128000
+   }
+  },
+  {
+   "architecture": {
+    "input_modalities": [
+     "text",
+     "image",
+     "file"
+    ],
+    "instruct_type": null,
+    "modality": "text+image+file->text",
+    "output_modalities": [
+     "text"
+    ],
+    "tokenizer": "Claude"
+   },
+   "benchmarks": {
+    "artificial_analysis": {
+     "agentic_index": null,
+     "coding_index": null,
+     "intelligence_index": 64.6
+    },
+    "design_arena": []
+   },
+   "canonical_slug": "anthropic/claude-fable-5.2-20261109",
+   "context_length": 1000000,
+   "created": 1794253781,
+   "default_parameters": {},
+   "description": "Claude Fable 5.2 is Anthropic's most capable model for the most demanding technical work, with gains over Fable 5.1 in coding, reasoning, and vision. In prerelease testing it completed otherwise-infeasible...",
+   "endpoints": [
+    "/api/v1/batches"
+   ],
+   "expiration_date": null,
+   "hugging_face_id": null,
+   "id": "anthropic/claude-fable-5.2:batch",
+   "knowledge_cutoff": null,
+   "links": {
+    "details": "/api/v1/models/anthropic/claude-fable-5.2-20261109/endpoints"
+   },
+   "name": "Anthropic: Claude Fable 5.2 (batch)",
+   "per_request_limits": null,
+   "pricing": {
+    "completion": "0.00002",
+    "input_cache_read": "0.0000001",
+    "input_cache_write": "0.000005",
+    "input_cache_write_1h": "0.000008",
+    "prompt": "0.000004",
+    "web_search": "0.01"
+   },
+   "reasoning": {
+    "default_effort": "high",
+    "mandatory": true,
+    "supported_efforts": [
+     "max",
+     "xhigh",
+     "high",
+     "medium",
+     "low"
+    ]
+   },
+   "supported_parameters": [
+    "include_reasoning",
+    "max_tokens",
+    "reasoning",
+    "reasoning_effort",
+    "response_format",
+    "stop",
+    "structured_outputs",
+    "tool_choice",
+    "tools",
+    "verbosity"
+   ],
+   "supported_voices": null,
+   "top_provider": {
+    "context_length": 1000000,
+    "is_moderated": true,
+    "max_completion_tokens": 128000
+   }
+  },
+  {
+   "architecture": {
+    "input_modalities": [
+     "text",
+     "image",
+     "video",
+     "file",
+     "audio"
+    ],
+    "instruct_type": null,
+    "modality": "text+image+file+audio+video->text",
+    "output_modalities": [
+     "text"
+    ],
+    "tokenizer": "Other"
+   },
+   "canonical_slug": "meta/muse-ember-20261109",
+   "context_length": 1048576,
+   "created": 1794247648,
+   "default_parameters": {},
+   "description": "Muse Ember is the smallest and most efficient model from Meta that\u2019s designed for complex reasoning execution and the work agents repeat all day: tool calls, coding agent subtasks, routing,...",
+   "endpoints": [
+    "/api/v1/chat/completions",
+    "/api/v1/completions",
+    "/api/v1/messages",
+    "/api/v1/responses"
+   ],
+   "expiration_date": null,
+   "hugging_face_id": null,
+   "id": "meta/muse-ember",
+   "knowledge_cutoff": null,
+   "links": {
+    "details": "/api/v1/models/meta/muse-ember-20261109/endpoints"
+   },
+   "name": "Meta: Muse Ember",
+   "per_request_limits": null,
+   "pricing": {
+    "completion": "0.0000005",
+    "input_cache_read": "0.000000004",
+    "input_cache_write": "0.000000125",
+    "prompt": "0.0000001",
+    "web_search": "0.0025"
+   },
+   "reasoning": {
+    "default_effort": "max",
+    "mandatory": true,
+    "supported_efforts": [
+     "max",
+     "xhigh",
+     "high",
+     "medium",
+     "low",
+     "minimal"
+    ]
+   },
+   "supported_parameters": [
+    "include_reasoning",
+    "max_tokens",
+    "reasoning",
+    "reasoning_effort",
+    "repetition_penalty",
+    "response_format",
+    "structured_outputs",
+    "temperature",
+    "tool_choice",
+    "tools",
+    "top_k",
+    "top_p"
+   ],
+   "supported_voices": null,
+   "top_provider": {
+    "context_length": 1048576,
+    "is_moderated": true,
+    "max_completion_tokens": 943718
+   }
+  },
+  {
+   "architecture": {
+    "input_modalities": [
+     "text"
+    ],
+    "instruct_type": null,
+    "modality": "text->text",
+    "output_modalities": [
+     "text"
+    ],
+    "tokenizer": "Other"
+   },
+   "canonical_slug": "liquid/lfm-3-1.7b-20261106",
+   "context_length": 262144,
+   "created": 1794009477,
+   "default_parameters": {
+    "repetition_penalty": 1.1,
+    "temperature": 0.1,
+    "top_k": 50
+   },
+   "description": "A compact 1.7B-parameter text model with a 256K-token context, post-trained for agents, tool calling, and structured outputs. It reasons before it answers. Prompts and outputs may be retained and used...",
+   "endpoints": [
+    "/api/v1/chat/completions",
+    "/api/v1/completions",
+    "/api/v1/messages",
+    "/api/v1/responses"
+   ],
+   "expiration_date": null,
+   "hugging_face_id": "LiquidAI/LFM3-1.7B",
+   "id": "liquid/lfm-3-1.7b",
+   "knowledge_cutoff": null,
+   "links": {
+    "details": "/api/v1/models/liquid/lfm-3-1.7b-20261106/endpoints"
+   },
+   "name": "LiquidAI: LFM3-1.7B",
+   "per_request_limits": null,
+   "pricing": {
+    "completion": "0.0000002",
+    "input_cache_read": "0.00000002",
+    "prompt": "0.00000008"
+   },
+   "reasoning": {
+    "mandatory": true
+   },
+   "supported_parameters": [
+    "frequency_penalty",
+    "include_reasoning",
+    "logprobs",
+    "max_completion_tokens",
+    "max_tokens",
+    "min_p",
+    "presence_penalty",
+    "reasoning",
+    "repetition_penalty",
+    "response_format",
+    "seed",
+    "stop",
+    "structured_outputs",
+    "temperature",
+    "tool_choice",
+    "tools",
+    "top_k",
+    "top_logprobs",
+    "top_p"
+   ],
+   "supported_voices": null,
+   "top_provider": {
+    "context_length": 262144,
+    "is_moderated": false,
+    "max_completion_tokens": 8192
+   }
+  },
+  {
+   "architecture": {
+    "input_modalities": [
+     "text"
+    ],
+    "instruct_type": null,
+    "modality": "text->text",
+    "output_modalities": [
+     "text"
+    ],
+    "tokenizer": "Other"
+   },
+   "canonical_slug": "liquid/lfm-3-1.7b-20261106",
+   "context_length": 262144,
+   "created": 1794009477,
+   "default_parameters": {
+    "repetition_penalty": 1.1,
+    "temperature": 0.1,
+    "top_k": 50
+   },
+   "description": "A compact 1.7B-parameter text model with a 256K-token context, post-trained for agents, tool calling, and structured outputs. It reasons before it answers. Prompts and outputs may be retained and used...",
+   "endpoints": [
+    "/api/v1/chat/completions",
+    "/api/v1/completions",
+    "/api/v1/messages",
+    "/api/v1/responses"
+   ],
+   "expiration_date": null,
+   "hugging_face_id": "LiquidAI/LFM3-1.7B",
+   "id": "liquid/lfm-3-1.7b:free",
+   "knowledge_cutoff": null,
+   "links": {
+    "details": "/api/v1/models/liquid/lfm-3-1.7b-20261106/endpoints"
+   },
+   "name": "LiquidAI: LFM3-1.7B (free)",
+   "per_request_limits": null,
+   "pricing": {
+    "completion": "0",
+    "prompt": "0"
+   },
+   "reasoning": {
+    "mandatory": true
+   },
+   "supported_parameters": [
+    "frequency_penalty",
+    "include_reasoning",
+    "logprobs",
+    "max_completion_tokens",
+    "max_tokens",
+    "min_p",
+    "presence_penalty",
+    "reasoning",
+    "repetition_penalty",
+    "response_format",
+    "seed",
+    "stop",
+    "structured_outputs",
+    "temperature",
+    "tool_choice",
+    "tools",
+    "top_k",
+    "top_logprobs",
+    "top_p"
+   ],
+   "supported_voices": null,
+   "top_provider": {
+    "context_length": 262144,
+    "is_moderated": false,
+    "max_completion_tokens": 8192
+   }
+  },
+  {
+   "architecture": {
+    "input_modalities": [
+     "text",
+     "image",
+     "video"
+    ],
+    "instruct_type": null,
+    "modality": "text+image+video->text+video",
+    "output_modalities": [
+     "text",
+     "video"
+    ],
+    "tokenizer": "Gemini"
+   },
+   "canonical_slug": "google/gemini-omni-1.2-flash-20261105",
+   "context_length": 131072,
+   "created": 1793898961,
+   "default_parameters": {},
+   "description": "Gemini Omni 1.2 Flash is Google's native multimodal video generation and editing model, the successor to Gemini Omni 1.1 Flash. It generates clips up to 15 seconds long with native...",
+   "endpoints": [
+    "/api/v1/chat/completions",
+    "/api/v1/completions",
+    "/api/v1/messages",
+    "/api/v1/responses",
+    "/api/v1/videos"
+   ],
+   "expiration_date": null,
+   "hugging_face_id": null,
+   "id": "google/gemini-omni-1.2-flash",
+   "knowledge_cutoff": null,
+   "links": {
+    "details": "/api/v1/models/google/gemini-omni-1.2-flash-20261105/endpoints"
+   },
+   "name": "Google: Gemini Omni 1.2 Flash",
+   "per_request_limits": null,
+   "pricing": {
+    "completion": "0.000009",
+    "prompt": "0.0000015",
+    "web_search": "0.014"
+   },
+   "reasoning": {
+    "default_effort": "low",
+    "mandatory": true,
+    "supported_efforts": [
+     "high",
+     "low"
+    ]
+   },
+   "supported_parameters": [
+    "include_reasoning",
+    "max_tokens",
+    "reasoning",
+    "reasoning_effort",
+    "seed",
+    "temperature",
+    "top_p"
+   ],
+   "supported_voices": null,
+   "top_provider": {
+    "context_length": 131072,
+    "is_moderated": false,
+    "max_completion_tokens": 65536
+   }
+  },
+  {
+   "architecture": {
+    "input_modalities": [
+     "text",
+     "image",
+     "video"
+    ],
+    "instruct_type": null,
+    "modality": "text+image+video->text+video",
+    "output_modalities": [
+     "text",
+     "video"
+    ],
+    "tokenizer": "Gemini"
+   },
+   "canonical_slug": "google/gemini-omni-1.1-flash-20260911",
+   "context_length": 131072,
+   "created": 1793825668,
+   "default_parameters": {},
+   "description": "Gemini Omni 1.1 Flash is Google's native multimodal video generation and editing model, the generally available successor to Gemini Omni Flash Preview. It is suited for text-to-video, image-to-video, first and...",
+   "endpoints": [
+    "/api/v1/chat/completions",
+    "/api/v1/completions",
+    "/api/v1/messages",
+    "/api/v1/responses",
+    "/api/v1/videos"
+   ],
+   "expiration_date": null,
+   "hugging_face_id": null,
+   "id": "google/gemini-omni-1.1-flash",
+   "knowledge_cutoff": null,
+   "links": {
+    "details": "/api/v1/models/google/gemini-omni-1.1-flash-20260911/endpoints"
+   },
+   "name": "Google: Gemini Omni 1.1 Flash",
+   "per_request_limits": null,
+   "pricing": {
+    "completion": "0.000009",
+    "prompt": "0.0000015",
+    "web_search": "0.014"
+   },
+   "reasoning": {
+    "default_effort": "low",
+    "mandatory": true,
+    "supported_efforts": [
+     "high",
+     "low"
+    ]
+   },
+   "supported_parameters": [
+    "include_reasoning",
+    "max_tokens",
+    "reasoning",
+    "reasoning_effort",
+    "seed",
+    "temperature",
+    "top_p"
+   ],
+   "supported_voices": null,
+   "top_provider": {
+    "context_length": 131072,
+    "is_moderated": false,
+    "max_completion_tokens": 65536
+   }
+  },
+  {
+   "architecture": {
+    "input_modalities": [
+     "text"
+    ],
+    "instruct_type": null,
+    "modality": "text->text",
+    "output_modalities": [
+     "text"
+    ],
+    "tokenizer": "Other"
+   },
+   "canonical_slug": "ricursiveai/ripple-65b-preview-20261104",
+   "context_length": 1048576,
+   "created": 1793818990,
+   "default_parameters": {},
+   "description": "Ripple-65B-Preview by ricursiveAI, a 65B model with native tool calling, served in BF16.",
+   "endpoints": [
+    "/api/v1/chat/completions",
+    "/api/v1/completions",
+    "/api/v1/messages",
+    "/api/v1/responses"
+   ],
+   "expiration_date": null,
+   "hugging_face_id": "ricursiveAI/Ripple-65B-Preview",
+   "id": "ricursiveai/ripple-65b-preview",
+   "knowledge_cutoff": null,
+   "links": {
+    "details": "/api/v1/models/ricursiveai/ripple-65b-preview-20261104/endpoints"
+   },
+   "name": "Ricursive: Ripple 65B Preview",
+   "per_request_limits": null,
+   "pricing": {
+    "completion": "0.0000006",
+    "input_cache_read": "0.00000005",
+    "prompt": "0.0000002"
+   },
+   "reasoning": {
+    "default_enabled": false,
+    "mandatory": false
+   },
+   "supported_parameters": [
+    "frequency_penalty",
+    "include_reasoning",
+    "logit_bias",
+    "logprobs",
+    "max_tokens",
+    "min_p",
+    "presence_penalty",
+    "reasoning",
+    "repetition_penalty",
+    "response_format",
+    "seed",
+    "stop",
+    "structured_outputs",
+    "temperature",
+    "tool_choice",
+    "tools",
+    "top_k",
+    "top_logprobs",
+    "top_p"
+   ],
+   "supported_voices": null,
+   "top_provider": {
+    "context_length": 1048576,
+    "is_moderated": false,
+    "max_completion_tokens": 131072
+   }
+  },
+  {
+   "architecture": {
+    "input_modalities": [
+     "text",
+     "image"
+    ],
+    "instruct_type": null,
+    "modality": "text+image->text",
+    "output_modalities": [
+     "text"
+    ],
+    "tokenizer": "Other"
+   },
+   "benchmarks": {
+    "artificial_analysis": {
+     "agentic_index": null,
+     "coding_index": null,
+     "intelligence_index": 34.6
+    },
+    "design_arena": [
+     {
+      "arena": "models",
+      "category": "3d",
+      "elo": 1264,
+      "rank": 25,
+      "win_rate": 49.3
+     },
+     {
+      "arena": "models",
+      "category": "codecategories",
+      "elo": 1258,
+      "rank": 37,
+      "win_rate": 47.8
+     },
+     {
+      "arena": "models",
+      "category": "gamedev",
+      "elo": 1259,
+      "rank": 34,
+      "win_rate": 47.9
+     },
+     {
+      "arena": "models",
+      "category": "uicomponent",
+      "elo": 1195,
+      "rank": 63,
+      "win_rate": 38.7
+     },
+     {
+      "arena": "models",
+      "category": "website",
+      "elo": 1256,
+      "rank": 40,
+      "win_rate": 47.9
+     }
+    ]
+   },
+   "canonical_slug": "tencent/hy4-20261104",
+   "context_length": 1048576,
+   "created": 1793766031,
+   "default_parameters": {},
+   "description": "The official release of Hy4 delivers comprehensive and substantial improvements over Hy4 Preview, with particularly strong gains in agentic capabilities and performance across a wide range of long-horizon, real-world productivity...",
+   "endpoints": [
+    "/api/v1/chat/completions",
+    "/api/v1/completions",
+    "/api/v1/messages",
+    "/api/v1/responses"
+   ],
+   "expiration_date": null,
+   "hugging_face_id": "tencent/Hy4",
+   "id": "tencent/hy4",
+   "knowledge_cutoff": null,
+   "links": {
+    "details": "/api/v1/models/tencent/hy4-20261104/endpoints"
+   },
+   "name": "Tencent: Hy4",
+   "per_request_limits": null,
+   "pricing": {
+    "completion": "0.0000012505",
+    "input_cache_read": "0.000000021",
+    "prompt": "0.000000417"
+   },
+   "reasoning": {
+    "default_effort": "high",
+    "default_enabled": true,
+    "mandatory": false,
+    "supported_efforts": [
+     "high",
+     "low",
+     "none"
+    ]
+   },
+   "supported_parameters": [
+    "include_reasoning",
+    "max_completion_tokens",
+    "max_tokens",
+    "reasoning",
+    "reasoning_effort",
+    "response_format",
+    "stop",
+    "structured_outputs",
+    "temperature",
+    "tool_choice",
+    "tools"
+   ],
+   "supported_voices": null,
+   "top_provider": {
+    "context_length": 1048576,
+    "is_moderated": false,
+    "max_completion_tokens": 65536
+   }
+  },
+  {
+   "architecture": {
+    "input_modalities": [
+     "text",
+     "image",
+     "video"
+    ],
+    "instruct_type": null,
+    "modality": "text+image+video->text",
+    "output_modalities": [
+     "text"
+    ],
+    "tokenizer": "Other"
+   },
+   "canonical_slug": "z-ai/glm-5.3-flashx-legal-20261102",
+   "context_length": 1048576,
+   "created": 1793626154,
+   "default_parameters": {
+    "temperature": 1,
+    "top_p": 0.95
+   },
+   "description": "GLM-5.3-FlashX-Legal (GLM-Legal) is Z.ai's legal-domain variant of GLM-5.3-FlashX, a native multimodal model that accepts text, image, and video input and produces text. It adds legal-domain mid-training and post-training with reinforcement...",
+   "endpoints": [
+    "/api/v1/chat/completions",
+    "/api/v1/completions",
+    "/api/v1/messages",
+    "/api/v1/responses"
+   ],
+   "expiration_date": null,
+   "hugging_face_id": null,
+   "id": "z-ai/glm-5.3-flashx-legal",
+   "knowledge_cutoff": null,
+   "links": {
+    "details": "/api/v1/models/z-ai/glm-5.3-flashx-legal-20261102/endpoints"
+   },
+   "name": "Z.ai: GLM 5.3 FlashX Legal",
+   "per_request_limits": null,
+   "pricing": {
+    "completion": "0.00000125",
+    "input_cache_read": "0.000000075",
+    "prompt": "0.00000037"
+   },
+   "reasoning": {
+    "default_effort": "max",
+    "default_enabled": true,
+    "mandatory": true,
+    "supported_efforts": [
+     "max",
+     "high",
+     "low"
+    ]
+   },
+   "supported_parameters": [
+    "include_reasoning",
+    "max_tokens",
+    "reasoning",
+    "reasoning_effort",
+    "response_format",
+    "structured_outputs",
+    "temperature",
+    "tool_choice",
+    "tools",
+    "top_k",
+    "top_p"
+   ],
+   "supported_voices": null,
+   "top_provider": {
+    "context_length": 1048576,
+    "is_moderated": false,
+    "max_completion_tokens": 131072
+   }
+  },
+  {
+   "architecture": {
+    "input_modalities": [
+     "text",
+     "image"
+    ],
+    "instruct_type": null,
+    "modality": "text+image->text",
+    "output_modalities": [
+     "text"
+    ],
+    "tokenizer": "Other"
+   },
+   "canonical_slug": "particle-ai/particle-1-20261027",
+   "context_length": 1048576,
+   "created": 1793207893,
+   "default_parameters": {},
+   "description": "Particle-1 is a token-efficient agentic coding model from Particle AI, post-trained on DeepSeek V4.1 Flash. It is suited for software engineering work such as terminal workflows, codebase changes, and data...",
+   "endpoints": [
+    "/api/v1/chat/completions",
+    "/api/v1/completions",
+    "/api/v1/messages",
+    "/api/v1/responses"
+   ],
+   "expiration_date": null,
+   "hugging_face_id": null,
+   "id": "particle-ai/particle-1",
+   "knowledge_cutoff": null,
+   "links": {
+    "details": "/api/v1/models/particle-ai/particle-1-20261027/endpoints"
+   },
+   "name": "Particle AI: Particle-1",
+   "per_request_limits": null,
+   "pricing": {
+    "completion": "0.0000005",
+    "input_cache_read": "0.000000003",
+    "prompt": "0.00000005"
+   },
+   "reasoning": {
+    "default_effort": "high",
+    "default_enabled": true,
+    "mandatory": false,
+    "supported_efforts": [
+     "max",
+     "xhigh",
+     "high",
+     "medium",
+     "low",
+     "minimal",
+     "none"
+    ]
+   },
+   "supported_parameters": [
+    "frequency_penalty",
+    "include_reasoning",
+    "logprobs",
+    "max_tokens",
+    "min_p",
+    "presence_penalty",
+    "reasoning",
+    "reasoning_effort",
+    "repetition_penalty",
+    "response_format",
+    "seed",
+    "stop",
+    "structured_outputs",
+    "temperature",
+    "tool_choice",
+    "tools",
+    "top_k",
+    "top_logprobs",
+    "top_p"
+   ],
+   "supported_voices": null,
+   "top_provider": {
+    "context_length": 1048576,
+    "is_moderated": false,
+    "max_completion_tokens": 131072
+   }
+  },
+  {
+   "architecture": {
+    "input_modalities": [
+     "file",
+     "image",
+     "text"
+    ],
+    "instruct_type": null,
+    "modality": "text+image+file->text",
+    "output_modalities": [
+     "text"
+    ],
+    "tokenizer": "GPT"
+   },
+   "canonical_slug": "openai/gpt-6.1-terra-pro-20261026",
+   "context_length": 1050000,
+   "created": 1793038556,
+   "default_parameters": {
+    "frequency_penalty": null,
+    "presence_penalty": null,
+    "repetition_penalty": null,
+    "temperature": null,
+    "top_k": null,
+    "top_p": null
+   },
+   "description": "GPT-6.1 Terra Pro is the same underlying model as [GPT-6.1 Terra](https://openrouter.ai/openai/gpt-6.1-terra), served with `reasoning.mode` set to `pro` for higher-quality responses on complex tasks. **Cost note:** pro mode spends far more...",
+   "endpoints": [
+    "/api/v1/chat/completions",
+    "/api/v1/completions",
+    "/api/v1/messages",
+    "/api/v1/responses"
+   ],
+   "expiration_date": null,
+   "hugging_face_id": null,
+   "id": "openai/gpt-6.1-terra-pro",
+   "knowledge_cutoff": null,
+   "links": {
+    "details": "/api/v1/models/openai/gpt-6.1-terra-pro-20261026/endpoints"
+   },
+   "name": "OpenAI: GPT-6.1 Terra Pro",
+   "per_request_limits": null,
+   "pricing": {
+    "completion": "0.000005",
+    "input_cache_read": "0.00000005",
+    "input_cache_write": "0.00000125",
+    "overrides": [
+     {
+      "completion": "0.0000075",
+      "input_cache_read": "0.0000001",
+      "input_cache_write": "0.0000025",
+      "min_prompt_tokens": 272000,
+      "prompt": "0.000002"
+     }
+    ],
+    "prompt": "0.000001",
+    "web_search": "0.01"
+   },
+   "reasoning": {
+    "default_effort": "medium",
+    "default_enabled": true,
+    "mandatory": true,
+    "supported_efforts": [
+     "max",
+     "xhigh",
+     "high",
+     "medium",
+     "low"
+    ]
+   },
+   "supported_parameters": [
+    "include_reasoning",
+    "max_completion_tokens",
+    "max_tokens",
+    "reasoning",
+    "reasoning_effort",
+    "response_format",
+    "seed",
+    "structured_outputs",
+    "tool_choice",
+    "tools",
+    "verbosity"
+   ],
+   "supported_voices": null,
+   "top_provider": {
+    "context_length": 1050000,
+    "is_moderated": true,
+    "max_completion_tokens": 128000
+   }
+  },
+  {
+   "architecture": {
+    "input_modalities": [
+     "file",
+     "image",
+     "text"
+    ],
+    "instruct_type": null,
+    "modality": "text+image+file->text",
+    "output_modalities": [
+     "text"
+    ],
+    "tokenizer": "GPT"
+   },
+   "canonical_slug": "openai/gpt-6.1-terra-pro-20261026",
+   "context_length": 1050000,
+   "created": 1793038556,
+   "default_parameters": {
+    "frequency_penalty": null,
+    "presence_penalty": null,
+    "repetition_penalty": null,
+    "temperature": null,
+    "top_k": null,
+    "top_p": null
+   },
+   "description": "GPT-6.1 Terra Pro is the same underlying model as [GPT-6.1 Terra](https://openrouter.ai/openai/gpt-6.1-terra), served with `reasoning.mode` set to `pro` for higher-quality responses on complex tasks. **Cost note:** pro mode spends far more...",
+   "endpoints": [
+    "/api/v1/batches"
+   ],
+   "expiration_date": null,
+   "hugging_face_id": null,
+   "id": "openai/gpt-6.1-terra-pro:batch",
+   "knowledge_cutoff": null,
+   "links": {
+    "details": "/api/v1/models/openai/gpt-6.1-terra-pro-20261026/endpoints"
+   },
+   "name": "OpenAI: GPT-6.1 Terra Pro (batch)",
+   "per_request_limits": null,
+   "pricing": {
+    "completion": "0.0000025",
+    "input_cache_read": "0.000000025",
+    "input_cache_write": "0.000000625",
+    "overrides": [
+     {
+      "completion": "0.00000375",
+      "input_cache_read": "0.00000005",
+      "input_cache_write": "0.00000125",
+      "min_prompt_tokens": 272000,
+      "prompt": "0.000001"
+     }
+    ],
+    "prompt": "0.0000005",
+    "web_search": "0.01"
+   },
+   "reasoning": {
+    "default_effort": "medium",
+    "default_enabled": true,
+    "mandatory": true,
+    "supported_efforts": [
+     "max",
+     "xhigh",
+     "high",
+     "medium",
+     "low"
+    ]
+   },
+   "supported_parameters": [
+    "include_reasoning",
+    "max_tokens",
+    "reasoning",
+    "reasoning_effort",
+    "response_format",
+    "seed",
+    "structured_outputs",
+    "tool_choice",
+    "tools",
+    "verbosity"
+   ],
+   "supported_voices": null,
+   "top_provider": {
+    "context_length": 1050000,
+    "is_moderated": true,
+    "max_completion_tokens": 128000
+   }
+  },
+  {
+   "architecture": {
+    "input_modalities": [
+     "file",
+     "image",
+     "text"
+    ],
+    "instruct_type": null,
+    "modality": "text+image+file->text",
+    "output_modalities": [
+     "text"
+    ],
+    "tokenizer": "GPT"
+   },
+   "benchmarks": {
+    "artificial_analysis": {
+     "agentic_index": null,
+     "coding_index": null,
+     "intelligence_index": 51.3
+    },
+    "design_arena": []
+   },
+   "canonical_slug": "openai/gpt-6.1-terra-20261026",
+   "context_length": 1050000,
+   "created": 1793038409,
+   "default_parameters": {},
+   "description": "GPT-6.1 Terra is the mid-tier model in OpenAI's GPT-6.1 series, priced below GPT-6.1 Sol. It is suited for everyday agentic, coding, and writing work, is particularly strong at understanding screenshots...",
+   "endpoints": [
+    "/api/v1/chat/completions",
+    "/api/v1/completions",
+    "/api/v1/messages",
+    "/api/v1/responses"
+   ],
+   "expiration_date": null,
+   "hugging_face_id": null,
+   "id": "openai/gpt-6.1-terra",
+   "knowledge_cutoff": null,
+   "links": {
+    "details": "/api/v1/models/openai/gpt-6.1-terra-20261026/endpoints"
+   },
+   "name": "OpenAI: GPT-6.1 Terra",
+   "per_request_limits": null,
+   "pricing": {
+    "completion": "0.000005",
+    "input_cache_read": "0.00000005",
+    "input_cache_write": "0.00000125",
+    "overrides": [
+     {
+      "completion": "0.0000075",
+      "input_cache_read": "0.0000001",
+      "input_cache_write": "0.0000025",
+      "min_prompt_tokens": 272000,
+      "prompt": "0.000002"
+     }
+    ],
+    "prompt": "0.000001",
+    "web_search": "0.01"
+   },
+   "reasoning": {
+    "default_effort": "medium",
+    "default_enabled": true,
+    "mandatory": false,
+    "supported_efforts": [
+     "max",
+     "xhigh",
+     "high",
+     "medium",
+     "low",
+     "none"
+    ]
+   },
+   "supported_parameters": [
+    "include_reasoning",
+    "max_completion_tokens",
+    "max_tokens",
+    "reasoning",
+    "reasoning_effort",
+    "response_format",
+    "seed",
+    "structured_outputs",
+    "tool_choice",
+    "tools",
+    "verbosity"
+   ],
+   "supported_voices": null,
+   "top_provider": {
+    "context_length": 1050000,
+    "is_moderated": true,
+    "max_completion_tokens": 128000
+   }
+  },
+  {
+   "architecture": {
+    "input_modalities": [
+     "file",
+     "image",
+     "text"
+    ],
+    "instruct_type": null,
+    "modality": "text+image+file->text",
+    "output_modalities": [
+     "text"
+    ],
+    "tokenizer": "GPT"
+   },
+   "benchmarks": {
+    "artificial_analysis": {
+     "agentic_index": null,
+     "coding_index": null,
+     "intelligence_index": 51.3
+    },
+    "design_arena": []
+   },
+   "canonical_slug": "openai/gpt-6.1-terra-20261026",
+   "context_length": 1050000,
+   "created": 1793038409,
+   "default_parameters": {},
+   "description": "GPT-6.1 Terra is the mid-tier model in OpenAI's GPT-6.1 series, priced below GPT-6.1 Sol. It is suited for everyday agentic, coding, and writing work, is particularly strong at understanding screenshots...",
+   "endpoints": [
+    "/api/v1/batches"
+   ],
+   "expiration_date": null,
+   "hugging_face_id": null,
+   "id": "openai/gpt-6.1-terra:batch",
+   "knowledge_cutoff": null,
+   "links": {
+    "details": "/api/v1/models/openai/gpt-6.1-terra-20261026/endpoints"
+   },
+   "name": "OpenAI: GPT-6.1 Terra (batch)",
+   "per_request_limits": null,
+   "pricing": {
+    "completion": "0.0000025",
+    "input_cache_read": "0.000000025",
+    "input_cache_write": "0.000000625",
+    "overrides": [
+     {
+      "completion": "0.00000375",
+      "input_cache_read": "0.00000005",
+      "input_cache_write": "0.00000125",
+      "min_prompt_tokens": 272000,
+      "prompt": "0.000001"
+     }
+    ],
+    "prompt": "0.0000005",
+    "web_search": "0.01"
+   },
+   "reasoning": {
+    "default_effort": "medium",
+    "default_enabled": true,
+    "mandatory": false,
+    "supported_efforts": [
+     "max",
+     "xhigh",
+     "high",
+     "medium",
+     "low",
+     "none"
+    ]
+   },
+   "supported_parameters": [
+    "include_reasoning",
+    "max_tokens",
+    "reasoning",
+    "reasoning_effort",
+    "response_format",
+    "seed",
+    "structured_outputs",
+    "tool_choice",
+    "tools",
+    "verbosity"
+   ],
+   "supported_voices": null,
+   "top_provider": {
+    "context_length": 1050000,
+    "is_moderated": true,
+    "max_completion_tokens": 128000
+   }
+  },
+  {
+   "architecture": {
+    "input_modalities": [
+     "text",
+     "image",
+     "video"
+    ],
+    "instruct_type": null,
+    "modality": "text+image+video->text",
+    "output_modalities": [
+     "text"
+    ],
+    "tokenizer": "Other"
+   },
+   "benchmarks": {
+    "artificial_analysis": {
+     "agentic_index": null,
+     "coding_index": null,
+     "intelligence_index": 46.5
+    },
+    "design_arena": [
+     {
+      "arena": "agents",
+      "category": "androidnative",
+      "elo": 1160,
+      "rank": 28,
+      "win_rate": 43.2
+     },
+     {
+      "arena": "agents",
+      "category": "codetovideo",
+      "elo": 1266,
+      "rank": 5,
+      "win_rate": 60.7
+     },
+     {
+      "arena": "agents",
+      "category": "fullstack",
+      "elo": 1333,
+      "rank": 2,
+      "win_rate": 62
+     },
+     {
+      "arena": "agents",
+      "category": "mobileapps",
+      "elo": 1276,
+      "rank": 3,
+      "win_rate": 59.6
+     },
+     {
+      "arena": "agents",
+      "category": "pdf",
+      "elo": 1238,
+      "rank": 9,
+      "win_rate": 58
+     },
+     {
+      "arena": "agents",
+      "category": "python-pptxslides",
+      "elo": 1304,
+      "rank": 2,
+      "win_rate": 71.3
+     },
+     {
+      "arena": "agents",
+      "category": "webapps",
+      "elo": 1301,
+      "rank": 3,
+      "win_rate": 58.9
+     },
+     {
+      "arena": "models",
+      "category": "3d",
+      "elo": 1445,
+      "rank": 2,
+      "win_rate": 71.3
+     },
+     {
+      "arena": "models",
+      "category": "asciiart",
+      "elo": 1295,
+      "rank": 5,
+      "win_rate": 58.5
+     },
+     {
+      "arena": "models",
+      "category": "codecategories",
+      "elo": 1350,
+      "rank": 4,
+      "win_rate": 60.6
+     },
+     {
+      "arena": "models",
+      "category": "dataviz",
+      "elo": 1304,
+      "rank": 13,
+      "win_rate": 56.2
+     },
+     {
+      "arena": "models",
+      "category": "gamedev",
+      "elo": 1406,
+      "rank": 4,
+      "win_rate": 66.3
+     },
+     {
+      "arena": "models",
+      "category": "svg",
+      "elo": 1326,
+      "rank": 2,
+      "win_rate": 61.9
+     },
+     {
+      "arena": "models",
+      "category": "uicomponent",
+      "elo": 1393,
+      "rank": 1,
+      "win_rate": 65.8
+     },
+     {
+      "arena": "models",
+      "category": "website",
+      "elo": 1320,
+      "rank": 5,
+      "win_rate": 57.5
+     }
+    ]
+   },
+   "canonical_slug": "moonshotai/kimi-k3.1-pro-20261023",
+   "context_length": 1048576,
+   "created": 1792778188,
+   "default_parameters": {
+    "top_p": 0.95
+   },
+   "description": "Kimi K3.1 Pro is Moonshot AI's flagship open-weight multimodal reasoning model and a post-trained successor to Kimi K3, with a 1M-token context window. It is built for long-horizon coding, 3D...",
+   "endpoints": [
+    "/api/v1/chat/completions",
+    "/api/v1/completions",
+    "/api/v1/messages",
+    "/api/v1/responses"
+   ],
+   "expiration_date": null,
+   "hugging_face_id": "moonshotai/Kimi-K3.1-Pro",
+   "id": "moonshotai/kimi-k3.1-pro",
+   "knowledge_cutoff": null,
+   "links": {
+    "details": "/api/v1/models/moonshotai/kimi-k3.1-pro-20261023/endpoints"
+   },
+   "name": "MoonshotAI: Kimi K3.1 Pro",
+   "per_request_limits": null,
+   "pricing": {
+    "completion": "0.00001",
+    "input_cache_read": "0.0000002",
+    "prompt": "0.000002"
+   },
+   "reasoning": {
+    "default_effort": "max",
+    "default_enabled": true,
+    "mandatory": false,
+    "supported_efforts": [
+     "max",
+     "high",
+     "low",
+     "none"
+    ]
+   },
+   "supported_parameters": [
+    "frequency_penalty",
+    "include_reasoning",
+    "logit_bias",
+    "logprobs",
+    "max_tokens",
+    "min_p",
+    "presence_penalty",
+    "reasoning",
+    "reasoning_effort",
+    "repetition_penalty",
+    "response_format",
+    "seed",
+    "stop",
+    "structured_outputs",
+    "temperature",
+    "tool_choice",
+    "tools",
+    "top_k",
+    "top_logprobs",
+    "top_p"
+   ],
+   "supported_voices": null,
+   "top_provider": {
+    "context_length": 1048576,
+    "is_moderated": false,
+    "max_completion_tokens": 943718
+   }
+  },
+  {
+   "architecture": {
+    "input_modalities": [
+     "text"
+    ],
+    "instruct_type": null,
+    "modality": "text->text",
+    "output_modalities": [
+     "text"
+    ],
+    "tokenizer": "Other"
+   },
+   "canonical_slug": "recursive/flint-v1.0-20261021",
+   "context_length": 262144,
+   "created": 1792622765,
+   "default_parameters": {},
+   "description": "Flint is an open-weight mixture-of-experts model from Recursive, with about 2.5B active parameters out of 40B total, built by Recursive's autoresearch system Eureka Machine for coding agents. It is suited...",
+   "endpoints": [
+    "/api/v1/chat/completions",
+    "/api/v1/completions",
+    "/api/v1/messages",
+    "/api/v1/responses"
+   ],
+   "expiration_date": null,
+   "hugging_face_id": "RecursiveSI/flint",
+   "id": "recursive/flint-v1.0:free",
+   "knowledge_cutoff": null,
+   "links": {
+    "details": "/api/v1/models/recursive/flint-v1.0-20261021/endpoints"
+   },
+   "name": "Recursive: Flint (free)",
+   "per_request_limits": null,
+   "pricing": {
+    "completion": "0",
+    "prompt": "0"
+   },
+   "reasoning": {
+    "mandatory": true
+   },
+   "supported_parameters": [
+    "include_reasoning",
+    "logprobs",
+    "max_tokens",
+    "reasoning",
+    "response_format",
+    "seed",
+    "stop",
+    "temperature",
+    "tools",
+    "top_logprobs",
+    "top_p"
+   ],
+   "supported_voices": null,
+   "top_provider": {
+    "context_length": 262144,
+    "is_moderated": false,
+    "max_completion_tokens": 235929
+   }
+  },
+  {
+   "architecture": {
+    "input_modalities": [
+     "text",
+     "image",
+     "video"
+    ],
+    "instruct_type": null,
+    "modality": "text+image+video->text",
+    "output_modalities": [
+     "text"
+    ],
+    "tokenizer": "Other"
+   },
+   "benchmarks": {
+    "artificial_analysis": {
+     "agentic_index": null,
+     "coding_index": null,
+     "intelligence_index": 29.1
+    },
+    "design_arena": []
+   },
+   "canonical_slug": "minimax/minimax-m3.1-flash-20261019",
+   "context_length": 1048576,
+   "created": 1792379569,
+   "default_parameters": {},
+   "description": "MiniMax-M3.1-Flash is a multimodal model from MiniMax. Compared with M3, it delivers significant improvements across multiple benchmarks, particularly in complex agentic tasks, coding, and cybersecurity. It is built for complex,...",
+   "endpoints": [
+    "/api/v1/chat/completions",
+    "/api/v1/completions",
+    "/api/v1/messages",
+    "/api/v1/responses"
+   ],
+   "expiration_date": null,
+   "hugging_face_id": "MiniMaxAI/MiniMax-M3.1-Flash",
+   "id": "minimax/minimax-m3.1-flash",
+   "knowledge_cutoff": null,
+   "links": {
+    "details": "/api/v1/models/minimax/minimax-m3.1-flash-20261019/endpoints"
+   },
+   "name": "MiniMax: MiniMax M3.1 Flash",
+   "per_request_limits": null,
+   "pricing": {
+    "completion": "0.0000006",
+    "input_cache_read": "0.000000015",
+    "overrides": [
+     {
+      "completion": "0.0000003",
+      "input_cache_read": "0.0000000075",
+      "prompt": "0.000000075",
+      "utc_end": 100,
+      "utc_start": 1500
+     },
+     {
+      "completion": "0.0000006",
+      "input_cache_read": "0.000000015",
+      "prompt": "0.00000015",
+      "utc_end": 1500,
+      "utc_start": 100
+     }
+    ],
+    "prompt": "0.00000015"
+   },
+   "reasoning": {
+    "default_effort": "max",
+    "mandatory": true,
+    "supported_efforts": [
+     "max",
+     "xhigh",
+     "high",
+     "medium",
+     "low"
+    ]
+   },
+   "supported_parameters": [
+    "frequency_penalty",
+    "include_reasoning",
+    "logit_bias",
+    "logprobs",
+    "max_tokens",
+    "min_p",
+    "presence_penalty",
+    "reasoning",
+    "reasoning_effort",
+    "repetition_penalty",
+    "response_format",
+    "seed",
+    "stop",
+    "structured_outputs",
+    "temperature",
+    "tool_choice",
+    "tools",
+    "top_k",
+    "top_logprobs",
+    "top_p"
+   ],
+   "supported_voices": null,
+   "top_provider": {
+    "context_length": 1048576,
+    "is_moderated": false,
+    "max_completion_tokens": 524288
+   }
+  },
+  {
+   "architecture": {
+    "input_modalities": [
+     "text",
+     "image"
+    ],
+    "instruct_type": null,
+    "modality": "text+image->text",
+    "output_modalities": [
+     "text"
+    ],
+    "tokenizer": "DeepSeek"
+   },
+   "benchmarks": {
+    "artificial_analysis": {
+     "agentic_index": null,
+     "coding_index": null,
+     "intelligence_index": 28.6
+    },
+    "design_arena": [
+     {
+      "arena": "agents",
+      "category": "spreadsheet",
+      "elo": 1304,
+      "rank": 4,
+      "win_rate": 55
+     },
+     {
+      "arena": "models",
+      "category": "3d",
+      "elo": 1354,
+      "rank": 10,
+      "win_rate": 47.3
+     },
+     {
+      "arena": "models",
+      "category": "asciiart",
+      "elo": 1236,
+      "rank": 20,
+      "win_rate": 47.6
+     },
+     {
+      "arena": "models",
+      "category": "codecategories",
+      "elo": 1289,
+      "rank": 18,
+      "win_rate": 48.8
+     },
+     {
+      "arena": "models",
+      "category": "dataviz",
+      "elo": 1263,
+      "rank": 29,
+      "win_rate": 50.3
+     },
+     {
+      "arena": "models",
+      "category": "gamedev",
+      "elo": 1263,
+      "rank": 27,
+      "win_rate": 44.4
+     },
+     {
+      "arena": "models",
+      "category": "svg",
+      "elo": 1254,
+      "rank": 17,
+      "win_rate": 52.6
+     },
+     {
+      "arena": "models",
+      "category": "uicomponent",
+      "elo": 1294,
+      "rank": 18,
+      "win_rate": 49.9
+     },
+     {
+      "arena": "models",
+      "category": "website",
+      "elo": 1295,
+      "rank": 16,
+      "win_rate": 51.9
+     }
+    ]
+   },
+   "canonical_slug": "deepseek/deepseek-v4.1-flash-20261017",
+   "context_length": 1048576,
+   "created": 1792225624,
+   "default_parameters": {},
+   "description": "DeepSeek V4.1 Flash 1017 is the October 17, 2026 snapshot of DeepSeek V4.1 Flash, served by DeepSeek under the `deepseek-flash` API model name. V4.1 Flash is a sparse mixture-of-experts model...",
+   "endpoints": [
+    "/api/v1/chat/completions",
+    "/api/v1/completions",
+    "/api/v1/messages",
+    "/api/v1/responses"
+   ],
+   "expiration_date": null,
+   "hugging_face_id": "deepseek-ai/DeepSeek-V4.1-Flash-1017",
+   "id": "deepseek/deepseek-v4.1-flash-1017",
+   "knowledge_cutoff": null,
+   "links": {
+    "details": "/api/v1/models/deepseek/deepseek-v4.1-flash-20261017/endpoints"
+   },
+   "name": "DeepSeek: DeepSeek V4.1 Flash 1017",
+   "per_request_limits": null,
+   "pricing": {
+    "completion": "0.0000005",
+    "input_cache_read": "0.000000005",
+    "prompt": "0.000000006"
+   },
+   "reasoning": {
+    "default_effort": "high",
+    "default_enabled": true,
+    "mandatory": false,
+    "supported_efforts": [
+     "max",
+     "high",
+     "low",
+     "none"
+    ]
+   },
+   "supported_parameters": [
+    "frequency_penalty",
+    "include_reasoning",
+    "logit_bias",
+    "logprobs",
+    "max_completion_tokens",
+    "max_tokens",
+    "min_p",
+    "parallel_tool_calls",
+    "presence_penalty",
+    "reasoning",
+    "reasoning_effort",
+    "repetition_penalty",
+    "response_format",
+    "seed",
+    "stop",
+    "structured_outputs",
+    "temperature",
+    "tool_choice",
+    "tools",
+    "top_k",
+    "top_logprobs",
+    "top_p"
+   ],
+   "supported_voices": null,
+   "top_provider": {
+    "context_length": 1048576,
+    "is_moderated": false,
+    "max_completion_tokens": 943718
+   }
+  },
+  {
+   "architecture": {
+    "input_modalities": [
+     "text",
+     "image"
+    ],
+    "instruct_type": null,
+    "modality": "text+image->text",
+    "output_modalities": [
+     "text"
+    ],
+    "tokenizer": "DeepSeek"
+   },
+   "benchmarks": {
+    "artificial_analysis": {
+     "agentic_index": null,
+     "coding_index": null,
+     "intelligence_index": 28.6
+    },
+    "design_arena": [
+     {
+      "arena": "agents",
+      "category": "spreadsheet",
+      "elo": 1304,
+      "rank": 4,
+      "win_rate": 55
+     },
+     {
+      "arena": "models",
+      "category": "3d",
+      "elo": 1354,
+      "rank": 10,
+      "win_rate": 47.3
+     },
+     {
+      "arena": "models",
+      "category": "asciiart",
+      "elo": 1236,
+      "rank": 20,
+      "win_rate": 47.6
+     },
+     {
+      "arena": "models",
+      "category": "codecategories",
+      "elo": 1289,
+      "rank": 18,
+      "win_rate": 48.8
+     },
+     {
+      "arena": "models",
+      "category": "dataviz",
+      "elo": 1263,
+      "rank": 29,
+      "win_rate": 50.3
+     },
+     {
+      "arena": "models",
+      "category": "gamedev",
+      "elo": 1263,
+      "rank": 27,
+      "win_rate": 44.4
+     },
+     {
+      "arena": "models",
+      "category": "svg",
+      "elo": 1254,
+      "rank": 17,
+      "win_rate": 52.6
+     },
+     {
+      "arena": "models",
+      "category": "uicomponent",
+      "elo": 1294,
+      "rank": 18,
+      "win_rate": 49.9
+     },
+     {
+      "arena": "models",
+      "category": "website",
+      "elo": 1295,
+      "rank": 16,
+      "win_rate": 51.9
+     }
+    ]
+   },
+   "canonical_slug": "deepseek/deepseek-v4.1-flash-20261017",
+   "context_length": 1048576,
+   "created": 1792225624,
+   "default_parameters": {},
+   "description": "DeepSeek V4.1 Flash 1017 is the October 17, 2026 snapshot of DeepSeek V4.1 Flash, served by DeepSeek under the `deepseek-flash` API model name. V4.1 Flash is a sparse mixture-of-experts model...",
+   "endpoints": [
+    "/api/v1/batches"
+   ],
+   "expiration_date": null,
+   "hugging_face_id": "deepseek-ai/DeepSeek-V4.1-Flash-1017",
+   "id": "deepseek/deepseek-v4.1-flash-1017:batch",
+   "knowledge_cutoff": null,
+   "links": {
+    "details": "/api/v1/models/deepseek/deepseek-v4.1-flash-20261017/endpoints"
+   },
+   "name": "DeepSeek: DeepSeek V4.1 Flash 1017 (batch)",
+   "per_request_limits": null,
+   "pricing": {
+    "completion": "0.0000002",
+    "input_cache_read": "0.000000002",
+    "prompt": "0.000000011"
+   },
+   "reasoning": {
+    "default_effort": "high",
+    "default_enabled": true,
+    "mandatory": false,
+    "supported_efforts": [
+     "max",
+     "high",
+     "low",
+     "none"
+    ]
+   },
+   "supported_parameters": [
+    "frequency_penalty",
+    "include_reasoning",
+    "logit_bias",
+    "max_tokens",
+    "min_p",
+    "presence_penalty",
+    "reasoning",
+    "reasoning_effort",
+    "repetition_penalty",
+    "seed",
+    "stop",
+    "structured_outputs",
+    "temperature",
+    "tool_choice",
+    "tools",
+    "top_k",
+    "top_p"
+   ],
+   "supported_voices": null,
+   "top_provider": {
+    "context_length": 1048576,
+    "is_moderated": false,
+    "max_completion_tokens": 943718
+   }
+  },
+  {
+   "architecture": {
+    "input_modalities": [
+     "text",
+     "image",
+     "video"
+    ],
+    "instruct_type": null,
+    "modality": "text+image+video->text",
+    "output_modalities": [
+     "text"
+    ],
+    "tokenizer": "Other"
+   },
+   "canonical_slug": "elorian/glimpse-20261016",
+   "context_length": 262144,
+   "created": 1792206629,
+   "default_parameters": {},
+   "description": "Glimpse is a multimodal visual reasoning model from Elorian, built for visual understanding and complex visual reasoning in the physical world. It reasons directly over images and video rather than...",
+   "endpoints": [
+    "/api/v1/chat/completions",
+    "/api/v1/completions",
+    "/api/v1/messages",
+    "/api/v1/responses"
+   ],
+   "expiration_date": null,
+   "hugging_face_id": null,
+   "id": "elorian/glimpse",
+   "knowledge_cutoff": null,
+   "links": {
+    "details": "/api/v1/models/elorian/glimpse-20261016/endpoints"
+   },
+   "name": "Elorian: Glimpse",
+   "per_request_limits": null,
+   "pricing": {
+    "completion": "0.000003",
+    "input_cache_read": "0.00000006",
+    "prompt": "0.0000006"
+   },
+   "reasoning": {
+    "mandatory": false
+   },
+   "supported_parameters": [
+    "frequency_penalty",
+    "include_reasoning",
+    "logit_bias",
+    "logprobs",
+    "max_tokens",
+    "min_p",
+    "presence_penalty",
+    "reasoning",
+    "repetition_penalty",
+    "response_format",
+    "stop",
+    "structured_outputs",
+    "temperature",
+    "tool_choice",
+    "tools",
+    "top_k",
+    "top_logprobs",
+    "top_p"
+   ],
+   "supported_voices": null,
+   "top_provider": {
+    "context_length": 262144,
+    "is_moderated": false,
+    "max_completion_tokens": 256000
+   }
+  },
+  {
+   "architecture": {
+    "input_modalities": [
+     "text"
+    ],
+    "instruct_type": null,
+    "modality": "text->text",
+    "output_modalities": [
+     "text"
+    ],
+    "tokenizer": "Other"
+   },
+   "canonical_slug": "xingchen-agi/xing4.0-29b-a4b-20261015",
+   "context_length": 262144,
+   "created": 1792177496,
+   "default_parameters": {
+    "repetition_penalty": 1.05,
+    "temperature": 1,
+    "top_p": 0.95
+   },
+   "description": "Xing4.0-29B-A4B is an open-weight mixture-of-experts language model from China Telecom's AI team (TeleAI) and the successor to the TeleChat series. It has 29B total parameters with 4B active per token...",
+   "endpoints": [
+    "/api/v1/chat/completions",
+    "/api/v1/completions",
+    "/api/v1/messages",
+    "/api/v1/responses"
+   ],
+   "expiration_date": null,
+   "hugging_face_id": "XingChen-AGI/Xing4.0-29B-A4B",
+   "id": "xingchen-agi/xing4.0-29b-a4b:free",
+   "knowledge_cutoff": null,
+   "links": {
+    "details": "/api/v1/models/xingchen-agi/xing4.0-29b-a4b-20261015/endpoints"
+   },
+   "name": "XingChen: Xing4.0 29B A4B (free)",
+   "per_request_limits": null,
+   "pricing": {
+    "completion": "0",
+    "prompt": "0"
+   },
+   "reasoning": {
+    "default_enabled": true,
+    "mandatory": false
+   },
+   "supported_parameters": [
+    "frequency_penalty",
+    "include_reasoning",
+    "max_tokens",
+    "min_p",
+    "presence_penalty",
+    "reasoning",
+    "repetition_penalty",
+    "response_format",
+    "seed",
+    "stop",
+    "structured_outputs",
+    "temperature",
+    "tool_choice",
+    "tools",
+    "top_k",
+    "top_p"
+   ],
+   "supported_voices": null,
+   "top_provider": {
+    "context_length": 262144,
+    "is_moderated": false,
+    "max_completion_tokens": 235929
+   }
+  },
+  {
+   "architecture": {
+    "input_modalities": [
+     "text"
+    ],
+    "instruct_type": null,
+    "modality": "text->text",
+    "output_modalities": [
+     "text"
+    ],
+    "tokenizer": "Other"
+   },
+   "benchmarks": {
+    "artificial_analysis": {
+     "agentic_index": null,
+     "coding_index": null,
+     "intelligence_index": 17.7
+    },
+    "design_arena": [
+     {
+      "arena": "models",
+      "category": "3d",
+      "elo": 1137,
+      "rank": 75,
+      "win_rate": 34.2
+     },
+     {
+      "arena": "models",
+      "category": "codecategories",
+      "elo": 1231,
+      "rank": 50,
+      "win_rate": 44.7
+     },
+     {
+      "arena": "models",
+      "category": "gamedev",
+      "elo": 1200,
+      "rank": 57,
+      "win_rate": 41.3
+     },
+     {
+      "arena": "models",
+      "category": "uicomponent",
+      "elo": 1272,
+      "rank": 32,
+      "win_rate": 50.4
+     },
+     {
+      "arena": "models",
+      "category": "website",
+      "elo": 1242,
+      "rank": 49,
+      "win_rate": 46.4
+     }
+    ]
+   },
+   "canonical_slug": "reflection/beam-1.0-501b-a23b-20261016",
+   "context_length": 1048576,
+   "created": 1792160499,
+   "default_parameters": {},
+   "description": "Beam 1.0 is Reflection's open-weight reasoning model for coding and long-horizon agentic workflows. It uses a sparse mixture-of-experts architecture with 501B total and 23B active parameters per token, and a...",
+   "endpoints": [
+    "/api/v1/chat/completions",
+    "/api/v1/completions",
+    "/api/v1/messages",
+    "/api/v1/responses"
+   ],
+   "expiration_date": null,
+   "hugging_face_id": "reflection/Beam-1.0-501B-A23B",
+   "id": "reflection/beam-1.0-501b-a23b",
+   "knowledge_cutoff": "2026-06-30",
+   "links": {
+    "details": "/api/v1/models/reflection/beam-1.0-501b-a23b-20261016/endpoints"
+   },
+   "name": "Reflection: Beam 1.0 501B A23B",
+   "per_request_limits": null,
+   "pricing": {
+    "completion": "0.000001",
+    "input_cache_read": "0.00000004",
+    "prompt": "0.0000003"
+   },
+   "reasoning": {
+    "default_effort": "max",
+    "mandatory": true,
+    "supported_efforts": [
+     "max",
+     "xhigh",
+     "high",
+     "medium",
+     "low"
+    ]
+   },
+   "supported_parameters": [
+    "frequency_penalty",
+    "include_reasoning",
+    "logit_bias",
+    "logprobs",
+    "max_tokens",
+    "min_p",
+    "presence_penalty",
+    "reasoning",
+    "reasoning_effort",
+    "repetition_penalty",
+    "response_format",
+    "seed",
+    "stop",
+    "structured_outputs",
+    "temperature",
+    "tool_choice",
+    "tools",
+    "top_k",
+    "top_logprobs",
+    "top_p"
+   ],
+   "supported_voices": null,
+   "top_provider": {
+    "context_length": 1048576,
+    "is_moderated": false,
+    "max_completion_tokens": 943718
+   }
+  },
+  {
+   "architecture": {
+    "input_modalities": [
+     "text",
+     "image"
+    ],
+    "instruct_type": null,
+    "modality": "text+image->text",
+    "output_modalities": [
+     "text"
+    ],
+    "tokenizer": "Qwen"
+   },
+   "canonical_slug": "prism-ml/ternary-bonsai-2-9b-20261015",
+   "context_length": 262144,
+   "created": 1792130995,
+   "default_parameters": {
+    "temperature": 1,
+    "top_k": 20,
+    "top_p": 0.95
+   },
+   "description": "Ternary Bonsai 2 9B is PrismML\u2019s compact, open-weight language model for conversational AI, reasoning, and tool use. Built on Qwen3.5, it uses ternary weights packed into 2 bits for efficient...",
+   "endpoints": [
+    "/api/v1/chat/completions",
+    "/api/v1/completions",
+    "/api/v1/messages",
+    "/api/v1/responses"
+   ],
+   "expiration_date": null,
+   "hugging_face_id": "prism-ml/Ternary-Bonsai-2-9B-gguf",
+   "id": "prism-ml/ternary-bonsai-2-9b",
+   "knowledge_cutoff": null,
+   "links": {
+    "details": "/api/v1/models/prism-ml/ternary-bonsai-2-9b-20261015/endpoints"
+   },
+   "name": "PrismML: Ternary Bonsai 2 9B",
+   "per_request_limits": null,
+   "pricing": {
+    "completion": "0.00000013",
+    "input_cache_read": "0.00000004",
+    "prompt": "0.00000008"
+   },
+   "reasoning": {
+    "default_enabled": true,
+    "mandatory": false
+   },
+   "supported_parameters": [
+    "frequency_penalty",
+    "include_reasoning",
+    "logprobs",
+    "max_tokens",
+    "presence_penalty",
+    "reasoning",
+    "repetition_penalty",
+    "response_format",
+    "seed",
+    "stop",
+    "structured_outputs",
+    "temperature",
+    "tool_choice",
+    "tools",
+    "top_k",
+    "top_logprobs",
+    "top_p"
+   ],
+   "supported_voices": null,
+   "top_provider": {
+    "context_length": 262144,
+    "is_moderated": false,
+    "max_completion_tokens": 65536
+   }
+  },
+  {
+   "architecture": {
+    "input_modalities": [
+     "text",
+     "image"
+    ],
+    "instruct_type": null,
+    "modality": "text+image->text",
+    "output_modalities": [
+     "text"
+    ],
+    "tokenizer": "Other"
+   },
+   "canonical_slug": "moondream/moondream3-preview-20261013",
+   "context_length": 32000,
+   "created": 1792102385,
+   "default_parameters": {
+    "temperature": 0.2,
+    "top_p": 0.9
+   },
+   "description": "Moondream 3 Preview is a vision-language model from Moondream with 9B total parameters and 2B active (mixture-of-experts). It handles visual question answering, captioning, OCR, and visual reasoning over images, with...",
+   "endpoints": [
+    "/api/v1/chat/completions",
+    "/api/v1/completions",
+    "/api/v1/messages",
+    "/api/v1/responses"
+   ],
+   "expiration_date": null,
+   "hugging_face_id": "moondream/moondream3-preview",
+   "id": "moondream/moondream3-preview",
+   "knowledge_cutoff": null,
+   "links": {
+    "details": "/api/v1/models/moondream/moondream3-preview-20261013/endpoints"
+   },
+   "name": "Moondream: Moondream 3 Preview",
+   "per_request_limits": null,
+   "pricing": {
+    "completion": "0.0000025",
+    "prompt": "0.0000003"
+   },
+   "reasoning": {
+    "default_enabled": false,
+    "mandatory": false
+   },
+   "supported_parameters": [
+    "include_reasoning",
+    "max_completion_tokens",
+    "max_tokens",
+    "reasoning",
+    "temperature",
+    "top_p"
+   ],
+   "supported_voices": null,
+   "top_provider": {
+    "context_length": 32000,
+    "is_moderated": false,
+    "max_completion_tokens": 4096
+   }
+  },
+  {
+   "architecture": {
+    "input_modalities": [
+     "text",
+     "image"
+    ],
+    "instruct_type": null,
+    "modality": "text+image->text",
+    "output_modalities": [
+     "text"
+    ],
+    "tokenizer": "Other"
+   },
+   "canonical_slug": "moondream/moondream3.1-9b-a2b-20261013",
+   "context_length": 32000,
+   "created": 1792102373,
+   "default_parameters": {
+    "temperature": 0.2,
+    "top_p": 0.9
+   },
+   "description": "Moondream 3.1 is a vision-language model from Moondream, the successor to Moondream 3 Preview, with 9B total parameters and 2B active (mixture-of-experts). It handles visual question answering, captioning, OCR, and...",
+   "endpoints": [
+    "/api/v1/chat/completions",
+    "/api/v1/completions",
+    "/api/v1/messages",
+    "/api/v1/responses"
+   ],
+   "expiration_date": null,
+   "hugging_face_id": "moondream/moondream3.1-9B-A2B",
+   "id": "moondream/moondream3.1-9b-a2b",
+   "knowledge_cutoff": null,
+   "links": {
+    "details": "/api/v1/models/moondream/moondream3.1-9b-a2b-20261013/endpoints"
+   },
+   "name": "Moondream: Moondream 3.1",
+   "per_request_limits": null,
+   "pricing": {
+    "completion": "0.0000025",
+    "prompt": "0.0000003"
+   },
+   "reasoning": {
+    "default_enabled": false,
+    "mandatory": false
+   },
+   "supported_parameters": [
+    "include_reasoning",
+    "max_completion_tokens",
+    "max_tokens",
+    "reasoning",
+    "temperature",
+    "top_p"
+   ],
+   "supported_voices": null,
+   "top_provider": {
+    "context_length": 32000,
+    "is_moderated": false,
+    "max_completion_tokens": 4096
+   }
+  },
+  {
+   "architecture": {
+    "input_modalities": [
+     "text",
+     "image",
+     "video",
+     "file",
+     "audio"
+    ],
+    "instruct_type": null,
+    "modality": "text+image+file+audio+video->text",
+    "output_modalities": [
+     "text"
+    ],
+    "tokenizer": "Other"
+   },
+   "benchmarks": {
+    "artificial_analysis": {
+     "agentic_index": null,
+     "coding_index": null,
+     "intelligence_index": 24.9
+    },
+    "design_arena": [
+     {
+      "arena": "models",
+      "category": "3d",
+      "elo": 1261,
+      "rank": 27,
+      "win_rate": 46.6
+     },
+     {
+      "arena": "models",
+      "category": "codecategories",
+      "elo": 1299,
+      "rank": 15,
+      "win_rate": 51
+     },
+     {
+      "arena": "models",
+      "category": "gamedev",
+      "elo": 1259,
+      "rank": 35,
+      "win_rate": 47.4
+     },
+     {
+      "arena": "models",
+      "category": "uicomponent",
+      "elo": 1315,
+      "rank": 13,
+      "win_rate": 51.8
+     },
+     {
+      "arena": "models",
+      "category": "website",
+      "elo": 1302,
+      "rank": 13,
+      "win_rate": 51.1
+     }
+    ]
+   },
+   "canonical_slug": "meta/muse-spark-open-20261015",
+   "context_length": 1048576,
+   "created": 1792087069,
+   "default_parameters": {},
+   "description": "Muse Spark Open is a coding-optimized open-weight model. Trained specifically for agentic coding workflows, it delivers higher first-attempt accuracy, reliable tool calling, and deep codebase understanding across the repos developers...",
+   "endpoints": [
+    "/api/v1/chat/completions",
+    "/api/v1/completions",
+    "/api/v1/messages",
+    "/api/v1/responses"
+   ],
+   "expiration_date": null,
+   "hugging_face_id": "meta-models/Muse-Spark-Open-816B-A42B",
+   "id": "meta/muse-spark-open",
+   "knowledge_cutoff": null,
+   "links": {
+    "details": "/api/v1/models/meta/muse-spark-open-20261015/endpoints"
+   },
+   "name": "Meta: Muse Spark Open",
+   "per_request_limits": null,
+   "pricing": {
+    "completion": "0.00000425",
+    "input_cache_read": "0.00000015",
+    "prompt": "0.00000125"
+   },
+   "reasoning": {
+    "default_effort": "medium",
+    "mandatory": true,
+    "supported_efforts": [
+     "xhigh",
+     "high",
+     "medium",
+     "low"
+    ]
+   },
+   "supported_parameters": [
+    "frequency_penalty",
+    "include_reasoning",
+    "logit_bias",
+    "logprobs",
+    "max_tokens",
+    "min_p",
+    "presence_penalty",
+    "reasoning",
+    "reasoning_effort",
+    "repetition_penalty",
+    "response_format",
+    "seed",
+    "stop",
+    "structured_outputs",
+    "temperature",
+    "tool_choice",
+    "tools",
+    "top_k",
+    "top_logprobs",
+    "top_p"
+   ],
+   "supported_voices": null,
+   "top_provider": {
+    "context_length": 1048576,
+    "is_moderated": false,
+    "max_completion_tokens": 131072
+   }
+  },
+  {
+   "architecture": {
+    "input_modalities": [
+     "text",
+     "image",
+     "video"
+    ],
+    "instruct_type": null,
+    "modality": "text+image+video->text",
+    "output_modalities": [
+     "text"
+    ],
+    "tokenizer": "Other"
+   },
+   "benchmarks": {
+    "artificial_analysis": {
+     "agentic_index": null,
+     "coding_index": null,
+     "intelligence_index": 13.6
+    },
+    "design_arena": [
+     {
+      "arena": "models",
+      "category": "3d",
+      "elo": 1122,
+      "rank": 83,
+      "win_rate": 30.8
+     },
+     {
+      "arena": "models",
+      "category": "codecategories",
+      "elo": 1151,
+      "rank": 87,
+      "win_rate": 33.4
+     },
+     {
+      "arena": "models",
+      "category": "dataviz",
+      "elo": 1099,
+      "rank": 101,
+      "win_rate": 27.4
+     },
+     {
+      "arena": "models",
+      "category": "gamedev",
+      "elo": 1106,
+      "rank": 96,
+      "win_rate": 29.6
+     },
+     {
+      "arena": "models",
+      "category": "uicomponent",
+      "elo": 1143,
+      "rank": 84,
+      "win_rate": 31.7
+     },
+     {
+      "arena": "models",
+      "category": "website",
+      "elo": 1166,
+      "rank": 85,
+      "win_rate": 35.3
+     }
+    ]
+   },
+   "canonical_slug": "nvidia/nemotron-3.5-super-vl-20261015",
+   "context_length": 1048576,
+   "created": 1792076662,
+   "default_parameters": {},
+   "description": "NVIDIA Nemotron 3.5 Super VL is an open multimodal mixture-of-experts model from NVIDIA, with 12B active parameters out of 120B total. It takes text, images, documents, GUI screenshots, and video...",
+   "endpoints": [
+    "/api/v1/chat/completions",
+    "/api/v1/completions",
+    "/api/v1/messages",
+    "/api/v1/responses"
+   ],
+   "expiration_date": null,
+   "hugging_face_id": "nvidia/NVIDIA-Nemotron-3.5-Super-VL",
+   "id": "nvidia/nemotron-3.5-super-vl",
+   "knowledge_cutoff": null,
+   "links": {
+    "details": "/api/v1/models/nvidia/nemotron-3.5-super-vl-20261015/endpoints"
+   },
+   "name": "NVIDIA: Nemotron 3.5 Super VL",
+   "per_request_limits": null,
+   "pricing": {
+    "completion": "0.00000047",
+    "input_cache_read": "0.00000002",
+    "prompt": "0.00000015"
+   },
+   "reasoning": {
+    "mandatory": false
+   },
+   "supported_parameters": [
+    "frequency_penalty",
+    "include_reasoning",
+    "logit_bias",
+    "logprobs",
+    "max_tokens",
+    "min_p",
+    "presence_penalty",
+    "reasoning",
+    "repetition_penalty",
+    "response_format",
+    "seed",
+    "stop",
+    "structured_outputs",
+    "temperature",
+    "tool_choice",
+    "tools",
+    "top_k",
+    "top_logprobs",
+    "top_p"
+   ],
+   "supported_voices": null,
+   "top_provider": {
+    "context_length": 1048576,
+    "is_moderated": false,
+    "max_completion_tokens": 943718
+   }
+  },
+  {
+   "architecture": {
+    "input_modalities": [
+     "text",
+     "image",
+     "video"
+    ],
+    "instruct_type": null,
+    "modality": "text+image+video->text",
+    "output_modalities": [
+     "text"
+    ],
+    "tokenizer": "Other"
+   },
+   "benchmarks": {
+    "artificial_analysis": {
+     "agentic_index": null,
+     "coding_index": null,
+     "intelligence_index": 13.6
+    },
+    "design_arena": [
+     {
+      "arena": "models",
+      "category": "3d",
+      "elo": 1122,
+      "rank": 83,
+      "win_rate": 30.8
+     },
+     {
+      "arena": "models",
+      "category": "codecategories",
+      "elo": 1151,
+      "rank": 87,
+      "win_rate": 33.4
+     },
+     {
+      "arena": "models",
+      "category": "dataviz",
+      "elo": 1099,
+      "rank": 101,
+      "win_rate": 27.4
+     },
+     {
+      "arena": "models",
+      "category": "gamedev",
+      "elo": 1106,
+      "rank": 96,
+      "win_rate": 29.6
+     },
+     {
+      "arena": "models",
+      "category": "uicomponent",
+      "elo": 1143,
+      "rank": 84,
+      "win_rate": 31.7
+     },
+     {
+      "arena": "models",
+      "category": "website",
+      "elo": 1166,
+      "rank": 85,
+      "win_rate": 35.3
+     }
+    ]
+   },
+   "canonical_slug": "nvidia/nemotron-3.5-super-vl-20261015",
+   "context_length": 1000000,
+   "created": 1792076662,
+   "default_parameters": {},
+   "description": "NVIDIA Nemotron 3.5 Super VL is an open multimodal mixture-of-experts model from NVIDIA, with 12B active parameters out of 120B total. It takes text, images, documents, GUI screenshots, and video...",
+   "endpoints": [
+    "/api/v1/chat/completions",
+    "/api/v1/completions",
+    "/api/v1/messages",
+    "/api/v1/responses"
+   ],
+   "expiration_date": null,
+   "hugging_face_id": "nvidia/NVIDIA-Nemotron-3.5-Super-VL",
+   "id": "nvidia/nemotron-3.5-super-vl:free",
+   "knowledge_cutoff": null,
+   "links": {
+    "details": "/api/v1/models/nvidia/nemotron-3.5-super-vl-20261015/endpoints"
+   },
+   "name": "NVIDIA: Nemotron 3.5 Super VL (free)",
+   "per_request_limits": null,
+   "pricing": {
+    "completion": "0",
+    "prompt": "0"
+   },
+   "reasoning": {
+    "mandatory": false
+   },
+   "supported_parameters": [
+    "include_reasoning",
+    "max_tokens",
+    "reasoning",
+    "response_format",
+    "seed",
+    "structured_outputs",
+    "temperature",
+    "tool_choice",
+    "tools",
+    "top_p"
+   ],
+   "supported_voices": null,
+   "top_provider": {
+    "context_length": 1000000,
+    "is_moderated": false,
+    "max_completion_tokens": 131072
+   }
+  },
+  {
+   "architecture": {
+    "input_modalities": [
+     "text",
+     "image"
+    ],
+    "instruct_type": null,
+    "modality": "text+image->text",
+    "output_modalities": [
+     "text"
+    ],
+    "tokenizer": "Other"
+   },
+   "canonical_slug": "unbiased/pareto-26.10-20261015",
+   "context_length": 1048576,
+   "created": 1792073620,
+   "default_parameters": {},
+   "description": "Pareto is a multimodal composite model built for research, coding, and agentic workflows, while delivering frontier-level performance across a broad range of general-purpose tasks.",
+   "endpoints": [
+    "/api/v1/chat/completions",
+    "/api/v1/completions",
+    "/api/v1/messages",
+    "/api/v1/responses"
+   ],
+   "expiration_date": null,
+   "hugging_face_id": null,
+   "id": "unbiased/pareto-26.10",
+   "knowledge_cutoff": null,
+   "links": {
+    "details": "/api/v1/models/unbiased/pareto-26.10-20261015/endpoints"
+   },
+   "name": "Pareto 26.10",
+   "per_request_limits": null,
+   "pricing": {
+    "completion": "0.0000032",
+    "input_cache_read": "0.00000003",
+    "prompt": "0.0000008"
+   },
+   "supported_parameters": [
+    "max_tokens",
+    "temperature",
+    "tool_choice",
+    "tools",
+    "top_p"
+   ],
+   "supported_voices": null,
+   "top_provider": {
+    "context_length": 1048576,
+    "is_moderated": false,
+    "max_completion_tokens": 131072
+   }
+  },
+  {
+   "alias_target": {
+    "name": "Pareto 26.10",
+    "slug": "unbiased/pareto-26.10"
+   },
+   "architecture": {
+    "input_modalities": [
+     "text",
+     "image"
+    ],
+    "instruct_type": null,
+    "modality": "text+image->text",
+    "output_modalities": [
+     "text"
+    ],
+    "tokenizer": "Router"
+   },
+   "canonical_slug": "~unbiased/pareto-latest",
+   "context_length": 1048576,
+   "created": 1791933050,
+   "default_parameters": {},
+   "description": "This model always redirects to the latest model in the Pareto family.",
+   "endpoints": [
+    "/api/v1/chat/completions",
+    "/api/v1/completions",
+    "/api/v1/messages",
+    "/api/v1/responses"
+   ],
+   "expiration_date": null,
+   "hugging_face_id": null,
+   "id": "~unbiased/pareto-latest",
+   "knowledge_cutoff": null,
+   "links": {
+    "details": "/api/v1/models/~unbiased/pareto-latest/endpoints"
+   },
+   "name": "Pareto Latest",
+   "per_request_limits": null,
+   "pricing": {
+    "completion": "0.0000032",
+    "input_cache_read": "0.00000003",
+    "prompt": "0.0000008"
+   },
+   "supported_parameters": [
+    "max_tokens",
+    "temperature",
+    "tool_choice",
+    "tools",
+    "top_p"
+   ],
+   "supported_voices": null,
+   "top_provider": {
+    "context_length": 1048576,
+    "is_moderated": false,
+    "max_completion_tokens": 131072
+   }
+  },
+  {
+   "architecture": {
+    "input_modalities": [
+     "text",
+     "image"
+    ],
+    "instruct_type": null,
+    "modality": "text+image->text",
+    "output_modalities": [
+     "text"
+    ],
+    "tokenizer": "Other"
+   },
+   "canonical_slug": "unbiased/pareto-26.9-20260917",
+   "context_length": 262144,
+   "created": 1791930537,
+   "default_parameters": {},
+   "description": "Pareto is a multimodal composite model built for research, coding, and agentic workflows, while delivering frontier-level performance across a broad range of general-purpose tasks.",
+   "endpoints": [
+    "/api/v1/chat/completions",
+    "/api/v1/completions",
+    "/api/v1/messages",
+    "/api/v1/responses"
+   ],
+   "expiration_date": null,
+   "hugging_face_id": null,
+   "id": "unbiased/pareto-26.9",
+   "knowledge_cutoff": null,
+   "links": {
+    "details": "/api/v1/models/unbiased/pareto-26.9-20260917/endpoints"
+   },
+   "name": "Pareto 26.9",
+   "per_request_limits": null,
+   "pricing": {
+    "completion": "0.0000075",
+    "input_cache_read": "0.00000025",
+    "prompt": "0.0000025"
+   },
+   "supported_parameters": [
+    "max_tokens",
+    "response_format",
+    "temperature",
+    "tool_choice",
+    "tools",
+    "top_p"
+   ],
+   "supported_voices": null,
+   "top_provider": {
+    "context_length": 262144,
+    "is_moderated": false,
+    "max_completion_tokens": 131072
+   }
+  },
+  {
+   "architecture": {
+    "input_modalities": [
+     "text"
+    ],
+    "instruct_type": null,
+    "modality": "text->text",
+    "output_modalities": [
+     "text"
+    ],
+    "tokenizer": "Other"
+   },
+   "canonical_slug": "liquid/lfm-2.5-24b-a2b-20261012",
+   "context_length": 128000,
+   "created": 1791912025,
+   "default_parameters": {
+    "repetition_penalty": 1.05,
+    "temperature": 0.1,
+    "top_k": 50
+   },
+   "description": "LFM2.5-24B-A2B is a mixture-of-experts reasoning model from Liquid AI with 24B total and 2.45B active parameters. It always reasons before answering and is built for agents that call tools. Liquid...",
+   "endpoints": [
+    "/api/v1/chat/completions",
+    "/api/v1/completions",
+    "/api/v1/messages",
+    "/api/v1/responses"
+   ],
+   "expiration_date": null,
+   "hugging_face_id": "LiquidAI/LFM2.5-24B-A2B",
+   "id": "liquid/lfm-2.5-24b-a2b",
+   "knowledge_cutoff": null,
+   "links": {
+    "details": "/api/v1/models/liquid/lfm-2.5-24b-a2b-20261012/endpoints"
+   },
+   "name": "LiquidAI: LFM2.5-24B-A2B",
+   "per_request_limits": null,
+   "pricing": {
+    "completion": "0.0000007",
+    "input_cache_read": "0.000000025",
+    "prompt": "0.00000005"
+   },
+   "reasoning": {
+    "mandatory": true
+   },
+   "supported_parameters": [
+    "frequency_penalty",
+    "include_reasoning",
+    "logprobs",
+    "max_completion_tokens",
+    "max_tokens",
+    "min_p",
+    "presence_penalty",
+    "reasoning",
+    "repetition_penalty",
+    "response_format",
+    "seed",
+    "stop",
+    "structured_outputs",
+    "temperature",
+    "tool_choice",
+    "tools",
+    "top_k",
+    "top_logprobs",
+    "top_p"
+   ],
+   "supported_voices": null,
+   "top_provider": {
+    "context_length": 128000,
+    "is_moderated": false,
+    "max_completion_tokens": 8192
+   }
+  },
+  {
+   "architecture": {
+    "input_modalities": [
+     "audio",
+     "file",
+     "image",
+     "text",
+     "video"
+    ],
+    "instruct_type": null,
+    "modality": "text+image+file+audio+video->text",
+    "output_modalities": [
+     "text"
+    ],
+    "tokenizer": "Gemini"
+   },
+   "benchmarks": {
+    "artificial_analysis": {
+     "agentic_index": null,
+     "coding_index": null,
+     "intelligence_index": 50.4
+    },
+    "design_arena": [
+     {
+      "arena": "agents",
+      "category": "agenticgamedev",
+      "elo": 1263,
+      "rank": 1,
+      "win_rate": 51.1
+     },
+     {
+      "arena": "agents",
+      "category": "blender3d",
+      "elo": 1382,
+      "rank": 1,
+      "win_rate": 66.4
+     },
+     {
+      "arena": "agents",
+      "category": "spreadsheet",
+      "elo": 1209,
+      "rank": 13,
+      "win_rate": 39.9
+     },
+     {
+      "arena": "models",
+      "category": "3d",
+      "elo": 1363,
+      "rank": 9,
+      "win_rate": 50.4
+     },
+     {
+      "arena": "models",
+      "category": "codecategories",
+      "elo": 1325,
+      "rank": 9,
+      "win_rate": 54
+     },
+     {
+      "arena": "models",
+      "category": "dataviz",
+      "elo": 1335,
+      "rank": 8,
+      "win_rate": 61.5
+     },
+     {
+      "arena": "models",
+      "category": "gamedev",
+      "elo": 1363,
+      "rank": 7,
+      "win_rate": 54.2
+     },
+     {
+      "arena": "models",
+      "category": "svg",
+      "elo": 1330,
+      "rank": 1,
+      "win_rate": 61.1
+     },
+     {
+      "arena": "models",
+      "category": "uicomponent",
+      "elo": 1330,
+      "rank": 12,
+      "win_rate": 57.5
+     },
+     {
+      "arena": "models",
+      "category": "website",
+      "elo": 1315,
+      "rank": 7,
+      "win_rate": 55.6
+     }
+    ]
+   },
+   "canonical_slug": "google/gemini-4-argon-20261013",
+   "context_length": 1048576,
+   "created": 1791907477,
+   "default_parameters": {
+    "frequency_penalty": null,
+    "presence_penalty": null,
+    "repetition_penalty": null,
+    "temperature": null,
+    "top_k": null,
+    "top_p": null
+   },
+   "description": "Gemini 4 Argon is Google's flagship reasoning model, built for complex software engineering, deep mathematical and scientific problem solving, and autonomous multi-step agents. Google trained it to keep context across...",
+   "endpoints": [
+    "/api/v1/chat/completions",
+    "/api/v1/completions",
+    "/api/v1/messages",
+    "/api/v1/responses"
+   ],
+   "expiration_date": null,
+   "hugging_face_id": null,
+   "id": "google/gemini-4-argon",
+   "knowledge_cutoff": null,
+   "links": {
+    "details": "/api/v1/models/google/gemini-4-argon-20261013/endpoints"
+   },
+   "name": "Google: Gemini 4 Argon",
+   "per_request_limits": null,
+   "pricing": {
+    "audio": "0.000002",
+    "completion": "0.00001",
+    "image": "0.000002",
+    "input_audio_cache": "0.0000001",
+    "input_cache_read": "0.0000001",
+    "input_cache_write": "0.0000001875",
+    "internal_reasoning": "0.00001",
+    "prompt": "0.000002",
+    "web_search": "0.014"
+   },
+   "reasoning": {
+    "default_effort": "medium",
+    "mandatory": true,
+    "supported_efforts": [
+     "high",
+     "medium",
+     "low"
+    ]
+   },
+   "supported_parameters": [
+    "include_reasoning",
+    "max_tokens",
+    "reasoning",
+    "reasoning_effort",
+    "response_format",
+    "seed",
+    "stop",
+    "structured_outputs",
+    "temperature",
+    "tool_choice",
+    "tools",
+    "top_p"
+   ],
+   "supported_voices": null,
+   "top_provider": {
+    "context_length": 1048576,
+    "is_moderated": false,
+    "max_completion_tokens": 943718
+   }
+  },
+  {
+   "architecture": {
+    "input_modalities": [
+     "audio",
+     "file",
+     "image",
+     "text",
+     "video"
+    ],
+    "instruct_type": null,
+    "modality": "text+image+file+audio+video->text",
+    "output_modalities": [
+     "text"
+    ],
+    "tokenizer": "Gemini"
+   },
+   "benchmarks": {
+    "artificial_analysis": {
+     "agentic_index": null,
+     "coding_index": null,
+     "intelligence_index": 50.4
+    },
+    "design_arena": [
+     {
+      "arena": "agents",
+      "category": "agenticgamedev",
+      "elo": 1263,
+      "rank": 1,
+      "win_rate": 51.1
+     },
+     {
+      "arena": "agents",
+      "category": "blender3d",
+      "elo": 1382,
+      "rank": 1,
+      "win_rate": 66.4
+     },
+     {
+      "arena": "agents",
+      "category": "spreadsheet",
+      "elo": 1209,
+      "rank": 13,
+      "win_rate": 39.9
+     },
+     {
+      "arena": "models",
+      "category": "3d",
+      "elo": 1363,
+      "rank": 9,
+      "win_rate": 50.4
+     },
+     {
+      "arena": "models",
+      "category": "codecategories",
+      "elo": 1325,
+      "rank": 9,
+      "win_rate": 54
+     },
+     {
+      "arena": "models",
+      "category": "dataviz",
+      "elo": 1335,
+      "rank": 8,
+      "win_rate": 61.5
+     },
+     {
+      "arena": "models",
+      "category": "gamedev",
+      "elo": 1363,
+      "rank": 7,
+      "win_rate": 54.2
+     },
+     {
+      "arena": "models",
+      "category": "svg",
+      "elo": 1330,
+      "rank": 1,
+      "win_rate": 61.1
+     },
+     {
+      "arena": "models",
+      "category": "uicomponent",
+      "elo": 1330,
+      "rank": 12,
+      "win_rate": 57.5
+     },
+     {
+      "arena": "models",
+      "category": "website",
+      "elo": 1315,
+      "rank": 7,
+      "win_rate": 55.6
+     }
+    ]
+   },
+   "canonical_slug": "google/gemini-4-argon-20261013",
+   "context_length": 1048576,
+   "created": 1791907477,
+   "default_parameters": {
+    "frequency_penalty": null,
+    "presence_penalty": null,
+    "repetition_penalty": null,
+    "temperature": null,
+    "top_k": null,
+    "top_p": null
+   },
+   "description": "Gemini 4 Argon is Google's flagship reasoning model, built for complex software engineering, deep mathematical and scientific problem solving, and autonomous multi-step agents. Google trained it to keep context across...",
+   "endpoints": [
+    "/api/v1/batches"
+   ],
+   "expiration_date": null,
+   "hugging_face_id": null,
+   "id": "google/gemini-4-argon:batch",
+   "knowledge_cutoff": null,
+   "links": {
+    "details": "/api/v1/models/google/gemini-4-argon-20261013/endpoints"
+   },
+   "name": "Google: Gemini 4 Argon (batch)",
+   "per_request_limits": null,
+   "pricing": {
+    "audio": "0.000001",
+    "completion": "0.000005",
+    "image": "0.000001",
+    "input_audio_cache": "0.00000005",
+    "input_cache_read": "0.00000005",
+    "input_cache_write": "0.0000001875",
+    "internal_reasoning": "0.000005",
+    "prompt": "0.000001",
+    "web_search": "0.014"
+   },
+   "reasoning": {
+    "default_effort": "medium",
+    "mandatory": true,
+    "supported_efforts": [
+     "high",
+     "medium",
+     "low"
+    ]
+   },
+   "supported_parameters": [
+    "include_reasoning",
+    "max_tokens",
+    "reasoning",
+    "reasoning_effort",
+    "response_format",
+    "seed",
+    "stop",
+    "structured_outputs",
+    "temperature",
+    "tool_choice",
+    "tools",
+    "top_p"
+   ],
+   "supported_voices": null,
+   "top_provider": {
+    "context_length": 1048576,
+    "is_moderated": false,
+    "max_completion_tokens": 943718
+   }
+  },
+  {
+   "architecture": {
+    "input_modalities": [
+     "text",
+     "image",
+     "file"
+    ],
+    "instruct_type": null,
+    "modality": "text+image+file->text",
+    "output_modalities": [
+     "text"
+    ],
+    "tokenizer": "Other"
+   },
+   "canonical_slug": "scaledown/summarize-20260928",
+   "context_length": 1000000,
+   "created": 1791893360,
+   "default_parameters": {},
+   "description": "Summarize is an abstractive summarization model from ScaleDown. It condenses long text and documents into a fluent, faithful rewrite rather than lifting sentences from the source, and is suited for...",
+   "endpoints": [
+    "/api/v1/chat/completions",
+    "/api/v1/completions",
+    "/api/v1/messages",
+    "/api/v1/responses"
+   ],
+   "expiration_date": null,
+   "hugging_face_id": null,
+   "id": "scaledown/summarize",
+   "knowledge_cutoff": null,
+   "links": {
+    "details": "/api/v1/models/scaledown/summarize-20260928/endpoints"
+   },
+   "name": "ScaleDown: Summarize",
+   "per_request_limits": null,
+   "pricing": {
+    "completion": "0",
+    "prompt": "0.00000004"
+   },
+   "supported_parameters": [
+    "max_tokens"
+   ],
+   "supported_voices": null,
+   "top_provider": {
+    "context_length": 1000000,
+    "is_moderated": false,
+    "max_completion_tokens": 4000
+   }
+  },
+  {
+   "architecture": {
+    "input_modalities": [
+     "text",
+     "image",
+     "file"
+    ],
+    "instruct_type": null,
+    "modality": "text+image+file->text",
+    "output_modalities": [
+     "text"
+    ],
+    "tokenizer": "Other"
+   },
+   "canonical_slug": "scaledown/extract-20260928",
+   "context_length": 1000000,
+   "created": 1791893351,
+   "default_parameters": {},
+   "description": "Extract is a description-driven entity extraction model from ScaleDown. Instead of a fixed set of entity types, callers describe the fields they want in plain English through `provider.options.scaledown.entities`, and the...",
+   "endpoints": [
+    "/api/v1/chat/completions",
+    "/api/v1/completions",
+    "/api/v1/messages",
+    "/api/v1/responses",
+    "/api/alpha/extractions"
+   ],
+   "expiration_date": null,
+   "hugging_face_id": null,
+   "id": "scaledown/extract",
+   "knowledge_cutoff": null,
+   "links": {
+    "details": "/api/v1/models/scaledown/extract-20260928/endpoints"
+   },
+   "name": "ScaleDown: Extract",
+   "per_request_limits": null,
+   "pricing": {
+    "completion": "0",
+    "prompt": "0.00000004"
+   },
+   "supported_parameters": [
+    "max_tokens"
+   ],
+   "supported_voices": null,
+   "top_provider": {
+    "context_length": 1000000,
+    "is_moderated": false,
+    "max_completion_tokens": 900000
+   }
+  },
+  {
+   "architecture": {
+    "input_modalities": [
+     "text",
+     "image",
+     "video",
+     "file",
+     "audio"
+    ],
+    "instruct_type": null,
+    "modality": "text+image+file+audio+video->text",
+    "output_modalities": [
+     "text"
+    ],
+    "tokenizer": "Other"
+   },
+   "benchmarks": {
+    "artificial_analysis": {
+     "agentic_index": null,
+     "coding_index": null,
+     "intelligence_index": 43.6
+    },
+    "design_arena": [
+     {
+      "arena": "agents",
+      "category": "blender3d",
+      "elo": 1174,
+      "rank": 7,
+      "win_rate": 37.8
+     },
+     {
+      "arena": "agents",
+      "category": "htmlslides",
+      "elo": 1133,
+      "rank": 7,
+      "win_rate": 13.9
+     },
+     {
+      "arena": "agents",
+      "category": "pdf",
+      "elo": 1234,
+      "rank": 10,
+      "win_rate": 57.1
+     },
+     {
+      "arena": "agents",
+      "category": "python-pptxslides",
+      "elo": 1096,
+      "rank": 26,
+      "win_rate": 14.2
+     },
+     {
+      "arena": "agents",
+      "category": "spreadsheet",
+      "elo": 1291,
+      "rank": 6,
+      "win_rate": 52.1
+     },
+     {
+      "arena": "models",
+      "category": "3d",
+      "elo": 1438,
+      "rank": 3,
+      "win_rate": 60.7
+     },
+     {
+      "arena": "models",
+      "category": "codecategories",
+      "elo": 1384,
+      "rank": 1,
+      "win_rate": 62
+     },
+     {
+      "arena": "models",
+      "category": "dataviz",
+      "elo": 1305,
+      "rank": 12,
+      "win_rate": 56.7
+     },
+     {
+      "arena": "models",
+      "category": "gamedev",
+      "elo": 1409,
+      "rank": 3,
+      "win_rate": 61.4
+     },
+     {
+      "arena": "models",
+      "category": "uicomponent",
+      "elo": 1379,
+      "rank": 3,
+      "win_rate": 63.6
+     },
+     {
+      "arena": "models",
+      "category": "website",
+      "elo": 1368,
+      "rank": 1,
+      "win_rate": 62.7
+     }
+    ]
+   },
+   "canonical_slug": "meta/muse-wonder-20261012",
+   "context_length": 1048576,
+   "created": 1791807945,
+   "default_parameters": {},
+   "description": "Muse Wonder is a frontier reasoning model from Meta, designed for complex personal and professional agentic tasks. It accepts text, images, video, audio, and PDF documents and returns text, with...",
+   "endpoints": [
+    "/api/v1/chat/completions",
+    "/api/v1/completions",
+    "/api/v1/messages",
+    "/api/v1/responses"
+   ],
+   "expiration_date": null,
+   "hugging_face_id": null,
+   "id": "meta/muse-wonder",
+   "knowledge_cutoff": null,
+   "links": {
+    "details": "/api/v1/models/meta/muse-wonder-20261012/endpoints"
+   },
+   "name": "Meta: Muse Wonder",
+   "per_request_limits": null,
+   "pricing": {
+    "completion": "0.00002",
+    "input_cache_read": "0.0000002",
+    "prompt": "0.000004",
+    "web_search": "0.0025"
+   },
+   "reasoning": {
+    "default_effort": "medium",
+    "mandatory": true,
+    "supported_efforts": [
+     "max",
+     "xhigh",
+     "high",
+     "medium",
+     "low",
+     "minimal"
+    ]
+   },
+   "supported_parameters": [
+    "include_reasoning",
+    "max_tokens",
+    "reasoning",
+    "reasoning_effort",
+    "repetition_penalty",
+    "response_format",
+    "structured_outputs",
+    "temperature",
+    "tool_choice",
+    "tools",
+    "top_k",
+    "top_p"
+   ],
+   "supported_voices": null,
+   "top_provider": {
+    "context_length": 1048576,
+    "is_moderated": true,
+    "max_completion_tokens": 943718
+   }
+  },
+  {
+   "architecture": {
+    "input_modalities": [
+     "text",
+     "image",
+     "video"
+    ],
+    "instruct_type": null,
+    "modality": "text+image+video->text",
+    "output_modalities": [
+     "text"
+    ],
+    "tokenizer": "Other"
+   },
+   "benchmarks": {
+    "artificial_analysis": {
+     "agentic_index": null,
+     "coding_index": null,
+     "intelligence_index": 28.5
+    },
+    "design_arena": []
+   },
+   "canonical_slug": "stepfun/step-5-preview-20261008",
+   "context_length": 1000000,
+   "created": 1791462849,
+   "default_parameters": {
+    "frequency_penalty": null,
+    "presence_penalty": null,
+    "repetition_penalty": null,
+    "temperature": null,
+    "top_k": null,
+    "top_p": null
+   },
+   "description": "Step 5 Preview is StepFun's flagship model for agentic work, built on a sparse Mixture-of-Experts architecture (27B active / 600B total parameters). It performs strongly in software engineering and professional...",
+   "endpoints": [
+    "/api/v1/chat/completions",
+    "/api/v1/completions",
+    "/api/v1/messages",
+    "/api/v1/responses"
+   ],
+   "expiration_date": null,
+   "hugging_face_id": "stepfun-ai/Step-5-Preview",
+   "id": "stepfun/step-5-preview",
+   "knowledge_cutoff": null,
+   "links": {
+    "details": "/api/v1/models/stepfun/step-5-preview-20261008/endpoints"
+   },
+   "name": "StepFun: Step 5 Preview",
+   "per_request_limits": null,
+   "pricing": {
+    "completion": "0.0000027",
+    "input_cache_read": "0.0000001",
+    "prompt": "0.000001"
+   },
+   "reasoning": {
+    "default_effort": "medium",
+    "mandatory": true,
+    "supported_efforts": [
+     "high",
+     "medium",
+     "low"
+    ]
+   },
+   "supported_parameters": [
+    "frequency_penalty",
+    "include_reasoning",
+    "logprobs",
+    "max_tokens",
+    "min_p",
+    "presence_penalty",
+    "reasoning",
+    "reasoning_effort",
+    "repetition_penalty",
+    "response_format",
+    "seed",
+    "stop",
+    "structured_outputs",
+    "temperature",
+    "tool_choice",
+    "tools",
+    "top_k",
+    "top_logprobs",
+    "top_p"
+   ],
+   "supported_voices": null,
+   "top_provider": {
+    "context_length": 1000000,
+    "is_moderated": false,
+    "max_completion_tokens": 64000
+   }
+  },
+  {
+   "architecture": {
+    "input_modalities": [
+     "text",
+     "image",
+     "file"
+    ],
+    "instruct_type": null,
+    "modality": "text+image+file->text",
+    "output_modalities": [
+     "text"
+    ],
+    "tokenizer": "Claude"
+   },
+   "benchmarks": {
+    "artificial_analysis": {
+     "agentic_index": null,
+     "coding_index": null,
+     "intelligence_index": 36.5
+    },
+    "design_arena": [
+     {
+      "arena": "models",
+      "category": "3d",
+      "elo": 1333,
+      "rank": 12,
+      "win_rate": 56.3
+     },
+     {
+      "arena": "models",
+      "category": "asciiart",
+      "elo": 1213,
+      "rank": 22,
+      "win_rate": 50.9
+     },
+     {
+      "arena": "models",
+      "category": "codecategories",
+      "elo": 1278,
+      "rank": 24,
+      "win_rate": 50.3
+     },
+     {
+      "arena": "models",
+      "category": "dataviz",
+      "elo": 1282,
+      "rank": 18,
+      "win_rate": 51.1
+     },
+     {
+      "arena": "models",
+      "category": "gamedev",
+      "elo": 1316,
+      "rank": 12,
+      "win_rate": 52.8
+     },
+     {
+      "arena": "models",
+      "category": "svg",
+      "elo": 1200,
+      "rank": 30,
+      "win_rate": 43.8
+     },
+     {
+      "arena": "models",
+      "category": "uicomponent",
+      "elo": 1275,
+      "rank": 27,
+      "win_rate": 50.9
+     },
+     {
+      "arena": "models",
+      "category": "website",
+      "elo": 1257,
+      "rank": 37,
+      "win_rate": 48.4
+     }
+    ]
+   },
+   "canonical_slug": "anthropic/claude-haiku-5.5-20261007",
+   "context_length": 1000000,
+   "created": 1791397883,
+   "default_parameters": {},
+   "description": "Claude Haiku 5.5 is Anthropic's small, fast model for high-volume, cost-sensitive work such as summarization, subagents, and browser use. It succeeds Claude Haiku 4.5 with stronger coding, computer use, and...",
+   "endpoints": [
+    "/api/v1/chat/completions",
+    "/api/v1/completions",
+    "/api/v1/messages",
+    "/api/v1/responses"
+   ],
+   "expiration_date": null,
+   "hugging_face_id": null,
+   "id": "anthropic/claude-haiku-5.5",
+   "knowledge_cutoff": null,
+   "links": {
+    "details": "/api/v1/models/anthropic/claude-haiku-5.5-20261007/endpoints"
+   },
+   "name": "Anthropic: Claude Haiku 5.5",
+   "per_request_limits": null,
+   "pricing": {
+    "completion": "0.0000005",
+    "input_cache_read": "0.00000001",
+    "input_cache_write": "0.000000125",
+    "input_cache_write_1h": "0.0000002",
+    "overrides": [
+     {
+      "completion": "0.0000025",
+      "input_cache_read": "0.00000005",
+      "input_cache_write": "0.000000625",
+      "input_cache_write_1h": "0.000001",
+      "min_prompt_tokens": 100000,
+      "prompt": "0.0000005"
+     }
+    ],
+    "prompt": "0.0000001",
+    "web_search": "0.01"
+   },
+   "reasoning": {
+    "default_effort": "medium",
+    "mandatory": false,
+    "supported_efforts": [
+     "max",
+     "xhigh",
+     "high",
+     "medium",
+     "low",
+     "none"
+    ]
+   },
+   "supported_parameters": [
+    "include_reasoning",
+    "max_completion_tokens",
+    "max_tokens",
+    "reasoning",
+    "reasoning_effort",
+    "response_format",
+    "stop",
+    "structured_outputs",
+    "tool_choice",
+    "tools",
+    "verbosity"
+   ],
+   "supported_voices": null,
+   "top_provider": {
+    "context_length": 1000000,
+    "is_moderated": true,
+    "max_completion_tokens": 128000
+   }
+  },
+  {
+   "architecture": {
+    "input_modalities": [
+     "text",
+     "image",
+     "file"
+    ],
+    "instruct_type": null,
+    "modality": "text+image+file->text",
+    "output_modalities": [
+     "text"
+    ],
+    "tokenizer": "Claude"
+   },
+   "benchmarks": {
+    "artificial_analysis": {
+     "agentic_index": null,
+     "coding_index": null,
+     "intelligence_index": 36.5
+    },
+    "design_arena": [
+     {
+      "arena": "models",
+      "category": "3d",
+      "elo": 1333,
+      "rank": 12,
+      "win_rate": 56.3
+     },
+     {
+      "arena": "models",
+      "category": "asciiart",
+      "elo": 1213,
+      "rank": 22,
+      "win_rate": 50.9
+     },
+     {
+      "arena": "models",
+      "category": "codecategories",
+      "elo": 1278,
+      "rank": 24,
+      "win_rate": 50.3
+     },
+     {
+      "arena": "models",
+      "category": "dataviz",
+      "elo": 1282,
+      "rank": 18,
+      "win_rate": 51.1
+     },
+     {
+      "arena": "models",
+      "category": "gamedev",
+      "elo": 1316,
+      "rank": 12,
+      "win_rate": 52.8
+     },
+     {
+      "arena": "models",
+      "category": "svg",
+      "elo": 1200,
+      "rank": 30,
+      "win_rate": 43.8
+     },
+     {
+      "arena": "models",
+      "category": "uicomponent",
+      "elo": 1275,
+      "rank": 27,
+      "win_rate": 50.9
+     },
+     {
+      "arena": "models",
+      "category": "website",
+      "elo": 1257,
+      "rank": 37,
+      "win_rate": 48.4
+     }
+    ]
+   },
+   "canonical_slug": "anthropic/claude-haiku-5.5-20261007",
+   "context_length": 1000000,
+   "created": 1791397883,
+   "default_parameters": {},
+   "description": "Claude Haiku 5.5 is Anthropic's small, fast model for high-volume, cost-sensitive work such as summarization, subagents, and browser use. It succeeds Claude Haiku 4.5 with stronger coding, computer use, and...",
+   "endpoints": [
+    "/api/v1/batches"
+   ],
+   "expiration_date": null,
+   "hugging_face_id": null,
+   "id": "anthropic/claude-haiku-5.5:batch",
+   "knowledge_cutoff": null,
+   "links": {
+    "details": "/api/v1/models/anthropic/claude-haiku-5.5-20261007/endpoints"
+   },
+   "name": "Anthropic: Claude Haiku 5.5 (batch)",
+   "per_request_limits": null,
+   "pricing": {
+    "completion": "0.00000025",
+    "input_cache_read": "0.000000005",
+    "input_cache_write": "0.0000000625",
+    "input_cache_write_1h": "0.0000001",
+    "overrides": [
+     {
+      "completion": "0.00000125",
+      "input_cache_read": "0.000000025",
+      "input_cache_write": "0.0000003125",
+      "input_cache_write_1h": "0.0000005",
+      "min_prompt_tokens": 100000,
+      "prompt": "0.00000025"
+     }
+    ],
+    "prompt": "0.00000005",
+    "web_search": "0.01"
+   },
+   "reasoning": {
+    "default_effort": "medium",
+    "mandatory": false,
+    "supported_efforts": [
+     "max",
+     "xhigh",
+     "high",
+     "medium",
+     "low",
+     "none"
+    ]
+   },
+   "supported_parameters": [
+    "include_reasoning",
+    "max_tokens",
+    "reasoning",
+    "reasoning_effort",
+    "response_format",
+    "stop",
+    "structured_outputs",
+    "tool_choice",
+    "tools",
+    "verbosity"
+   ],
+   "supported_voices": null,
+   "top_provider": {
+    "context_length": 1000000,
+    "is_moderated": true,
+    "max_completion_tokens": 128000
+   }
+  },
+  {
+   "architecture": {
+    "input_modalities": [
+     "image",
+     "text"
+    ],
+    "instruct_type": null,
+    "modality": "text+image->text+image",
+    "output_modalities": [
+     "image",
+     "text"
+    ],
+    "tokenizer": "Gemini"
+   },
+   "canonical_slug": "google/gemini-nano-banana-2.1-20261006",
+   "context_length": 65536,
+   "created": 1791300825,
+   "default_parameters": {},
+   "description": "Nano Banana 2.1 (Gemini Nano Banana 2.1) is Google's image generation and editing model on the Flash tier, succeeding Nano Banana 2 and Nano Banana Pro. It improves product recontextualization,...",
+   "endpoints": [
+    "/api/v1/chat/completions",
+    "/api/v1/completions",
+    "/api/v1/messages",
+    "/api/v1/responses",
+    "/api/v1/images"
+   ],
+   "expiration_date": null,
+   "hugging_face_id": null,
+   "id": "google/gemini-nano-banana-2.1",
+   "knowledge_cutoff": null,
+   "links": {
+    "details": "/api/v1/models/google/gemini-nano-banana-2.1-20261006/endpoints"
+   },
+   "name": "Google: Nano Banana 2.1",
+   "per_request_limits": null,
+   "pricing": {
+    "completion": "0.0000075",
+    "image_output": "0.00003",
+    "prompt": "0.0000015",
+    "web_search": "0.014"
+   },
+   "reasoning": {
+    "default_effort": "minimal",
+    "default_enabled": true,
+    "mandatory": false,
+    "supported_efforts": [
+     "high",
+     "minimal",
+     "none"
+    ]
+   },
+   "supported_parameters": [
+    "include_reasoning",
+    "max_tokens",
+    "reasoning",
+    "reasoning_effort",
+    "response_format",
+    "seed",
+    "structured_outputs",
+    "temperature",
+    "tool_choice",
+    "tools",
+    "top_p"
+   ],
+   "supported_voices": null,
+   "top_provider": {
+    "context_length": 65536,
+    "is_moderated": false,
+    "max_completion_tokens": 58982
+   }
+  },
+  {
+   "architecture": {
+    "input_modalities": [
+     "text",
+     "image"
+    ],
+    "instruct_type": null,
+    "modality": "text+image->text",
+    "output_modalities": [
+     "text"
+    ],
+    "tokenizer": "Mistral"
+   },
+   "benchmarks": {
+    "artificial_analysis": {
+     "agentic_index": null,
+     "coding_index": null,
+     "intelligence_index": 26.1
+    },
+    "design_arena": [
+     {
+      "arena": "models",
+      "category": "3d",
+      "elo": 1244,
+      "rank": 36,
+      "win_rate": 45.2
+     },
+     {
+      "arena": "models",
+      "category": "asciiart",
+      "elo": 1206,
+      "rank": 25,
+      "win_rate": 43.5
+     },
+     {
+      "arena": "models",
+      "category": "codecategories",
+      "elo": 1254,
+      "rank": 41,
+      "win_rate": 46.6
+     },
+     {
+      "arena": "models",
+      "category": "dataviz",
+      "elo": 1271,
+      "rank": 26,
+      "win_rate": 51
+     },
+     {
+      "arena": "models",
+      "category": "gamedev",
+      "elo": 1222,
+      "rank": 46,
+      "win_rate": 42.1
+     },
+     {
+      "arena": "models",
+      "category": "svg",
+      "elo": 1231,
+      "rank": 21,
+      "win_rate": 45.3
+     },
+     {
+      "arena": "models",
+      "category": "uicomponent",
+      "elo": 1269,
+      "rank": 33,
+      "win_rate": 47.6
+     },
+     {
+      "arena": "models",
+      "category": "website",
+      "elo": 1254,
+      "rank": 41,
+      "win_rate": 47.3
+     }
+    ]
+   },
+   "canonical_slug": "mistralai/mistral-large-4-0-20261006",
+   "context_length": 1048576,
+   "created": 1791294122,
+   "default_parameters": {},
+   "description": "Mistral Large 4 is a frontier multimodal (text and image input) model from Mistral AI built for reasoning, coding, and agentic workloads. It offers a 1M-token context window with up...",
+   "endpoints": [
+    "/api/v1/chat/completions",
+    "/api/v1/completions",
+    "/api/v1/messages",
+    "/api/v1/responses"
+   ],
+   "expiration_date": null,
+   "hugging_face_id": "mistralai/Mistral-Large-4-1T-A52B",
+   "id": "mistralai/mistral-large-4-0",
+   "knowledge_cutoff": null,
+   "links": {
+    "details": "/api/v1/models/mistralai/mistral-large-4-0-20261006/endpoints"
+   },
+   "name": "Mistral: Mistral Large 4",
+   "per_request_limits": null,
+   "pricing": {
+    "completion": "0.0000021",
+    "input_cache_read": "0.00000007",
+    "prompt": "0.0000007"
+   },
+   "reasoning": {
+    "default_effort": "high",
+    "default_enabled": true,
+    "mandatory": false,
+    "supported_efforts": [
+     "high",
+     "none"
+    ]
+   },
+   "supported_parameters": [
+    "frequency_penalty",
+    "include_reasoning",
+    "logprobs",
+    "max_tokens",
+    "presence_penalty",
+    "reasoning",
+    "reasoning_effort",
+    "response_format",
+    "seed",
+    "stop",
+    "structured_outputs",
+    "temperature",
+    "tool_choice",
+    "tools",
+    "top_logprobs",
+    "top_p"
+   ],
+   "supported_voices": null,
+   "top_provider": {
+    "context_length": 1048576,
+    "is_moderated": false,
+    "max_completion_tokens": 262144
+   }
+  },
+  {
+   "architecture": {
+    "input_modalities": [
+     "text"
+    ],
+    "instruct_type": null,
+    "modality": "text->text",
+    "output_modalities": [
+     "text"
+    ],
+    "tokenizer": "Other"
+   },
+   "canonical_slug": "inclusionai/ling-3.1-flash-20261002",
+   "context_length": 1000000,
+   "created": 1790950024,
+   "default_parameters": {},
+   "description": "Ling 3.1 Flash is a hybrid reasoning mixture-of-experts model from inclusionAI, with 25B active parameters out of 560B total.",
+   "endpoints": [
+    "/api/v1/chat/completions",
+    "/api/v1/completions",
+    "/api/v1/messages",
+    "/api/v1/responses"
+   ],
+   "expiration_date": null,
+   "hugging_face_id": null,
+   "id": "inclusionai/ling-3.1-flash",
+   "knowledge_cutoff": null,
+   "links": {
+    "details": "/api/v1/models/inclusionai/ling-3.1-flash-20261002/endpoints"
+   },
+   "name": "inclusionAI: Ling 3.1 Flash",
+   "per_request_limits": null,
+   "pricing": {
+    "completion": "0.000000135",
+    "input_cache_read": "0.000000009",
+    "prompt": "0.000000045"
+   },
+   "reasoning": {
+    "default_enabled": true,
+    "mandatory": false
+   },
+   "supported_parameters": [
+    "frequency_penalty",
+    "include_reasoning",
+    "logit_bias",
+    "logprobs",
+    "max_tokens",
+    "min_p",
+    "presence_penalty",
+    "reasoning",
+    "repetition_penalty",
+    "response_format",
+    "seed",
+    "stop",
+    "structured_outputs",
+    "temperature",
+    "tool_choice",
+    "tools",
+    "top_k",
+    "top_logprobs",
+    "top_p"
+   ],
+   "supported_voices": null,
+   "top_provider": {
+    "context_length": 1000000,
+    "is_moderated": false,
+    "max_completion_tokens": 262144
+   }
+  },
+  {
+   "architecture": {
+    "input_modalities": [
+     "file",
+     "image",
+     "text"
+    ],
+    "instruct_type": null,
+    "modality": "text+image+file->text",
+    "output_modalities": [
+     "text"
+    ],
+    "tokenizer": "GPT"
+   },
+   "canonical_slug": "openai/gpt-6.1-sol-pro-20260929",
+   "context_length": 1050000,
+   "created": 1790702886,
+   "default_parameters": {
+    "frequency_penalty": null,
+    "presence_penalty": null,
+    "repetition_penalty": null,
+    "temperature": null,
+    "top_k": null,
+    "top_p": null
+   },
+   "description": "GPT-6.1 Sol Pro is the same underlying model as [GPT-6.1 Sol](https://openrouter.ai/openai/gpt-6.1-sol), served with `reasoning.mode` set to `pro` for higher-quality responses on complex tasks. **Cost note:** pro mode spends far more...",
+   "endpoints": [
+    "/api/v1/chat/completions",
+    "/api/v1/completions",
+    "/api/v1/messages",
+    "/api/v1/responses"
+   ],
+   "expiration_date": null,
+   "hugging_face_id": null,
+   "id": "openai/gpt-6.1-sol-pro",
+   "knowledge_cutoff": null,
+   "links": {
+    "details": "/api/v1/models/openai/gpt-6.1-sol-pro-20260929/endpoints"
+   },
+   "name": "OpenAI: GPT-6.1 Sol Pro",
+   "per_request_limits": null,
+   "pricing": {
+    "completion": "0.00001",
+    "input_cache_read": "0.0000001",
+    "input_cache_write": "0.0000025",
+    "overrides": [
+     {
+      "completion": "0.000015",
+      "input_cache_read": "0.0000002",
+      "input_cache_write": "0.000005",
+      "min_prompt_tokens": 272000,
+      "prompt": "0.000004"
+     }
+    ],
+    "prompt": "0.000002",
+    "web_search": "0.01"
+   },
+   "reasoning": {
+    "default_effort": "medium",
+    "default_enabled": true,
+    "mandatory": true,
+    "supported_efforts": [
+     "max",
+     "xhigh",
+     "high",
+     "medium",
+     "low"
+    ]
+   },
+   "supported_parameters": [
+    "include_reasoning",
+    "max_completion_tokens",
+    "max_tokens",
+    "reasoning",
+    "reasoning_effort",
+    "response_format",
+    "seed",
+    "structured_outputs",
+    "tool_choice",
+    "tools",
+    "verbosity"
+   ],
+   "supported_voices": null,
+   "top_provider": {
+    "context_length": 1050000,
+    "is_moderated": true,
+    "max_completion_tokens": 128000
+   }
+  },
+  {
+   "architecture": {
+    "input_modalities": [
+     "file",
+     "image",
+     "text"
+    ],
+    "instruct_type": null,
+    "modality": "text+image+file->text",
+    "output_modalities": [
+     "text"
+    ],
+    "tokenizer": "GPT"
+   },
+   "canonical_slug": "openai/gpt-6.1-sol-pro-20260929",
+   "context_length": 1050000,
+   "created": 1790702886,
+   "default_parameters": {
+    "frequency_penalty": null,
+    "presence_penalty": null,
+    "repetition_penalty": null,
+    "temperature": null,
+    "top_k": null,
+    "top_p": null
+   },
+   "description": "GPT-6.1 Sol Pro is the same underlying model as [GPT-6.1 Sol](https://openrouter.ai/openai/gpt-6.1-sol), served with `reasoning.mode` set to `pro` for higher-quality responses on complex tasks. **Cost note:** pro mode spends far more...",
+   "endpoints": [
+    "/api/v1/batches"
+   ],
+   "expiration_date": null,
+   "hugging_face_id": null,
+   "id": "openai/gpt-6.1-sol-pro:batch",
+   "knowledge_cutoff": null,
+   "links": {
+    "details": "/api/v1/models/openai/gpt-6.1-sol-pro-20260929/endpoints"
+   },
+   "name": "OpenAI: GPT-6.1 Sol Pro (batch)",
+   "per_request_limits": null,
+   "pricing": {
+    "completion": "0.000005",
+    "input_cache_read": "0.00000005",
+    "input_cache_write": "0.00000125",
+    "overrides": [
+     {
+      "completion": "0.0000075",
+      "input_cache_read": "0.0000001",
+      "input_cache_write": "0.0000025",
+      "min_prompt_tokens": 272000,
+      "prompt": "0.000002"
+     }
+    ],
+    "prompt": "0.000001",
+    "web_search": "0.01"
+   },
+   "reasoning": {
+    "default_effort": "medium",
+    "default_enabled": true,
+    "mandatory": true,
+    "supported_efforts": [
+     "max",
+     "xhigh",
+     "high",
+     "medium",
+     "low"
+    ]
+   },
+   "supported_parameters": [
+    "include_reasoning",
+    "max_tokens",
+    "reasoning",
+    "reasoning_effort",
+    "response_format",
+    "seed",
+    "structured_outputs",
+    "tool_choice",
+    "tools",
+    "verbosity"
+   ],
+   "supported_voices": null,
+   "top_provider": {
+    "context_length": 1050000,
+    "is_moderated": true,
+    "max_completion_tokens": 128000
+   }
+  },
+  {
+   "architecture": {
+    "input_modalities": [
+     "file",
+     "image",
+     "text"
+    ],
+    "instruct_type": null,
+    "modality": "text+image+file->text",
+    "output_modalities": [
+     "text"
+    ],
+    "tokenizer": "GPT"
+   },
+   "benchmarks": {
+    "artificial_analysis": {
+     "agentic_index": null,
+     "coding_index": null,
+     "intelligence_index": 54.6
+    },
+    "design_arena": [
+     {
+      "arena": "agents",
+      "category": "androidnative",
+      "elo": 1209,
+      "rank": 14,
+      "win_rate": 50.6
+     },
+     {
+      "arena": "agents",
+      "category": "blender3d",
+      "elo": 1296,
+      "rank": 2,
+      "win_rate": 63.7
+     },
+     {
+      "arena": "agents",
+      "category": "codetovideo",
+      "elo": 1205,
+      "rank": 11,
+      "win_rate": 55.6
+     },
+     {
+      "arena": "agents",
+      "category": "mobileapps",
+      "elo": 1231,
+      "rank": 11,
+      "win_rate": 52.7
+     },
+     {
+      "arena": "agents",
+      "category": "pdf",
+      "elo": 1151,
+      "rank": 22,
+      "win_rate": 46.4
+     },
+     {
+      "arena": "agents",
+      "category": "spreadsheet",
+      "elo": 1270,
+      "rank": 10,
+      "win_rate": 50.8
+     },
+     {
+      "arena": "agents",
+      "category": "webapps",
+      "elo": 1269,
+      "rank": 10,
+      "win_rate": 55.2
+     },
+     {
+      "arena": "models",
+      "category": "3d",
+      "elo": 1433,
+      "rank": 4,
+      "win_rate": 58.9
+     },
+     {
+      "arena": "models",
+      "category": "codecategories",
+      "elo": 1355,
+      "rank": 3,
+      "win_rate": 56.4
+     },
+     {
+      "arena": "models",
+      "category": "dataviz",
+      "elo": 1281,
+      "rank": 19,
+      "win_rate": 52.4
+     },
+     {
+      "arena": "models",
+      "category": "gamedev",
+      "elo": 1410,
+      "rank": 2,
+      "win_rate": 60.3
+     },
+     {
+      "arena": "models",
+      "category": "uicomponent",
+      "elo": 1345,
+      "rank": 6,
+      "win_rate": 59.1
+     },
+     {
+      "arena": "models",
+      "category": "website",
+      "elo": 1310,
+      "rank": 8,
+      "win_rate": 53.4
+     }
+    ]
+   },
+   "canonical_slug": "openai/gpt-6.1-sol-20260929",
+   "context_length": 1050000,
+   "created": 1790702882,
+   "default_parameters": {},
+   "description": "GPT-6.1 Sol is an upgrade to GPT-6 Sol from OpenAI, positioned below the flagship GPT-6 Astra in the GPT-6 series. It is suited for agentic coding, computer use, document-heavy professional...",
+   "endpoints": [
+    "/api/v1/chat/completions",
+    "/api/v1/completions",
+    "/api/v1/messages",
+    "/api/v1/responses"
+   ],
+   "expiration_date": null,
+   "hugging_face_id": null,
+   "id": "openai/gpt-6.1-sol",
+   "knowledge_cutoff": null,
+   "links": {
+    "details": "/api/v1/models/openai/gpt-6.1-sol-20260929/endpoints"
+   },
+   "name": "OpenAI: GPT-6.1 Sol",
+   "per_request_limits": null,
+   "pricing": {
+    "completion": "0.00001",
+    "input_cache_read": "0.0000001",
+    "input_cache_write": "0.0000025",
+    "overrides": [
+     {
+      "completion": "0.000015",
+      "input_cache_read": "0.0000002",
+      "input_cache_write": "0.000005",
+      "min_prompt_tokens": 272000,
+      "prompt": "0.000004"
+     }
+    ],
+    "prompt": "0.000002",
+    "web_search": "0.01"
+   },
+   "reasoning": {
+    "default_effort": "medium",
+    "default_enabled": true,
+    "mandatory": true,
+    "supported_efforts": [
+     "max",
+     "xhigh",
+     "high",
+     "medium",
+     "low"
+    ]
+   },
+   "supported_parameters": [
+    "include_reasoning",
+    "max_completion_tokens",
+    "max_tokens",
+    "reasoning",
+    "reasoning_effort",
+    "response_format",
+    "seed",
+    "structured_outputs",
+    "tool_choice",
+    "tools",
+    "verbosity"
+   ],
+   "supported_voices": null,
+   "top_provider": {
+    "context_length": 1050000,
+    "is_moderated": true,
+    "max_completion_tokens": 128000
+   }
+  },
+  {
+   "architecture": {
+    "input_modalities": [
+     "file",
+     "image",
+     "text"
+    ],
+    "instruct_type": null,
+    "modality": "text+image+file->text",
+    "output_modalities": [
+     "text"
+    ],
+    "tokenizer": "GPT"
+   },
+   "benchmarks": {
+    "artificial_analysis": {
+     "agentic_index": null,
+     "coding_index": null,
+     "intelligence_index": 54.6
+    },
+    "design_arena": [
+     {
+      "arena": "agents",
+      "category": "androidnative",
+      "elo": 1209,
+      "rank": 14,
+      "win_rate": 50.6
+     },
+     {
+      "arena": "agents",
+      "category": "blender3d",
+      "elo": 1296,
+      "rank": 2,
+      "win_rate": 63.7
+     },
+     {
+      "arena": "agents",
+      "category": "codetovideo",
+      "elo": 1205,
+      "rank": 11,
+      "win_rate": 55.6
+     },
+     {
+      "arena": "agents",
+      "category": "mobileapps",
+      "elo": 1231,
+      "rank": 11,
+      "win_rate": 52.7
+     },
+     {
+      "arena": "agents",
+      "category": "pdf",
+      "elo": 1151,
+      "rank": 22,
+      "win_rate": 46.4
+     },
+     {
+      "arena": "agents",
+      "category": "spreadsheet",
+      "elo": 1270,
+      "rank": 10,
+      "win_rate": 50.8
+     },
+     {
+      "arena": "agents",
+      "category": "webapps",
+      "elo": 1269,
+      "rank": 10,
+      "win_rate": 55.2
+     },
+     {
+      "arena": "models",
+      "category": "3d",
+      "elo": 1433,
+      "rank": 4,
+      "win_rate": 58.9
+     },
+     {
+      "arena": "models",
+      "category": "codecategories",
+      "elo": 1355,
+      "rank": 3,
+      "win_rate": 56.4
+     },
+     {
+      "arena": "models",
+      "category": "dataviz",
+      "elo": 1281,
+      "rank": 19,
+      "win_rate": 52.4
+     },
+     {
+      "arena": "models",
+      "category": "gamedev",
+      "elo": 1410,
+      "rank": 2,
+      "win_rate": 60.3
+     },
+     {
+      "arena": "models",
+      "category": "uicomponent",
+      "elo": 1345,
+      "rank": 6,
+      "win_rate": 59.1
+     },
+     {
+      "arena": "models",
+      "category": "website",
+      "elo": 1310,
+      "rank": 8,
+      "win_rate": 53.4
+     }
+    ]
+   },
+   "canonical_slug": "openai/gpt-6.1-sol-20260929",
+   "context_length": 1050000,
+   "created": 1790702882,
+   "default_parameters": {},
+   "description": "GPT-6.1 Sol is an upgrade to GPT-6 Sol from OpenAI, positioned below the flagship GPT-6 Astra in the GPT-6 series. It is suited for agentic coding, computer use, document-heavy professional...",
+   "endpoints": [
+    "/api/v1/batches"
+   ],
+   "expiration_date": null,
+   "hugging_face_id": null,
+   "id": "openai/gpt-6.1-sol:batch",
+   "knowledge_cutoff": null,
+   "links": {
+    "details": "/api/v1/models/openai/gpt-6.1-sol-20260929/endpoints"
+   },
+   "name": "OpenAI: GPT-6.1 Sol (batch)",
+   "per_request_limits": null,
+   "pricing": {
+    "completion": "0.000005",
+    "input_cache_read": "0.00000005",
+    "input_cache_write": "0.00000125",
+    "overrides": [
+     {
+      "completion": "0.0000075",
+      "input_cache_read": "0.0000001",
+      "input_cache_write": "0.0000025",
+      "min_prompt_tokens": 272000,
+      "prompt": "0.000002"
+     }
+    ],
+    "prompt": "0.000001",
+    "web_search": "0.01"
+   },
+   "reasoning": {
+    "default_effort": "medium",
+    "default_enabled": true,
+    "mandatory": true,
+    "supported_efforts": [
+     "max",
+     "xhigh",
+     "high",
+     "medium",
+     "low"
+    ]
+   },
+   "supported_parameters": [
+    "include_reasoning",
+    "max_tokens",
+    "reasoning",
+    "reasoning_effort",
+    "response_format",
+    "seed",
+    "structured_outputs",
+    "tool_choice",
+    "tools",
+    "verbosity"
+   ],
+   "supported_voices": null,
+   "top_provider": {
+    "context_length": 1050000,
+    "is_moderated": true,
+    "max_completion_tokens": 128000
+   }
+  },
+  {
+   "architecture": {
+    "input_modalities": [
+     "text",
+     "image",
+     "file"
+    ],
+    "instruct_type": null,
+    "modality": "text+image+file->text",
+    "output_modalities": [
+     "text"
+    ],
+    "tokenizer": "Claude"
+   },
+   "benchmarks": {
+    "artificial_analysis": {
+     "agentic_index": null,
+     "coding_index": null,
+     "intelligence_index": 54.5
+    },
+    "design_arena": [
+     {
+      "arena": "agents",
+      "category": "androidnative",
+      "elo": 1274,
+      "rank": 5,
+      "win_rate": 59.6
+     },
+     {
+      "arena": "agents",
+      "category": "blender3d",
+      "elo": 1272,
+      "rank": 3,
+      "win_rate": 60.8
+     },
+     {
+      "arena": "agents",
+      "category": "codetovideo",
+      "elo": 1351,
+      "rank": 2,
+      "win_rate": 72.7
+     },
+     {
+      "arena": "agents",
+      "category": "mobileapps",
+      "elo": 1263,
+      "rank": 4,
+      "win_rate": 57.4
+     },
+     {
+      "arena": "agents",
+      "category": "pdf",
+      "elo": 1245,
+      "rank": 7,
+      "win_rate": 58.7
+     },
+     {
+      "arena": "agents",
+      "category": "spreadsheet",
+      "elo": 1294,
+      "rank": 5,
+      "win_rate": 54.9
+     },
+     {
+      "arena": "agents",
+      "category": "webapps",
+      "elo": 1284,
+      "rank": 6,
+      "win_rate": 57.2
+     },
+     {
+      "arena": "models",
+      "category": "3d",
+      "elo": 1403,
+      "rank": 5,
+      "win_rate": 54.1
+     },
+     {
+      "arena": "models",
+      "category": "codecategories",
+      "elo": 1348,
+      "rank": 6,
+      "win_rate": 56.5
+     },
+     {
+      "arena": "models",
+      "category": "dataviz",
+      "elo": 1362,
+      "rank": 3,
+      "win_rate": 64.4
+     },
+     {
+      "arena": "models",
+      "category": "gamedev",
+      "elo": 1397,
+      "rank": 5,
+      "win_rate": 61
+     },
+     {
+      "arena": "models",
+      "category": "svg",
+      "elo": 1303,
+      "rank": 7,
+      "win_rate": 56.4
+     },
+     {
+      "arena": "models",
+      "category": "uicomponent",
+      "elo": 1384,
+      "rank": 2,
+      "win_rate": 64.6
+     },
+     {
+      "arena": "models",
+      "category": "website",
+      "elo": 1315,
+      "rank": 6,
+      "win_rate": 54.5
+     }
+    ]
+   },
+   "canonical_slug": "anthropic/claude-sonnet-5.5-20260928",
+   "context_length": 1000000,
+   "created": 1790618686,
+   "default_parameters": {},
+   "description": "Claude Sonnet 5.5 is Anthropic's Sonnet-class model for well-scoped everyday work, succeeding Claude Sonnet 5 as a direct upgrade. It is especially strong at building features, fixing bugs, and producing...",
+   "endpoints": [
+    "/api/v1/chat/completions",
+    "/api/v1/completions",
+    "/api/v1/messages",
+    "/api/v1/responses"
+   ],
+   "expiration_date": null,
+   "hugging_face_id": null,
+   "id": "anthropic/claude-sonnet-5.5",
+   "knowledge_cutoff": null,
+   "links": {
+    "details": "/api/v1/models/anthropic/claude-sonnet-5.5-20260928/endpoints"
+   },
+   "name": "Anthropic: Claude Sonnet 5.5",
+   "per_request_limits": null,
+   "pricing": {
+    "completion": "0.00001",
+    "input_cache_read": "0.0000001",
+    "input_cache_write": "0.0000025",
+    "input_cache_write_1h": "0.000004",
+    "prompt": "0.000002",
+    "web_search": "0.01"
+   },
+   "reasoning": {
+    "default_effort": "high",
+    "mandatory": true,
+    "supported_efforts": [
+     "max",
+     "xhigh",
+     "high",
+     "medium",
+     "low"
+    ]
+   },
+   "supported_parameters": [
+    "include_reasoning",
+    "max_completion_tokens",
+    "max_tokens",
+    "reasoning",
+    "reasoning_effort",
+    "response_format",
+    "stop",
+    "structured_outputs",
+    "tool_choice",
+    "tools",
+    "verbosity"
+   ],
+   "supported_voices": null,
+   "top_provider": {
+    "context_length": 1000000,
+    "is_moderated": true,
+    "max_completion_tokens": 128000
+   }
+  },
+  {
+   "architecture": {
+    "input_modalities": [
+     "text",
+     "image",
+     "file"
+    ],
+    "instruct_type": null,
+    "modality": "text+image+file->text",
+    "output_modalities": [
+     "text"
+    ],
+    "tokenizer": "Claude"
+   },
+   "benchmarks": {
+    "artificial_analysis": {
+     "agentic_index": null,
+     "coding_index": null,
+     "intelligence_index": 54.5
+    },
+    "design_arena": [
+     {
+      "arena": "agents",
+      "category": "androidnative",
+      "elo": 1274,
+      "rank": 5,
+      "win_rate": 59.6
+     },
+     {
+      "arena": "agents",
+      "category": "blender3d",
+      "elo": 1272,
+      "rank": 3,
+      "win_rate": 60.8
+     },
+     {
+      "arena": "agents",
+      "category": "codetovideo",
+      "elo": 1351,
+      "rank": 2,
+      "win_rate": 72.7
+     },
+     {
+      "arena": "agents",
+      "category": "mobileapps",
+      "elo": 1263,
+      "rank": 4,
+      "win_rate": 57.4
+     },
+     {
+      "arena": "agents",
+      "category": "pdf",
+      "elo": 1245,
+      "rank": 7,
+      "win_rate": 58.7
+     },
+     {
+      "arena": "agents",
+      "category": "spreadsheet",
+      "elo": 1294,
+      "rank": 5,
+      "win_rate": 54.9
+     },
+     {
+      "arena": "agents",
+      "category": "webapps",
+      "elo": 1284,
+      "rank": 6,
+      "win_rate": 57.2
+     },
+     {
+      "arena": "models",
+      "category": "3d",
+      "elo": 1403,
+      "rank": 5,
+      "win_rate": 54.1
+     },
+     {
+      "arena": "models",
+      "category": "codecategories",
+      "elo": 1348,
+      "rank": 6,
+      "win_rate": 56.5
+     },
+     {
+      "arena": "models",
+      "category": "dataviz",
+      "elo": 1362,
+      "rank": 3,
+      "win_rate": 64.4
+     },
+     {
+      "arena": "models",
+      "category": "gamedev",
+      "elo": 1397,
+      "rank": 5,
+      "win_rate": 61
+     },
+     {
+      "arena": "models",
+      "category": "svg",
+      "elo": 1303,
+      "rank": 7,
+      "win_rate": 56.4
+     },
+     {
+      "arena": "models",
+      "category": "uicomponent",
+      "elo": 1384,
+      "rank": 2,
+      "win_rate": 64.6
+     },
+     {
+      "arena": "models",
+      "category": "website",
+      "elo": 1315,
+      "rank": 6,
+      "win_rate": 54.5
+     }
+    ]
+   },
+   "canonical_slug": "anthropic/claude-sonnet-5.5-20260928",
+   "context_length": 1000000,
+   "created": 1790618686,
+   "default_parameters": {},
+   "description": "Claude Sonnet 5.5 is Anthropic's Sonnet-class model for well-scoped everyday work, succeeding Claude Sonnet 5 as a direct upgrade. It is especially strong at building features, fixing bugs, and producing...",
+   "endpoints": [
+    "/api/v1/batches"
+   ],
+   "expiration_date": null,
+   "hugging_face_id": null,
+   "id": "anthropic/claude-sonnet-5.5:batch",
+   "knowledge_cutoff": null,
+   "links": {
+    "details": "/api/v1/models/anthropic/claude-sonnet-5.5-20260928/endpoints"
+   },
+   "name": "Anthropic: Claude Sonnet 5.5 (batch)",
+   "per_request_limits": null,
+   "pricing": {
+    "completion": "0.000005",
+    "input_cache_read": "0.00000005",
+    "input_cache_write": "0.00000125",
+    "input_cache_write_1h": "0.000002",
+    "prompt": "0.000001",
+    "web_search": "0.01"
+   },
+   "reasoning": {
+    "default_effort": "high",
+    "mandatory": true,
+    "supported_efforts": [
+     "max",
+     "xhigh",
+     "high",
+     "medium",
+     "low"
+    ]
+   },
+   "supported_parameters": [
+    "include_reasoning",
+    "max_tokens",
+    "reasoning",
+    "reasoning_effort",
+    "response_format",
+    "stop",
+    "structured_outputs",
+    "tool_choice",
+    "tools",
+    "verbosity"
+   ],
+   "supported_voices": null,
+   "top_provider": {
+    "context_length": 1000000,
+    "is_moderated": true,
+    "max_completion_tokens": 128000
+   }
+  },
+  {
+   "architecture": {
+    "input_modalities": [
+     "text",
+     "image",
+     "video",
+     "audio"
+    ],
+    "instruct_type": null,
+    "modality": "text+image+audio+video->text",
+    "output_modalities": [
+     "text"
+    ],
+    "tokenizer": "Other"
+   },
+   "canonical_slug": "perceptron/perceptron-mk1.5-20260925",
+   "context_length": 36864,
+   "created": 1790352661,
+   "default_parameters": {},
+   "description": "Perceptron Mk1.5 is Perceptron's embodied reasoning model for physical agents. It accepts text, image, video, and audio input, and answers with text plus optional structured annotations: points, boxes, polygons, tracks,...",
+   "endpoints": [
+    "/api/v1/chat/completions",
+    "/api/v1/completions",
+    "/api/v1/messages",
+    "/api/v1/responses"
+   ],
+   "expiration_date": null,
+   "hugging_face_id": null,
+   "id": "perceptron/perceptron-mk1.5",
+   "knowledge_cutoff": null,
+   "links": {
+    "details": "/api/v1/models/perceptron/perceptron-mk1.5-20260925/endpoints"
+   },
+   "name": "Perceptron: Perceptron Mk1.5",
+   "per_request_limits": null,
+   "pricing": {
+    "completion": "0.0000015",
+    "prompt": "0.00000015"
+   },
+   "reasoning": {
+    "default_effort": "high",
+    "mandatory": false,
+    "supported_efforts": [
+     "high",
+     "medium",
+     "low",
+     "minimal",
+     "none"
+    ]
+   },
+   "supported_parameters": [
+    "frequency_penalty",
+    "include_reasoning",
+    "max_tokens",
+    "presence_penalty",
+    "reasoning",
+    "reasoning_effort",
+    "structured_outputs",
+    "temperature",
+    "tool_choice",
+    "tools",
+    "top_k",
+    "top_p"
+   ],
+   "supported_voices": null,
+   "top_provider": {
+    "context_length": 36864,
+    "is_moderated": false,
+    "max_completion_tokens": 8192
+   }
+  },
+  {
+   "architecture": {
+    "input_modalities": [
+     "text",
+     "image"
+    ],
+    "instruct_type": null,
+    "modality": "text+image->text",
+    "output_modalities": [
+     "text"
+    ],
+    "tokenizer": "Other"
+   },
+   "canonical_slug": "fireworks/ember-1-20260923",
+   "context_length": 1048576,
+   "created": 1790208461,
+   "default_parameters": {},
+   "description": "Ember-1 is a specialized reasoning model from Fireworks Research, built on [Kimi K3](https://openrouter.ai/moonshotai/kimi-k3). It is designed to make every token go further: it produces shorter reasoning traces, using roughly 40%...",
+   "endpoints": [
+    "/api/v1/chat/completions",
+    "/api/v1/completions",
+    "/api/v1/messages",
+    "/api/v1/responses"
+   ],
+   "expiration_date": null,
+   "hugging_face_id": null,
+   "id": "fireworks/ember-1",
+   "knowledge_cutoff": null,
+   "links": {
+    "details": "/api/v1/models/fireworks/ember-1-20260923/endpoints"
+   },
+   "name": "Fireworks: Ember-1",
+   "per_request_limits": null,
+   "pricing": {
+    "completion": "0.000015",
+    "input_cache_read": "0.0000003",
+    "prompt": "0.000003"
+   },
+   "reasoning": {
+    "default_effort": "max",
+    "default_enabled": true,
+    "mandatory": false,
+    "supported_efforts": [
+     "max",
+     "high",
+     "low",
+     "none"
+    ]
+   },
+   "supported_parameters": [
+    "frequency_penalty",
+    "include_reasoning",
+    "logit_bias",
+    "logprobs",
+    "max_tokens",
+    "presence_penalty",
+    "reasoning",
+    "reasoning_effort",
+    "repetition_penalty",
+    "response_format",
+    "stop",
+    "structured_outputs",
+    "temperature",
+    "tool_choice",
+    "tools",
+    "top_k",
+    "top_logprobs",
+    "top_p"
+   ],
+   "supported_voices": null,
+   "top_provider": {
+    "context_length": 1048576,
+    "is_moderated": false,
+    "max_completion_tokens": 943718
+   }
+  },
+  {
+   "architecture": {
+    "input_modalities": [
+     "text"
+    ],
+    "instruct_type": null,
+    "modality": "text->text",
+    "output_modalities": [
+     "text"
+    ],
+    "tokenizer": "Other"
+   },
+   "canonical_slug": "z-ai/glm-5.3-prime-20260921",
+   "context_length": 1000000,
+   "created": 1790199651,
+   "default_parameters": {
+    "temperature": 1,
+    "top_p": 0.95
+   },
+   "description": "GLM-5.3-Prime is the high-speed variant of Z.ai's GLM-5.3, inheriting its full capabilities while delivering 1.5\u20132\u00d7 the output throughput through inference acceleration. It supports text input and output with a 1M-token...",
+   "endpoints": [
+    "/api/v1/chat/completions",
+    "/api/v1/completions",
+    "/api/v1/messages",
+    "/api/v1/responses"
+   ],
+   "expiration_date": null,
+   "hugging_face_id": null,
+   "id": "z-ai/glm-5.3-prime",
+   "knowledge_cutoff": null,
+   "links": {
+    "details": "/api/v1/models/z-ai/glm-5.3-prime-20260921/endpoints"
+   },
+   "name": "Z.ai: GLM 5.3 Prime",
+   "per_request_limits": null,
+   "pricing": {
+    "completion": "0.0000088",
+    "input_cache_read": "0.00000056",
+    "prompt": "0.0000028"
+   },
+   "reasoning": {
+    "default_effort": "max",
+    "default_enabled": true,
+    "mandatory": true,
+    "supported_efforts": [
+     "max",
+     "high",
+     "low"
+    ]
+   },
+   "supported_parameters": [
+    "frequency_penalty",
+    "include_reasoning",
+    "logprobs",
+    "max_tokens",
+    "presence_penalty",
+    "reasoning",
+    "reasoning_effort",
+    "response_format",
+    "seed",
+    "stop",
+    "temperature",
+    "tool_choice",
+    "tools",
+    "top_k",
+    "top_logprobs",
+    "top_p"
+   ],
+   "supported_voices": null,
+   "top_provider": {
+    "context_length": 1000000,
+    "is_moderated": false,
+    "max_completion_tokens": 131072
+   }
+  },
+  {
+   "architecture": {
+    "input_modalities": [
+     "text",
+     "image",
+     "video"
+    ],
+    "instruct_type": null,
+    "modality": "text+image+video->text",
+    "output_modalities": [
+     "text"
+    ],
+    "tokenizer": "Qwen"
+   },
+   "canonical_slug": "qwen/qwen3.8-max-prime-20260923",
+   "context_length": 1000000,
+   "created": 1790191228,
+   "default_parameters": {},
+   "description": "Qwen3.8 Max Prime is a higher-throughput variant of Qwen3.8 Max from Alibaba's Qwen team, served as a separate SKU at a higher price point. It accepts text, image, and video...",
+   "endpoints": [
+    "/api/v1/chat/completions",
+    "/api/v1/completions",
+    "/api/v1/messages",
+    "/api/v1/responses"
+   ],
+   "expiration_date": null,
+   "hugging_face_id": null,
+   "id": "qwen/qwen3.8-max-prime",
+   "knowledge_cutoff": null,
+   "links": {
+    "details": "/api/v1/models/qwen/qwen3.8-max-prime-20260923/endpoints"
+   },
+   "name": "Qwen: Qwen3.8 Max Prime",
+   "per_request_limits": null,
+   "pricing": {
+    "completion": "0.000012",
+    "input_cache_read": "0.0000005",
+    "prompt": "0.000004"
+   },
+   "reasoning": {
+    "default_effort": "xhigh",
+    "default_enabled": true,
+    "mandatory": true,
+    "supported_efforts": [
+     "xhigh",
+     "high",
+     "medium",
+     "low",
+     "minimal"
+    ]
+   },
+   "supported_parameters": [
+    "frequency_penalty",
+    "include_reasoning",
+    "logprobs",
+    "max_tokens",
+    "presence_penalty",
+    "reasoning",
+    "reasoning_effort",
+    "response_format",
+    "seed",
+    "stop",
+    "structured_outputs",
+    "temperature",
+    "tool_choice",
+    "tools",
+    "top_k",
+    "top_logprobs",
+    "top_p"
+   ],
+   "supported_voices": null,
+   "top_provider": {
+    "context_length": 1000000,
+    "is_moderated": false,
+    "max_completion_tokens": 131072
+   }
+  },
+  {
+   "architecture": {
+    "input_modalities": [
+     "text"
+    ],
+    "instruct_type": null,
+    "modality": "text->text",
+    "output_modalities": [
+     "text"
+    ],
+    "tokenizer": "Other"
+   },
+   "canonical_slug": "aion-labs/aion-3.5-mini-20260923",
+   "context_length": 262144,
+   "created": 1790170962,
+   "default_parameters": {},
+   "description": "Aion 3.5 Mini is a multi-model roleplaying and storytelling system from AionLabs, built on the GLM family of models. It is the smaller, lower-cost sibling of Aion 3.5 and uses...",
+   "endpoints": [
+    "/api/v1/chat/completions",
+    "/api/v1/completions",
+    "/api/v1/messages",
+    "/api/v1/responses"
+   ],
+   "expiration_date": null,
+   "hugging_face_id": null,
+   "id": "aion-labs/aion-3.5-mini",
+   "knowledge_cutoff": null,
+   "links": {
+    "details": "/api/v1/models/aion-labs/aion-3.5-mini-20260923/endpoints"
+   },
+   "name": "AionLabs: Aion 3.5 Mini",
+   "per_request_limits": null,
+   "pricing": {
+    "completion": "0.0000014",
+    "input_cache_read": "0.00000018",
+    "prompt": "0.0000007"
+   },
+   "reasoning": {
+    "default_effort": "high",
+    "mandatory": true,
+    "supported_efforts": [
+     "max",
+     "high",
+     "low"
+    ]
+   },
+   "supported_parameters": [
+    "include_reasoning",
+    "max_tokens",
+    "reasoning",
+    "reasoning_effort",
+    "response_format",
+    "temperature",
+    "tool_choice",
+    "tools",
+    "top_p"
+   ],
+   "supported_voices": null,
+   "top_provider": {
+    "context_length": 262144,
+    "is_moderated": false,
+    "max_completion_tokens": 32768
+   }
+  },
+  {
+   "architecture": {
+    "input_modalities": [
+     "text"
+    ],
+    "instruct_type": null,
+    "modality": "text->text",
+    "output_modalities": [
+     "text"
+    ],
+    "tokenizer": "Other"
+   },
+   "canonical_slug": "aion-labs/aion-3.5-20260923",
+   "context_length": 262144,
+   "created": 1790170961,
+   "default_parameters": {},
+   "description": "Aion 3.5 is a multi-model roleplaying and storytelling system from AionLabs, built on the GLM family of models. It uses a collaborative generation process in which multiple specialized models each...",
+   "endpoints": [
+    "/api/v1/chat/completions",
+    "/api/v1/completions",
+    "/api/v1/messages",
+    "/api/v1/responses"
+   ],
+   "expiration_date": null,
+   "hugging_face_id": null,
+   "id": "aion-labs/aion-3.5",
+   "knowledge_cutoff": null,
+   "links": {
+    "details": "/api/v1/models/aion-labs/aion-3.5-20260923/endpoints"
+   },
+   "name": "AionLabs: Aion 3.5",
+   "per_request_limits": null,
+   "pricing": {
+    "completion": "0.000006",
+    "input_cache_read": "0.00000075",
+    "prompt": "0.000003"
+   },
+   "reasoning": {
+    "default_effort": "high",
+    "mandatory": true,
+    "supported_efforts": [
+     "max",
+     "high",
+     "low"
+    ]
+   },
+   "supported_parameters": [
+    "include_reasoning",
+    "max_tokens",
+    "reasoning",
+    "reasoning_effort",
+    "response_format",
+    "temperature",
+    "tool_choice",
+    "tools",
+    "top_p"
+   ],
+   "supported_voices": null,
+   "top_provider": {
+    "context_length": 262144,
+    "is_moderated": false,
+    "max_completion_tokens": 32768
+   }
+  },
+  {
+   "architecture": {
+    "input_modalities": [
+     "text"
+    ],
+    "instruct_type": null,
+    "modality": "text->text",
+    "output_modalities": [
+     "text"
+    ],
+    "tokenizer": "Other"
+   },
+   "benchmarks": {
+    "design_arena": [
+     {
+      "arena": "models",
+      "category": "3d",
+      "elo": 1095,
+      "rank": 93,
+      "win_rate": 24.7
+     },
+     {
+      "arena": "models",
+      "category": "codecategories",
+      "elo": 1136,
+      "rank": 97,
+      "win_rate": 30.9
+     },
+     {
+      "arena": "models",
+      "category": "dataviz",
+      "elo": 1175,
+      "rank": 69,
+      "win_rate": 38.6
+     },
+     {
+      "arena": "models",
+      "category": "gamedev",
+      "elo": 1109,
+      "rank": 93,
+      "win_rate": 28.7
+     },
+     {
+      "arena": "models",
+      "category": "uicomponent",
+      "elo": 1100,
+      "rank": 98,
+      "win_rate": 27.6
+     },
+     {
+      "arena": "models",
+      "category": "website",
+      "elo": 1148,
+      "rank": 94,
+      "win_rate": 32.8
+     }
+    ]
+   },
+   "canonical_slug": "upstage/solar-mini4-20260922",
+   "context_length": 524288,
+   "created": 1790160358,
+   "default_parameters": {},
+   "description": "Solar Mini 4 is Upstage's compact, cost-efficient language model, a 35B-parameter mixture-of-experts with 3B active parameters and a 524K context window. It is built for agentic use cases where response...",
+   "endpoints": [
+    "/api/v1/chat/completions",
+    "/api/v1/completions",
+    "/api/v1/messages",
+    "/api/v1/responses"
+   ],
+   "expiration_date": null,
+   "hugging_face_id": null,
+   "id": "upstage/solar-mini4",
+   "knowledge_cutoff": null,
+   "links": {
+    "details": "/api/v1/models/upstage/solar-mini4-20260922/endpoints"
+   },
+   "name": "Upstage: Solar Mini 4",
+   "per_request_limits": null,
+   "pricing": {
+    "completion": "0.0000002",
+    "input_cache_read": "0.000000005",
+    "prompt": "0.00000005"
+   },
+   "reasoning": {
+    "default_effort": "medium",
+    "default_enabled": false,
+    "mandatory": false,
+    "supported_efforts": [
+     "max",
+     "xhigh",
+     "high",
+     "medium",
+     "low",
+     "minimal",
+     "none"
+    ]
+   },
+   "supported_parameters": [
+    "frequency_penalty",
+    "include_reasoning",
+    "max_tokens",
+    "parallel_tool_calls",
+    "presence_penalty",
+    "reasoning",
+    "reasoning_effort",
+    "response_format",
+    "structured_outputs",
+    "temperature",
+    "tool_choice",
+    "tools",
+    "top_p"
+   ],
+   "supported_voices": null,
+   "top_provider": {
+    "context_length": 524288,
+    "is_moderated": false,
+    "max_completion_tokens": 131072
+   }
+  },
+  {
+   "architecture": {
+    "input_modalities": [
+     "text",
+     "image"
+    ],
+    "instruct_type": null,
+    "modality": "text+image->text",
+    "output_modalities": [
+     "text"
+    ],
+    "tokenizer": "Cohere"
+   },
+   "benchmarks": {
+    "artificial_analysis": {
+     "agentic_index": 1,
+     "coding_index": 27.8,
+     "intelligence_index": 6.2
+    },
+    "design_arena": []
+   },
+   "canonical_slug": "cohere/command-a-plus-05-2026",
+   "context_length": 192000,
+   "created": 1790102896,
+   "default_parameters": {},
+   "description": "Command A+ is Cohere's flagship model for enterprise agentic workflows. It accepts text and image inputs with a 192K context window, supports native tool calling with strict tool schemas, structured...",
+   "endpoints": [
+    "/api/v1/chat/completions",
+    "/api/v1/completions",
+    "/api/v1/messages",
+    "/api/v1/responses"
+   ],
+   "expiration_date": null,
+   "hugging_face_id": null,
+   "id": "cohere/command-a-plus",
+   "knowledge_cutoff": null,
+   "links": {
+    "details": "/api/v1/models/cohere/command-a-plus-05-2026/endpoints"
+   },
+   "name": "Cohere: Command A+",
+   "per_request_limits": null,
+   "pricing": {
+    "completion": "0.0000015",
+    "input_cache_read": "0.00000015",
+    "prompt": "0.0000003"
+   },
+   "reasoning": {
+    "mandatory": false
+   },
+   "supported_parameters": [
+    "frequency_penalty",
+    "include_reasoning",
+    "max_tokens",
+    "presence_penalty",
+    "reasoning",
+    "response_format",
+    "seed",
+    "stop",
+    "structured_outputs",
+    "temperature",
+    "tool_choice",
+    "tools",
+    "top_k",
+    "top_p"
+   ],
+   "supported_voices": null,
+   "top_provider": {
+    "context_length": 192000,
+    "is_moderated": true,
+    "max_completion_tokens": 64000
+   }
+  },
+  {
+   "architecture": {
+    "input_modalities": [
+     "file",
+     "image",
+     "text"
+    ],
+    "instruct_type": null,
+    "modality": "text+image+file->text",
+    "output_modalities": [
+     "text"
+    ],
+    "tokenizer": "GPT"
+   },
+   "canonical_slug": "openai/gpt-6-luna-pro-20260922",
+   "context_length": 1050000,
+   "created": 1790100791,
+   "default_parameters": {
+    "frequency_penalty": null,
+    "presence_penalty": null,
+    "repetition_penalty": null,
+    "temperature": null,
+    "top_k": null,
+    "top_p": null
+   },
+   "description": "GPT-6 Luna Pro is the same underlying model as [GPT-6 Luna](https://openrouter.ai/openai/gpt-6-luna), served with `reasoning.mode` set to `pro` for higher-quality responses on complex tasks. **Cost note:** pro mode spends far more...",
+   "endpoints": [
+    "/api/v1/chat/completions",
+    "/api/v1/completions",
+    "/api/v1/messages",
+    "/api/v1/responses"
+   ],
+   "expiration_date": null,
+   "hugging_face_id": null,
+   "id": "openai/gpt-6-luna-pro",
+   "knowledge_cutoff": null,
+   "links": {
+    "details": "/api/v1/models/openai/gpt-6-luna-pro-20260922/endpoints"
+   },
+   "name": "OpenAI: GPT-6 Luna Pro",
+   "per_request_limits": null,
+   "pricing": {
+    "completion": "0.0000005",
+    "input_cache_read": "0.00000001",
+    "input_cache_write": "0.000000125",
+    "overrides": [
+     {
+      "completion": "0.00000075",
+      "input_cache_read": "0.00000002",
+      "input_cache_write": "0.00000025",
+      "min_prompt_tokens": 272000,
+      "prompt": "0.0000002"
+     }
+    ],
+    "prompt": "0.0000001",
+    "web_search": "0.01"
+   },
+   "reasoning": {
+    "default_effort": "medium",
+    "default_enabled": true,
+    "mandatory": false,
+    "supported_efforts": [
+     "max",
+     "xhigh",
+     "high",
+     "medium",
+     "low",
+     "none"
+    ]
+   },
+   "supported_parameters": [
+    "include_reasoning",
+    "max_completion_tokens",
+    "max_tokens",
+    "reasoning",
+    "reasoning_effort",
+    "response_format",
+    "seed",
+    "structured_outputs",
+    "tool_choice",
+    "tools",
+    "verbosity"
+   ],
+   "supported_voices": null,
+   "top_provider": {
+    "context_length": 1050000,
+    "is_moderated": true,
+    "max_completion_tokens": 128000
+   }
+  }
+ ],
+ "links": {
+  "next": null
+ },
+ "total_count": 464
+}

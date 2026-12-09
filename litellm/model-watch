@@ -1,0 +1,497 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""Daily check that the models we route to still answer, and that the primary is the one answering.
+
+Three models vanished under us in two days: one moved from free to paid, one began returning 410, one a 404.
+Nothing broke loudly - the proxy fell through to the next link each time, so the only symptom was work
+getting slower and a lane quietly running on its second choice. That is worth knowing, and it is cheap to
+detect: call each lane, ask the proxy which model answered, compare with the one configured as primary.
+
+Deliberately through the proxy rather than at the providers. It needs only the gateway key, it exercises the
+chain exactly as an agent does, and a primary that is gone shows up as a fallback answering - which is the
+fact worth having, not whether some endpoint responds in isolation.
+
+**This tool sends nothing.** It measures and writes `/var/lib/model-watch/report.json`; who to tell is the
+consumer's decision, because every consumer has a different opinion about messengers (`docs/contract.md`, the
+`model-watch` report). In the reference deployment that consumer is `model-watch-notify`, which also owns the "do not tell
+me the same thing twice" rule - that is a statement about an audience, not about a model.
+
+    model-watch                 measure, write the report
+    model-watch --always        mark the report so a consumer reports even when nothing is wrong
+    model-watch --deep          sweep every link in every chain, not just the lane heads
+    model-watch --no-prune      measure only; do not remove twice-dead links from the chains
+
+Exit codes follow the contract: 0 measured something or found nothing to do, 1 could not read what it needs.
+A model failing is data, not an error.
+"""
+import argparse
+import io
+import json
+import os
+import subprocess
+import sys
+import time
+import urllib.request
+
+sys.path.insert(0, "/usr/local/lib/free-llm")
+for _base in (os.path.dirname(os.path.abspath(__file__)), "/etc/litellm"):   # the gateway's modules sit beside a checkout's tools, in /etc/litellm on a host
+    if os.path.isfile(os.path.join(_base, "provider_map.py")):
+        sys.path.insert(0, _base)
+        break
+import prune_guard                                       # noqa: E402
+import provider_map                                      # noqa: E402
+import day_window                                      # noqa: E402  (the day a provider counts its allowance in; one calendar for every day-keyed record)
+import gateway_store                                                   # noqa: E402  (the only writer of config.yaml and providers.yaml)
+import tool_probe                                      # noqa: E402  (the one owner of probe.json)
+
+
+# 2 rather than 1 because 1 named two documents: this report, and the one a pre-split copy of this
+# tool wrote on a consumer's panel host with a different key set and the same number. docs/contract.md
+# §3c says which shape 2 is, and what the other one carried.
+REPORT_VERSION = 2                                       # docs/contract.md §3c, the model-watch report
+ROLES = ("plan", "code", "review", "reasoning", "fast", "bulk", "critic")
+DEEP_EVERY_DAYS = int(os.environ.get("DEEP_EVERY_DAYS", "3"))
+DEEP_TIMEOUT = int(os.environ.get("DEEP_TIMEOUT", "30"))
+DEEP_PACE = float(os.environ.get("DEEP_PACE", "1.6"))    # one provider allows 40 requests a minute in total
+STATE = "/var/lib/model-watch/state.json"
+REPORT = "/var/lib/model-watch/report.json"
+PROBE_STORE = tool_probe.PROBE_STORE
+CONFIG_PATH = "/etc/litellm/config.yaml"
+ENV_FILE = os.environ.get("LITELLM_ENV", "/etc/litellm/.env")
+
+# A flat subscription (opencode-go: $10/month) costs us nothing on top of it - `model-catalog`'s `GO_PRICES` table says so
+# outright ("not here for billing — a call costs us nothing"). `config.yaml` therefore carries no `input_cost_per_token`
+# for these deployments, `/spend/logs` is always exactly 0 for them, and a dollar ceiling built on that column can never
+# bind (overseer-opus-2026-09-13, "every non-gemini deployment prices at zero"). The subscription's real limit is the
+# share of its windows used, which `quota-watch` keeps in the quota state - that is what a deployment whose basket has such
+# a window is actually checked against below, instead of a dollar figure that is structurally always $0.
+
+
+def env(name):
+    """A value from the gateway's own env file. One file only - the core does not read a consumer's."""
+    try:
+        for line in io.open(ENV_FILE, encoding="utf-8"):
+            if line.strip().startswith(name + "="):
+                return line.split("=", 1)[1].strip().strip('"').strip("'")
+    except OSError:
+        pass
+    return os.environ.get(name, "")
+
+
+# Local by default: this runs on the gateway host, and a default pointing at somebody's address is how a
+# published tool ends up carrying a private one.
+LITELLM_URL = (env("LITELLM_URL") or "http://127.0.0.1:4000").rstrip("/")
+LITELLM_KEY = env("LITELLM_KEY") or env("LITELLM_MASTER_KEY")
+
+
+def api(path, params=None):
+    url = LITELLM_URL + path
+    if params:
+        url += "?" + "&".join("%s=%s" % (key, value) for key, value in params.items())
+    request = urllib.request.Request(url, headers={"Authorization": "Bearer " + LITELLM_KEY})
+    with urllib.request.urlopen(request, timeout=40) as response:
+        return json.loads(response.read().decode())
+
+
+_PARAMS = {}                           # alias -> the `litellm_params` of its primary (what `save_verdicts` files a verdict under)
+
+
+def configured():
+    """alias -> the model configured as its primary, straight from the proxy."""
+    out = {}
+    for item in (api("/model/info") or {}).get("data") or []:
+        alias = item.get("model_name")
+        params = item.get("litellm_params") or {}
+        model = params.get("model") or ""
+        if alias and alias not in out:
+            out[alias] = model
+            _PARAMS[alias] = params
+    return out
+
+
+def call(alias, timeout=180):
+    body = json.dumps({"model": alias, "messages": [{"role": "user", "content": "Say: ready"}],
+                       "max_tokens": 16}).encode()
+    request = urllib.request.Request(LITELLM_URL + "/v1/chat/completions", data=body,
+                                     headers={"Content-Type": "application/json",
+                                              "Authorization": "Bearer " + LITELLM_KEY})
+    started = time.time()
+    try:
+        with urllib.request.urlopen(request, timeout=timeout) as response:
+            answer = json.loads(response.read().decode())
+        return {"ok": True, "answered": answer.get("model") or "", "s": round(time.time() - started, 1)}
+    except Exception as error:                                    # noqa: BLE001 - any failure is data
+        detail = ""
+        if hasattr(error, "read"):
+            try:
+                detail = error.read().decode()[:160]
+            except Exception:                                     # noqa: BLE001
+                detail = ""
+        return {"ok": False, "s": round(time.time() - started, 1),
+                "error": (type(error).__name__ + " " + (detail or str(error)[:100])).strip()}
+
+
+def kind_of(error):
+    """failing | throttled | slow - the three ways a call can fail, which mean different things.
+
+    429 is the most common and the least interesting: a free allowance is spent and will be back. Treating
+    it as death is how a chain loses a working route during a busy hour.
+    """
+    lowered = (error or "").lower()
+    if "429" in lowered or "ratelimit" in lowered.replace(" ", "") or "rate limit" in lowered:
+        return "throttled"
+    if "timed out" in lowered or "timeout" in lowered:
+        return "slow"
+    return "failing"
+
+
+def subscription_window(basket, rows=None):
+    """`(kind, percent)` of the most used window given as a share, in the basket's quota-state row, else None.
+
+    `purse_capacity()` in `model-plan` reads the same state for the same reason: for a flat-rate
+    subscription this percentage is the real signal, not the dollar column."""
+    import quota_state
+    rows = quota_state.load() if rows is None else rows
+    found = [(percent, kind) for kind, percent, _stop, _reset, _usd in quota_state.percent_windows(rows.get(basket))]
+    if not found:
+        return None
+    percent, kind = max(found)
+    return kind, percent
+
+
+def budgets():
+    """[(alias, spent, cap, basket)] for paid deployments with a daily allowance.
+
+    `basket` is the allowance the deployment spends when that basket is a subscription (its quota-state row has windows
+    given as a share used), else ''. Its dollar `spent` is always 0 (see the note above), so the caller reports the
+    subscription's own window share for those instead of treating an unmovable $0.00 as "0% used".
+    """
+    caps = {}
+    rows = None
+    for item in (api("/model/info") or {}).get("data") or []:
+        params = item.get("litellm_params") or {}
+        if params.get("max_budget"):
+            basket = provider_map.basket_of_params(params) or ""
+            if rows is None:
+                import quota_state
+                rows = quota_state.load()
+            caps[item.get("model_name")] = (str(params.get("model") or "").split("/", 1)[-1],
+                                            float(params["max_budget"]),
+                                            basket if subscription_window(basket, rows) else "")
+    if not caps:
+        return []
+    today = day_window.key_in(None, time.time())      # the day the gateway's spend log dates its rows (UTC), not the host clock's
+    spent = {}
+    try:
+        for row in api("/spend/logs", {"start_date": today, "end_date": today}) or []:
+            models = row.get("models") or {}
+            if isinstance(models, str):
+                models = json.loads(models)
+            for name, value in models.items():
+                spent[name] = spent.get(name, 0.0) + float(value or 0)
+    except Exception:                                             # noqa: BLE001 - no spend log is fine
+        pass
+    return [(alias, spent.get(model, 0.0), cap, basket)
+            for alias, (model, cap, basket) in sorted(caps.items())]
+
+
+def load_state():
+    return gateway_store.read_json(STATE, {})
+
+
+def save_state(data):
+    try:
+        gateway_store.write_json(STATE, data)
+    except OSError as error:
+        print("  [!] the state could not be saved: %s" % str(error)[:100])
+
+
+def save_verdicts(verdicts, conf):
+    """Write what we learned into the prober's store, keyed the way the planner reads it."""
+    if not verdicts or not os.path.isdir(os.path.dirname(PROBE_STORE)):
+        return
+    changes = {}
+    now = int(time.time())
+    stamp = time.strftime("%Y-%m-%d %H:%M")
+    for alias, verdict in verdicts.items():
+        model = conf.get(alias) or ""
+        params = dict(_PARAMS.get(alias) or {}, model=model)
+        # Filed under the provider the deployment's endpoint proves (`store_basket_of_params`: `identity.of_params`, a sure answer only), the name the
+        # planner's `stored_probe` reads (`names_of` of the row's provider). The route's prefix word filed every OpenAI-compatible provider's verdict
+        # under `openai`, which no reader asks for; a deployment nobody is sure of is not filed - a guess is never written down.
+        basket = provider_map.store_basket_of_params(params)
+        bare = provider_map.upstream_id(params)
+        if not basket or not bare:
+            continue
+        changes["%s|%s" % (basket, bare)] = dict(verdict, ts=now, when=stamp, via="model-watch")
+    try:
+        tool_probe.update_probes(changes, PROBE_STORE)
+        print("  (%d verdicts written into %s)" % (len(verdicts), PROBE_STORE))
+    except OSError as error:
+        print("  [!] the verdicts could not be saved: %s" % str(error)[:90])
+
+
+def prune_dead(verdicts, state):
+    """Drop links that failed this sweep and the previous one from every chain. Returns what went.
+
+    Twice, not once: a single failure is as likely to be a rate limit as a dead model, and removing a link
+    on one bad minute is how a chain loses a route that was fine an hour later.
+
+    What may not be dropped at all is `prune_guard`'s judgment - the same call `model-prune` makes before
+    it removes an alias, rather than a second copy of it that would drift from it the way this tool itself
+    was found drifted into two copies. The local floor and the keep-list are settled once
+    for the whole sweep, because they are properties of a name. The last-surviving-link question is asked
+    per chain, because a chain is the level this tool removes at: a chain that would be emptied is left
+    exactly as it was. An empty chain is not safer than a chain with a dead link in it - `model-prune`
+    does not leave `alias: []` behind either, and something has to answer.
+    """
+    failing = {alias for alias, verdict in verdicts.items()
+               if not verdict.get("ok") and not verdict.get("slow")}
+    previous = set(state.get("__failing__") or [])
+    twice = sorted(failing & previous)
+    state["__failing__"] = sorted(failing)
+    if not twice or not os.path.exists(CONFIG_PATH):
+        return []
+    try:
+        import yaml
+        config = yaml.safe_load(io.open(CONFIG_PATH, encoding="utf-8").read()) or {}
+    except Exception as error:                                    # noqa: BLE001
+        print("  [!] the config could not be read: %s" % str(error)[:80])
+        return []
+
+    keep_list = prune_guard.keep_aliases()
+    local = prune_guard.local_aliases(config)
+    doomed = set()
+    for name in twice:
+        why = prune_guard.protected_by(name, keep_list, local)
+        if why:
+            print("  %s has failed twice, but it is %s - left in every chain" % (name, why))
+        else:
+            doomed.add(name)
+    if not doomed:
+        return []
+
+    removed = []
+    for item in (config.get("router_settings") or {}).get("fallbacks") or []:
+        if not isinstance(item, dict):
+            continue
+        for alias, chain in list(item.items()):
+            if not isinstance(chain, list):
+                continue
+            survivors = [name for name in chain if name not in doomed]
+            gone = []
+            for name in chain:
+                if name not in doomed:
+                    continue
+                why = prune_guard.refusal(name, survivors, keep_list, local)
+                if why:
+                    print("  `%s`: %s has failed twice, but it is %s - the chain is left as it was"
+                          % (alias, name, why))
+                else:
+                    gone.append(name)
+            if gone:
+                removed.append((alias, gone))
+    if not removed:
+        return []
+    dropped = dict(removed)
+
+    def drop_links(cfg):
+        for item in (cfg.get("router_settings") or {}).get("fallbacks") or []:
+            for alias, chain in list(item.items() if isinstance(item, dict) else ()):
+                if alias in dropped and isinstance(chain, list):
+                    item[alias] = [name for name in chain if name not in dropped[alias]]
+
+    try:
+        # Taking a dead link out leaves the rest in the planner's own order; the store checks that and nothing else changes.
+        gateway_store.update_config(drop_links, "model-watch", path=CONFIG_PATH, reload="now")
+        print("  dead links removed from %d chain(s); the running proxy applies a chain edit itself" % len(removed))
+    except Exception as error:                                    # noqa: BLE001
+        print("  [!] the chains could not be edited: %s" % str(error)[:90])
+        return []
+    return [(alias, ", ".join(gone)) for alias, gone in removed]
+
+
+def write_report(problems, money, lanes, deep, pruned, always, throttled=(), slow=()):
+    """The whole point of the split: what was measured, in a file, with a version on it."""
+    report = {
+        "version": REPORT_VERSION,
+        "written": int(time.time()),
+        "day": day_window.key_in(None, time.time()),
+        "gateway": LITELLM_URL,
+        "problems": problems,
+        # Separate lists on purpose: a spent allowance and a dead model both stop work, but only one of them
+        # is worth waking somebody for, and only one means the chain has to change.
+        "throttled": list(throttled),
+        "slow": list(slow),
+        "money": money,
+        "lanes": lanes,
+        "deep": bool(deep),
+        "pruned": [{"alias": alias, "removed": gone} for alias, gone in pruned],
+        # A consumer decides whether to speak; `--always` is how a person asks for a report anyway.
+        "always": bool(always),
+    }
+    gateway_store.write_json(REPORT, report)
+    print("  report: %s (%d problem(s), %d rate-limited, %d slow, %d spend note(s))"
+          % (REPORT, len(problems), len(report["throttled"]), len(report["slow"]), len(money)))
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument("--always", action="store_true",
+                        help="mark the report so a consumer reports even when nothing is wrong")
+    parser.add_argument("--deep", action="store_true",
+                        help="sweep every link in every chain, not only the lane heads")
+    parser.add_argument("--deep-days", type=int, default=DEEP_EVERY_DAYS,
+                        help="how often the full sweep runs by itself (default every %d days)"
+                             % DEEP_EVERY_DAYS)
+    parser.add_argument("--no-prune", action="store_true",
+                        help="measure only; leave twice-dead links in the chains")
+    parser.add_argument("--print", dest="show", action="store_true",
+                        help="measure and print; write no report and touch no config")
+    args = parser.parse_args()
+
+    if not LITELLM_KEY:
+        print("no gateway key in %s - there is nothing to measure with" % ENV_FILE)
+        return 1
+    try:
+        conf = configured()
+    except Exception as error:                                    # noqa: BLE001
+        print("the proxy did not answer /model/info: %s" % str(error)[:120])
+        return 1
+    if not conf:
+        print("the proxy has no models configured - nothing to check")
+        return 0
+
+    problems, lines, lanes = [], [], {}
+    throttled, slow = [], []
+    verdicts = {}
+    for alias in ROLES:
+        if alias not in conf:
+            problems.append("`%s` is not an alias in the proxy" % alias)
+            lines.append("  %-10s NOT IN THE CONFIG" % alias)
+            lanes[alias] = {"ok": False, "reason": "absent from the config"}
+            continue
+        primary = conf[alias]
+        answer = call(alias)
+        if not answer["ok"]:
+            kind = kind_of(answer.get("error"))
+            if kind == "throttled":
+                throttled.append("`%s` is rate-limited right now" % alias)
+            elif kind == "slow":
+                slow.append("`%s` timed out" % alias)
+            else:
+                problems.append("`%s` did not answer: %s" % (alias, answer["error"][:80]))
+            lines.append("  %-10s %-9s %s" % (alias, kind.upper(), answer["error"][:56]))
+            # `slow` in a verdict means "do not prune this": prune_dead and the planner both read it, and a
+            # throttled link is exactly as unsafe to remove as a slow one.
+            verdicts[alias] = {"ok": False, "error": answer["error"][:120], "kind": kind,
+                               "slow": kind != "failing", "latency": int(answer["s"] * 1000)}
+            lanes[alias] = {"ok": False, "kind": kind, "primary": primary,
+                            "error": answer["error"][:120], "seconds": answer["s"]}
+            continue
+        verdicts[alias] = {"ok": True, "latency": int(answer["s"] * 1000),
+                           "answered": answer["answered"]}
+        answered = answer["answered"]
+        same = answered.split("/")[-1] == primary.split("/")[-1]
+        lanes[alias] = {"ok": True, "primary": primary, "answered": answered,
+                        "seconds": answer["s"], "on_primary": same}
+        lines.append("  %-10s %-42s %5.1fs %s"
+                     % (alias, answered[:42], answer["s"], "" if same else "<- a fallback answered"))
+        if not same:
+            problems.append("`%s`: the primary `%s` is not answering, `%s` is"
+                            % (alias, primary.split("/")[-1], answered.split("/")[-1]))
+
+    print("== the lanes")
+    for line in lines:
+        print(line)
+
+    # The full sweep: every alias, paced, on its own schedule. Fallbacks fail silently by nature - nothing
+    # calls them until the thing in front has already gone.
+    state = load_state()
+    due = args.deep or (not state.get("__last_deep__")) or (
+        (time.time() - float(state.get("__last_deep__") or 0)) > args.deep_days * 86400)
+    deep_lines, deep_problems = [], []
+    if due:
+        print()
+        print("== the whole chains (every %d days)" % args.deep_days)
+        # Not chat models: a chat completion against them is invalid by construction.
+        NON_CHAT = ("transcribe", "image", "image-pro", "whisper", "embed")
+        for alias in sorted(conf):
+            if alias in ROLES or any(word in alias for word in NON_CHAT):
+                continue
+            answer = call(alias, timeout=DEEP_TIMEOUT)
+            time.sleep(DEEP_PACE)
+            if answer["ok"]:
+                deep_lines.append("  %-22s %-40s %5.1fs" % (alias, answer["answered"][:40], answer["s"]))
+                verdicts[alias] = {"ok": True, "latency": int(answer["s"] * 1000),
+                                   "answered": answer["answered"]}
+                continue
+            error = answer.get("error", "")
+            kind = kind_of(error)
+            deep_lines.append("  %-22s %-9s %s" % (alias, kind, error[:50]))
+            verdicts[alias] = {"ok": False, "kind": kind, "slow": kind != "failing",
+                               "error": error[:120], "latency": int(answer["s"] * 1000)}
+            if kind == "failing":
+                deep_problems.append("`%s` is not answering: %s" % (alias, error[:70]))
+            elif kind == "throttled":
+                throttled.append("`%s` is rate-limited" % alias)
+            else:
+                slow.append("`%s` timed out" % alias)
+        for line in deep_lines:
+            print(line)
+        print("  %d link(s) checked: %d failing, %d rate-limited, %d slow"
+              % (len(deep_lines), len(deep_problems),
+                 sum(1 for line in deep_lines if "throttled" in line),
+                 sum(1 for line in deep_lines if " slow " in line)))
+        problems += deep_problems
+
+    money = []
+    print()
+    print("== paid ceilings today")
+    try:
+        ceilings = budgets()
+    except Exception as error:                                    # noqa: BLE001
+        # Every lane has already been measured at this point and the report is written below, so a
+        # spend read that failed is one missing section rather than a reason to discard the run.
+        # It fails routinely: `budgets()` asks the proxy for `/model/info` a second time, and
+        # `model-repair` restarts the proxy on its own schedule. Measured on 104, 2026-09-13 18:33 -
+        # an uncaught URLError here threw away a completed sweep of all seven lanes.
+        print("  the spend ceilings could not be read: %s" % str(error)[:90])
+        ceilings = []
+    for alias, used, cap, basket in ceilings:
+        if basket:
+            window = subscription_window(basket)
+            if window is None:
+                print("  %-22s %s subscription quota unknown (no reading in the quota state)" % (alias, basket))
+                continue
+            print("  %-22s %.0f%% of %s's %s quota (subscription, not $)" % (alias, window[1], basket, window[0]))
+            if window[1] >= 80:
+                money.append("`%s` (%s) has spent %.0f%% of its %s subscription quota"
+                             % (alias, basket, window[1], window[0]))
+            continue
+        share = (used / cap * 100) if cap else 0
+        print("  %-22s $%.4f of $%.2f  (%.0f%%)" % (alias, used, cap, share))
+        if share >= 80:
+            money.append("`%s` has spent %.0f%% of its ceiling ($%.3f of $%.2f)"
+                         % (alias, share, used, cap))
+
+    if args.show:
+        print()
+        print("  --print: nothing written")
+        return 0
+
+    save_verdicts(verdicts, conf)
+    pruned = [] if args.no_prune else (prune_dead(verdicts, state) if due else [])
+    if pruned:
+        problems.append("removed from the chains (twice in a row without an answer): "
+                        + ", ".join("`%s`" % alias for alias, _ in pruned))
+    if due:
+        state["__last_deep__"] = time.time()
+    save_state(state)
+
+    write_report(problems, money, lanes, due, pruned, args.always, throttled, slow)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -1,0 +1,19 @@
+[Unit]
+Description=Reload litellm, drained, before its own memory growth reaches the kernel OOM line
+# Why: the gateway leaks memory, and a deferred reload never fired before the kernel acted.
+After=litellm.service
+
+[Service]
+EnvironmentFile=-/etc/litellm/hooks.env
+Type=simple
+EnvironmentFile=-/etc/default/litellm-memory-watch
+ExecStart=/usr/local/bin/litellm-memory-watch
+Restart=always
+RestartSec=10
+Nice=5
+# The watcher reads two cgroup files every INTERVAL seconds and, only over the line and past the
+# cooldown, runs one litellm-reload. If it ever needs more than this, that is the next thing to catch.
+MemoryMax=64M
+
+[Install]
+WantedBy=multi-user.target

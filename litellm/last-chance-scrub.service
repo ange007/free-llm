@@ -1,0 +1,12 @@
+[Unit]
+Description=Take any last-chance provider out of the lanes it must not be in
+# Silent when the live
+# config is clean; one warn notice and one litellm reload when it removes something.
+After=litellm.service
+
+[Service]
+EnvironmentFile=-/etc/litellm/hooks.env
+Type=oneshot
+ExecStart=/usr/local/bin/last-chance-scrub
+Nice=10
+TimeoutStartSec=1000

@@ -1,0 +1,289 @@
+#!/usr/bin/env python3
+"""Ask a model one trivial question, straight at its provider, and time it.
+
+Rankings and catalogs describe models; they do not describe whether a provider is serving one today. GLM-5.2
+has the best free index we can reach (51) and NVIDIA lists it with 40 requests a minute — and a one-word
+question timed out at 100 s, while NVIDIA's own nemotron answered in 4.0 s on the same key. Gemma behaved the
+same way there, though Google serves it in 1.4 s. So «available» and «warm» are different facts, and only a
+call can tell them apart.
+
+Deliberately direct, not through LiteLLM: an alias carries a fallback chain, so a slow alias measures the
+chain. The first attempt at this measured `glm` and waited ten minutes for a cascade of a dozen models.
+
+Results are cached in /etc/litellm/probe.json — model -> ok, latency, when, error — and are what
+`model-plan --verify` uses to drop a pick that does not answer and take the next one.
+"""
+import argparse
+import io
+import json
+import os
+import subprocess
+import sys
+import time
+import urllib.error
+import urllib.request
+
+# One identity for every outbound request in this process. `urllib` otherwise announces
+# `Python-urllib/3.x`, which a CDN in front of a provider's API answers with 403 - Cerebras did, with a key
+# that works. Installed as the default opener so helper functions get it too.
+def _install_user_agent():
+    opener = urllib.request.build_opener()
+    opener.addheaders = [("User-Agent", "free-llm/1.0 (+https://github.com/free-llm; model routing gateway)")]
+    urllib.request.install_opener(opener)
+
+
+_install_user_agent()
+
+for _base in (os.path.dirname(os.path.abspath(__file__)), "/usr/local/lib/free-llm", "/etc/litellm"):
+    if os.path.isdir(_base) and _base not in sys.path:
+        sys.path.append(_base)
+import tool_probe                                                # noqa: E402  (the one owner of probe.json and the probe-spend ledger)
+import provider_map                                              # noqa: E402  (tool_probe has put it on sys.path; `serving_headers`)
+try:
+    import plan_limits                                           # noqa: E402  (a model ONE account refuses: the one reading, and the store the planner reads)
+except Exception:                                                # noqa: BLE001 - without it a refusal stays a probe verdict only
+    plan_limits = None
+
+ENV = "/etc/litellm/.env"
+OUT = tool_probe.PROBE_STORE
+PROMPT = "Say one word: ready"
+
+# Every provider here speaks the OpenAI shape; Google only under its /openai/ path.
+REGISTRY = "/etc/litellm/providers-registry.json"
+
+def _resolve_env_ref(base, env_file="/etc/litellm/.env"):
+    """`base` with an `os.environ/NAME` reference read from the gateway's `.env`, or "" when it is not set.
+
+    Cloudflare's endpoint carries the account id, so the registry names it `os.environ/CLOUDFLARE_API_BASE`
+    and `provider-apply` writes the value. LiteLLM resolves that form itself; this probe calls the URL
+    directly, and took the literal text for a URL (2026-09-30: `unknown url type`, which stopped the whole
+    `model-plan --verify`)."""
+    base = str(base or "")
+    if not base.startswith("os.environ/"):
+        return base
+    name = base.split("/", 1)[1]
+    value = os.environ.get(name, "")
+    if not value:
+        try:
+            for line in io.open(env_file, encoding="utf-8"):
+                if line.startswith(name + "="):
+                    value = line.split("=", 1)[1].strip().strip('"')
+        except OSError:
+            value = ""
+    return value if value.startswith(("http://", "https://")) else ""
+
+
+def _endpoints():
+    """{basket: (chat-completions URL, key env)}: `provider_map.chat_endpoints`, the registry's own table (the OpenAI-compatible base of every
+    entry - its `adapter.openai_base` where its `api_base` is no such path - and its key variable), an `os.environ/` base read from the gateway's
+    `.env`. Keyed by the allowance basket, the name the catalogue, the policy and the chains use. A provider added to the registry is probe-able
+    at once; there is no hand-written table to keep beside it."""
+    try:
+        return provider_map.chat_endpoints(lambda name: _resolve_env_ref("os.environ/" + name))
+    except Exception as error:                                    # noqa: BLE001
+        # Say it. A table that silently came back empty once hid forty-four providers.
+        sys.stderr.write("  [!] the provider registry could not be read: %s\n" % str(error)[:100])
+        return {}
+
+
+ENDPOINTS = _endpoints()
+
+
+def key(name):
+    if not name:
+        return "local"
+    try:
+        return subprocess.check_output(
+            ["bash", "-c", "grep -m1 -E '^%s=' %s | cut -d= -f2- | tr -d '\"'" % (name, ENV)]
+        ).decode().strip()
+    except subprocess.CalledProcessError:
+        return ""
+
+
+def _spent_note(provider, model):
+    """Why a direct call to this provider must not be made now (its allowance is spent), else "".
+    `quota_gate.py` is the one reader of that state; no module or no verdict is "ask"."""
+    try:
+        import importlib.util
+        for base in ("/etc/litellm", os.path.dirname(os.path.abspath(__file__))):
+            path = os.path.join(base, "quota_gate.py")
+            if os.path.isfile(path):
+                spec = importlib.util.spec_from_file_location("quota_gate_for_probe", path)
+                module = importlib.util.module_from_spec(spec)
+                spec.loader.exec_module(module)
+                hit = module.provider_spent(provider, model)
+                return ("skipped: %s - not asked until %s" % (
+                    hit[1], time.strftime("%Y-%m-%d %H:%M UTC", time.gmtime(hit[0])))) if hit else ""
+    except Exception:                                         # noqa: BLE001
+        pass
+    return ""
+
+
+def probe(provider, model, timeout=30, max_tokens=32):
+    """One call. Returns ok/latency/error — never raises, because a dead provider is a result."""
+    if provider not in ENDPOINTS:
+        return {"ok": False, "error": "unknown service %s" % provider, "latency": 0}
+    url, keyvar = ENDPOINTS[provider]
+    # A provider known to be spent is
+    # not asked (the router's quota_gate reads the same state). Not a verdict on the model: `skipped` is set
+    # so probe_cached does not store it and callers read it as "no answer", not "dead".
+    skipped = _spent_note(provider, model)
+    if skipped:
+        return {"ok": False, "skipped": True, "latency": 0, "error": skipped}
+    k = key(keyvar)
+    if keyvar and not k:
+        return {"ok": False, "error": "no key %s" % keyvar, "latency": 0}
+    body = {"model": model, "messages": [{"role": "user", "content": PROMPT}],
+            "max_tokens": max_tokens, "temperature": 0}
+    # Some models accept only their own sampling settings (Kimi K3: "only 1 is allowed for this model"),
+    # and insisting on determinism would declare them dead. Below, on a 400 about temperature, we ask differently.
+    plain_body = {k: v for k, v in body.items() if k != "temperature"}
+    headers = {"Content-Type": "application/json"}
+    headers.update(provider_map.serving_headers(url))      # what this endpoint requires (a session label, where it routes by one)
+    if keyvar:
+        headers["Authorization"] = "Bearer " + k
+    # Cloudflare answers 403 (error 1010) to a request with no User-Agent, which is why every Groq
+    # probe failed while the same call through the proxy worked.
+    def _send(payload):
+        return urllib.request.Request(url, data=json.dumps(payload).encode(), headers=headers)
+    req = _send(body)
+    req.add_header("User-Agent", "model-probe/1.0")
+    t0 = time.time()
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            d = json.loads(resp.read().decode())
+        took = int((time.time() - t0) * 1000)
+        ch = (d.get("choices") or [{}])[0]
+        text = ((ch.get("message") or {}).get("content") or "").strip()
+        usage = d.get("usage") or {}
+        tool_probe.record_probe_spend(provider, usage.get("total_tokens"))   # a direct call spends a quota the gateway cannot see
+        # an empty answer is a failure even at HTTP 200: a reasoning model that spent the whole
+        # budget on thought returns nothing usable, and a tier built on it looks broken at random
+        if not text:
+            return {"ok": False, "latency": took, "empty": True,
+                    "finish": ch.get("finish_reason"),
+                    "error": "empty answer (finish=%s, output %s, budget %d)" % (
+                        ch.get("finish_reason"), usage.get("completion_tokens"), max_tokens)}
+        return {"ok": True, "latency": took, "out": usage.get("completion_tokens"),
+                "text": " ".join(text.split())[:40]}
+    except urllib.error.HTTPError as e:
+        detail = ""
+        try:
+            detail = e.read().decode()[:400]
+        except Exception:
+            pass
+        # Kimi K3 answers "only 1 is allowed for this model" to temperature=0. Insisting on determinism
+        # would declare such a model dead, so we ask again with its own settings.
+        if "temperature" in detail.lower():
+            # Models with mandatory reasoning spend the whole budget on it: at 32 tokens the answer
+            # comes out empty, and a retry looks like the same refusal. Give it room.
+            roomy = dict(plain_body, max_tokens=max(max_tokens, 400))
+            retry = _send(roomy)
+            retry.add_header("User-Agent", "model-probe/1.0")
+            try:
+                with urllib.request.urlopen(retry, timeout=timeout) as again:
+                    d2 = json.loads(again.read().decode())
+                ch2 = (d2.get("choices") or [{}])[0]
+                text2 = ((ch2.get("message") or {}).get("content") or "").strip()
+                usage2 = d2.get("usage") or {}
+                tool_probe.record_probe_spend(provider, usage2.get("total_tokens"))
+                if text2:
+                    return {"ok": True, "latency": int((time.time() - t0) * 1000),
+                            "out": usage2.get("completion_tokens"),
+                            "text": " ".join(text2.split())[:40], "own_sampling": True}
+            except Exception:  # noqa: BLE001 — the second attempt failed too; keep the first error
+                pass
+        return {"ok": False, "latency": int((time.time() - t0) * 1000),
+                "error": "HTTP %s %s" % (e.code, " ".join(detail.split())[:200])}
+    except TimeoutError:
+        # not a failure: the model may well answer, just later than anything else we route to
+        return {"ok": False, "slow": True, "latency": int((time.time() - t0) * 1000),
+                "error": "slower than %d s — to the tail of the chain" % timeout}
+    except Exception as e:
+        msg = type(e).__name__ + (": " + str(e)[:70] if str(e) else "")
+        if "timed out" in msg.lower() or "timeout" in msg.lower():
+            return {"ok": False, "slow": True, "latency": int((time.time() - t0) * 1000),
+                    "error": "slower than %d s — to the tail of the chain" % timeout}
+        return {"ok": False, "latency": int((time.time() - t0) * 1000), "error": msg}
+
+
+def probe_cached(provider, model, timeout=30, max_age=86400, force=False, store=None):
+    """Cached probe: a verdict from today is enough, and a provider does not enjoy being polled."""
+    results = store if store is not None else tool_probe.load_probes(OUT)
+    key_ = "%s|%s" % (provider, model)
+    old = results.get(key_)
+    if old and not force:
+        age = time.time() - (old.get("ts") or 0)
+        if age < max_age:
+            return dict(old, cached=True)
+    r = probe(provider, model, timeout=timeout)
+    if r.get("skipped"):
+        return dict(r, cached=False)           # nothing was asked: nothing is stored, the old verdict stays
+    # a reasoning model can spend a small budget entirely on thought: that is our fault, not its
+    if r.get("empty") and r.get("finish") == "length":
+        r = probe(provider, model, timeout=timeout, max_tokens=512)
+        r["retried_with"] = 512
+    r["ts"] = int(time.time())
+    r["when"] = time.strftime("%Y-%m-%d %H:%M", time.localtime())
+    results[key_] = r
+    try:
+        tool_probe.update_probes({key_: r}, OUT)           # this verdict only: what model-watch wrote since we loaded stays
+    except OSError as e:
+        print("  [!!] could not write %s: %s" % (OUT, e), file=sys.stderr)
+    file_refusal(provider, model, r)
+    return dict(r, cached=False)
+
+
+def file_refusal(provider, model, result):
+    """A probe refused because the account does not serve THIS model (`plan_limits.model_refusal`) is filed where the planner and the
+    gateway read a refused model (`plan_limits.refuse`, under the provider's key NAME). A keyless (local) endpoint files nothing."""
+    keyvar = (ENDPOINTS.get(provider) or ("", ""))[1]
+    why = plan_limits.model_refusal(None, result.get("error")) if plan_limits is not None and keyvar and result.get("ok") is False else ""
+    if why:
+        now = time.time()
+        plan_limits.update(lambda store: plan_limits.refuse(store, keyvar, model, provider, why, now))
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    ap.add_argument("models", nargs="*", help="service:model, e.g. nim:z-ai/glm-5.2")
+    ap.add_argument("--timeout", type=int, default=30, help="how long to wait for an answer, in seconds")
+    ap.add_argument("--force", action="store_true", help="ignore the cache")
+    ap.add_argument("--list", action="store_true", help="show the stored results")
+    ap.add_argument("--endpoints", action="store_true",
+                        help="print the resolved provider table as JSON (what other tools should ask for)")
+    args = ap.parse_args()
+
+    if args.endpoints:
+        # One place holds the table; everything else asks. `model-context-bench` used to read this file with
+        # a regex, which cannot see what the registry adds at runtime.
+        print(json.dumps(ENDPOINTS, ensure_ascii=False, indent=1, sort_keys=True))
+        return 0
+
+    results = tool_probe.load_probes(OUT)
+    if args.list or not args.models:
+        if not results:
+            print("No measurements yet. Example: model-probe nim:z-ai/glm-5.2 google:gemini-3.5-flash")
+            return 0
+        print("%-52s %-6s %8s  %s" % ("model", "state", "ms", "when / why"))
+        for k, r in sorted(results.items(), key=lambda kv: (not kv[1].get("ok"), kv[0])):
+            state = "ok" if r.get("ok") else "FAIL"
+            note = r.get("when", "") if r.get("ok") else (r.get("error") or "")[:60]
+            print("%-52s %-6s %8s  %s" % (k[:52], state, r.get("latency"), note))
+        return 0
+
+    for spec in args.models:
+        if ":" not in spec:
+            print("  %-52s expected service:model" % spec)
+            continue
+        provider, model = spec.split(":", 1)
+        r = probe_cached(provider, model, timeout=args.timeout, force=args.force, store=results)
+        mark = "ok  " if r.get("ok") else "FAIL"
+        extra = ("«%s»" % r.get("text")) if r.get("ok") else (r.get("error") or "")
+        print("  %-46s %s %6s ms  %s%s" % (spec[:46], mark, r.get("latency"), extra,
+                                          "  (cached)" if r.get("cached") else ""))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

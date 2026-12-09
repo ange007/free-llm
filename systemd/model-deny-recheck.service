@@ -1,0 +1,9 @@
+[Unit]
+Description=Nightly re-measurement of denies in the policy (lifts one once it has earned it, puts it back if it relapses)
+After=network-online.target
+
+[Service]
+Type=oneshot
+EnvironmentFile=/etc/litellm/.env
+ExecStart=/usr/local/bin/model-daily-cap --recheck --recheck-max 3
+TimeoutStartSec=1800

@@ -1,0 +1,2548 @@
+{
+ "version": 4,
+ "note": "What a provider needs to be added, in one place: the env variable the gateway reads, the prefix LiteLLM routes with, the base URL where it is not the default, and whether it is free. The panel renders this; `provider-apply` validates against it and refuses anything not named here. Seeded from what free-claude-code wires (github.com/Alishahryar1/free-claude-code) filtered to what we would actually route to. `allowance` is the basket a provider's numbers arrive under in usage.json - the catalogue's name for it, which is not always the LiteLLM id. `class` groups providers by what they behave like - see `classes` - so a new OpenAI-compatible endpoint is a base URL and a key rather than a paragraph, and its models are discovered with `provider-discover` instead of typed. v3 adds the 27 providers of free-claude-code's catalogue we did not have, grouped by how they are paid for. None of them arrives as free capacity: upstream documents no allowances, so each carries `free: false`, our own ceiling, and a `limits.source` that says whose number it is. v4 replaces the `free` boolean as the answer to \"what does it cost\" with `access` (free_tier|usage_based|subscription|cloud_account|local|unknown) plus filterable `tags`; `free` is kept in step with `access == free_tier` for the tools that read it. Two flags were corrected against the providers' own terms: chutes is not free, GitHub Copilot has a free plan. `free` covers `local` as well as `free_tier`: it is the flag provider-apply reads to register a provider as paid, and a process on this machine has no allowance to spend. Every tool that has to name a provider from a route, a host or a basket reads this file through `provider_map.py`, so a quirk is data here and never a name in code: `route_prefix` (the prefix the planner writes where it is not `prefix`), `hosts` (more endpoints than `api_base` gives), `host_owner` (the entry a host several entries share, or a generic `openai/` route with no endpoint, is filed under), `store_basket` (the name the bench and probe stores use where it is not the allowance) and `adapter` (`reset: calendar_month` where an allowance renews by the month, `day_zone` where a day starts in another time zone, and a local runtime's `num_ctx`, `output_reserve`, `params`, `env_alias`). `aliases` are the names an account was filed under before it was renamed (`openrouter-free` is `openrouter`): a stored record or a policy line that still carries one is read as this account until `allowance-rename --apply` has moved it, and nothing writes an alias. An allowance, an id and an alias name one account each, never two. `lib/identity.py` reads two more keys: `endpoint` (default ports, request paths and generic prefixes) and `model_words` (word lists by role; `snapshot` holds regular-expression fragments, the rest plain words).",
+ "endpoint": {
+  "default_ports": {
+   "https": 443,
+   "http": 80
+  },
+  "request_suffixes": [
+   "/chat/completions",
+   "/completions",
+   "/embeddings",
+   "/responses",
+   "/messages"
+  ],
+  "generic_prefixes": [
+   "openai"
+  ]
+ },
+ "model_words": {
+  "weights_tail": [
+   "bf16",
+   "fp16",
+   "fp8",
+   "fp4",
+   "nvfp4",
+   "int4",
+   "int8",
+   "awq",
+   "gptq",
+   "gguf",
+   "mlx",
+   "q4",
+   "q8",
+   "w4a16",
+   "w8a8",
+   "hf",
+   "instruct",
+   "it",
+   "chat",
+   "latest",
+   "free",
+   "cloud",
+   "batch",
+   "thinking-off",
+   "fp8-fast",
+   "instruct-turbo",
+   "it-turbo"
+  ],
+  "inline_noise": [
+   "instruct",
+   "it",
+   "chat"
+  ],
+  "mode_tail": [
+   "thinking",
+   "reasoning"
+  ],
+  "serving_tags": [
+   "free",
+   "latest",
+   "cloud",
+   "batch",
+   "beta",
+   "extended",
+   "thinking",
+   "online",
+   "floor",
+   "nitro",
+   "exacto"
+  ],
+  "snapshot": [
+   "\\d{8}",
+   "\\d{6}",
+   "\\d{4}",
+   "\\d{2}-\\d{4}",
+   "\\d{4}-\\d{2}-\\d{2}",
+   "\\d{2}-\\d{2}",
+   "preview",
+   "exp",
+   "experimental",
+   "latest",
+   "beta",
+   "alpha",
+   "rc\\d*"
+  ],
+  "dash_noise": [
+   "bf16",
+   "fp16",
+   "fp8",
+   "fp4",
+   "nvfp4",
+   "int4",
+   "int8",
+   "awq",
+   "gptq",
+   "gguf",
+   "instruct",
+   "it",
+   "chat",
+   "latest",
+   "free",
+   "preview"
+  ],
+  "flat_stem": [
+   "nvfp4",
+   "fp8",
+   "fp4",
+   "bf16",
+   "fp16",
+   "int4",
+   "int8",
+   "awq",
+   "gptq",
+   "gguf"
+  ],
+  "rating_variant": [
+   "nvfp4",
+   "mxfp4",
+   "fp4",
+   "fp8",
+   "fp16",
+   "bf16",
+   "int4",
+   "int8",
+   "w4a16",
+   "w8a8",
+   "awq",
+   "gptq",
+   "gguf",
+   "mlx",
+   "q4km",
+   "q4ks",
+   "q5km",
+   "q6k",
+   "q80",
+   "q8",
+   "q4"
+  ]
+ },
+ "providers": [
+  {
+   "id": "nvidia_nim",
+   "name": "NVIDIA NIM",
+   "env": [
+    "NVIDIA_NIM_API_KEY"
+   ],
+   "prefix": "nvidia_nim/",
+   "api_base": "https://integrate.api.nvidia.com/v1",
+   "free": true,
+   "installed": true,
+   "limits_doc": "https://build.nvidia.com/explore/discover",
+   "why": "the widest free catalogue we have (81 models), and one allowance shared across all of them - which is why a second free provider matters more than a bigger one",
+   "allowance": "nim",
+   "class": "openai_compatible",
+   "limits": {
+    "rpm": 40,
+    "day": 57600,
+    "our_day": 20000,
+    "source": "documented: 40 requests a minute; the daily figure is what we have observed"
+   },
+   "access": "free_tier",
+   "access_source": "measured: 81 models on one no-cost developer allowance, our main lane",
+   "tags": [
+    "free-tier",
+    "openai-compatible"
+   ],
+   "route": "from_litellm",
+   "route_source": "derived 2026-09-14 from LiteLLM's model map; `provider-audit` re-checks it against the installed package on the gateway",
+   "adapter": {
+    "listing": {}
+   }
+  },
+  {
+   "id": "openrouter",
+   "name": "OpenRouter",
+   "env": [
+    "OPENROUTER_API_KEY"
+   ],
+   "prefix": "openrouter/",
+   "aliases": [
+    "openrouter-free"
+   ],
+   "adapter": {
+    "quota": {
+     "billing": "metered",
+     "guard": {
+      "daily_usd": 0.3,
+      "floor_usd": 1.0
+     },
+     "meters": [
+      {
+       "kind": "free band",
+       "source": "http",
+       "url": "https://openrouter.ai/api/v1/auth/key",
+       "auth": "bearer",
+       "root": "data",
+       "fields": {
+        "left": "free_model_daily_requests.remaining",
+        "limit": "free_model_daily_requests.limit"
+       },
+       "extras": {
+        "daily_usd": "usage_daily",
+        "weekly_usd": "usage_weekly"
+       },
+       "unit": "requests",
+       "reset": {
+        "calendar": "day"
+       },
+       "free_only": true,
+       "spent_words": "free-models-per-day|openrouter_free_tier_daily"
+      },
+      {
+       "kind": "credit",
+       "source": "http",
+       "url": "https://openrouter.ai/api/v1/credits",
+       "auth": "bearer",
+       "root": "data",
+       "fields": {
+        "limit": "total_credits",
+        "used": "total_usage"
+       },
+       "unit": "usd",
+       "hold": false
+      }
+     ]
+    },
+    "key_check": "https://openrouter.ai/api/v1/auth/key",
+    "listing": {
+     "auth": "none"
+    }
+   },
+   "api_base": "https://openrouter.ai/api/v1",
+   "free": true,
+   "installed": true,
+   "limits_doc": "https://openrouter.ai/docs/limits",
+   "why": "the `:free` variants of many models; a daily request band that resets at 00:00 UTC",
+   "allowance": "openrouter",
+   "class": "aggregator",
+   "limits": {
+    "rpm": 20,
+    "day": 1000,
+    "our_day": 800,
+    "source": "documented: 1000 free requests a day with credits on the account, 20/min"
+   },
+   "access": "free_tier_topup",
+   "access_source": "measured: the `:free` basket answers without a balance; a one-time top-up of 10 USD raises the free models from 50 to 1000 requests a day (openrouter.ai/docs/limits) - already spent on our key, so the live band reads 1000",
+   "free_tier": {
+    "models": [
+     "*:free",
+     "free"
+    ],
+    "limits": {
+     "rpm": 20,
+     "rpd": 50
+    },
+    "topup": {
+     "usd": 10,
+     "once": true,
+     "limits": {
+      "rpm": 20,
+      "rpd": 1000
+     }
+    },
+    "source": "https://openrouter.ai/docs/limits"
+   },
+   "tags": [
+    "aggregator",
+    "credits",
+    "free-tier"
+   ],
+   "route": "from_litellm",
+   "route_source": "derived 2026-09-14 from LiteLLM's model map; `provider-audit` re-checks it against the installed package on the gateway"
+  },
+  {
+   "id": "google",
+   "name": "Google AI Studio (Gemini)",
+   "env": [
+    "GEMINI_API_KEY"
+   ],
+   "prefix": "gemini/",
+   "api_base": null,
+   "hosts": [
+    "generativelanguage.googleapis.com"
+   ],
+   "adapter": {
+    "day_zone": "America/Los_Angeles",
+    "day_zone_source": "https://ai.google.dev/gemini-api/docs/rate-limits, read 2026-10-20: \"Requests per day (RPD) quotas reset at midnight Pacific time.\" Pacific is DST-aware (PST/PDT), so the day is 23, 24 or 25 hours; the limits are per project, per model",
+    "kinds": {
+     "free": "free[_-]?tier",
+     "paid": "paid[_-]?tier"
+    },
+    "openai_base": "https://generativelanguage.googleapis.com/v1beta/openai",
+    "listing": {
+     "url": "https://generativelanguage.googleapis.com/v1beta/models?pageSize=200",
+     "auth": "query",
+     "key_param": "key",
+     "root": "models",
+     "id": "name",
+     "strip": "models/",
+     "context": "inputTokenLimit",
+     "methods": {
+      "field": "supportedGenerationMethods",
+      "any": [
+       "generateContent"
+      ]
+     }
+    }
+   },
+   "free": true,
+   "installed": true,
+   "limits_doc": "https://ai.google.dev/pricing",
+   "why": "a free tier per model with its own daily counters; strong on long context, weak on tool discipline in our measurements",
+   "allowance": "google",
+   "class": "native",
+   "limits": {
+    "rpm": 15,
+    "tpm": 250000,
+    "day": 14400,
+    "our_day": 4000,
+    "source": "documented per model on the free tier; 250k tokens a minute is the binding one. The day is Pacific (`adapter.day_zone`: https://ai.google.dev/gemini-api/docs/rate-limits, \"Requests per day (RPD) quotas reset at midnight Pacific time\"), not 00:00 UTC"
+   },
+   "access": "free_tier",
+   "access_source": "the Gemini API free tier, measured daily by our own traffic",
+   "tags": [
+    "free-tier",
+    "native-api"
+   ],
+   "route": "from_litellm",
+   "route_source": "derived 2026-09-14 from LiteLLM's model map; `provider-audit` re-checks it against the installed package on the gateway"
+  },
+  {
+   "id": "mistral",
+   "name": "Mistral La Plateforme",
+   "env": [
+    "MISTRAL_API_KEY"
+   ],
+   "prefix": "mistral/",
+   "adapter": {
+    "reset": "calendar_month",
+    "quota": {
+     "billing": "free",
+     "meters": [
+      {
+       "kind": "month",
+       "source": "http",
+       "auth": "bearer",
+       "env": "MISTRAL_ADMIN_API_KEY",
+       "env_optional": true,
+       "url": "https://api.mistral.ai/v1/admin/usage?month={month}&year={year}",
+       "also": [
+        {
+         "url": "https://api.mistral.ai/v1/admin/spend-limit",
+         "into": "spend_limit"
+        }
+       ],
+       "fields": {
+        "used": "total_cost",
+        "limit": "spend_limit.limit",
+        "currency": "currency"
+       },
+       "currency": "USD",
+       "note": "field paths are the documented shape, not yet read from a live admin answer; a wrong path falls back to the estimate and says so",
+       "estimate": {
+        "cost": true
+       },
+       "unit": "usd",
+       "reset": {
+        "calendar": "month"
+       },
+       "period_days": 30
+      }
+     ]
+    },
+    "body": {
+     "prompt_cache_key": "room",
+     "empty_assistant_turn": "fix",
+     "source": "measured on the gateway against api.mistral.ai, 2026-10-03: a stable prefix hit 0-20% of the cache without prompt_cache_key and 99% with the room id as the key; an assistant turn with neither text nor a tool call answers 400 (content \"\", null, or \"\" with tool_calls []), a single space answers 200"
+    },
+    "listing": {
+     "context": "max_context_length"
+    }
+   },
+   "api_base": "https://api.mistral.ai/v1",
+   "free": true,
+   "installed": true,
+   "limits_doc": "https://docs.mistral.ai/deployment/laplateforme/tier/",
+   "why": "free credits, a dollar budget (not a request count): when it is spent every call answers 402 until the month resets; codestral answers fast and abandons agent loops (see agent_unfit). Exact accounting needs a Mistral Admin API key, not the regular API key: put it in MISTRAL_ADMIN_API_KEY (console.mistral.ai, Admin keys); without it the window is our own estimate from the spend log and learns its limit from the first 402",
+   "allowance": "mistral",
+   "class": "openai_compatible",
+   "limits": {
+    "rpm": 30,
+    "tpm": 500000,
+    "day": 2000,
+    "source": "documented free experimentation tier"
+   },
+   "access": "free_tier",
+   "access_source": "free credits, a dollar budget (owner, 2026-10-07): the console marks every model paid and estimates the spend in USD; the budget resets with the calendar month",
+   "tags": [
+    "free-tier",
+    "openai-compatible"
+   ],
+   "route": "from_litellm",
+   "route_source": "derived 2026-09-14 from LiteLLM's model map; `provider-audit` re-checks it against the installed package on the gateway"
+  },
+  {
+   "id": "groq",
+   "name": "Groq",
+   "env": [
+    "GROQ_API_KEY"
+   ],
+   "prefix": "groq/",
+   "api_base": "https://api.groq.com/openai/v1",
+   "free": true,
+   "installed": true,
+   "limits_doc": "https://console.groq.com/docs/rate-limits",
+   "why": "fast, small free daily limits; good for the `fast` lane",
+   "allowance": "groq",
+   "class": "openai_compatible",
+   "limits": {
+    "rpm": 30,
+    "tpm": 6000,
+    "day": 1000,
+    "our_day": 800,
+    "source": "documented per model; the token-a-minute figure is the one that bites"
+   },
+   "access": "free_tier",
+   "access_source": "measured: answers on a free key with a documented rate limit",
+   "tags": [
+    "free-tier",
+    "openai-compatible"
+   ],
+   "route": "from_litellm",
+   "route_source": "derived 2026-09-14 from LiteLLM's model map; `provider-audit` re-checks it against the installed package on the gateway",
+   "adapter": {
+    "listing": {
+     "context": "context_window",
+     "prices": false,
+     "prices_why": "its listing prints the paid tier's price on every model (measured 2026-11-10); the free account's terms are the registry's"
+    }
+   }
+  },
+  {
+   "id": "ollama",
+   "name": "Ollama (local)",
+   "env": [
+    "OLLAMA_BASE_URL"
+   ],
+   "prefix": "ollama/",
+   "route_prefix": "ollama_chat/",
+   "api_base": "http://127.0.0.1:11434",
+   "hosts": [
+    "localhost:11434"
+   ],
+   "adapter": {
+    "num_ctx": 8192,
+    "output_reserve": 2048,
+    "refusal_hold": 3600,
+    "refusal_min_calls": 5,
+    "params": {
+     "think": false
+    },
+    "env_alias": [
+     "OLLAMA_API_BASE"
+    ],
+    "openai_base": "http://127.0.0.1:11434/v1"
+   },
+   "free": true,
+   "installed": true,
+   "secret": false,
+   "limits_doc": null,
+   "why": "the floor under everything: no allowance to spend, and it answers when every remote provider is out",
+   "allowance": "ollama",
+   "class": "local",
+   "limits": {
+    "day": 1000000,
+    "source": "local: nothing to exhaust, and the only provider that answers when the rest are out"
+   },
+   "access": "local",
+   "access_source": "on this machine: nothing to spend",
+   "tags": [
+    "local"
+   ],
+   "route": "from_litellm",
+   "route_source": "derived 2026-09-14 from LiteLLM's model map; `provider-audit` re-checks it against the installed package on the gateway"
+  },
+  {
+   "id": "cerebras",
+   "name": "Cerebras",
+   "env": [
+    "CEREBRAS_API_KEY"
+   ],
+   "prefix": "cerebras/",
+   "api_base": "https://api.cerebras.ai/v1",
+   "free": false,
+   "installed": false,
+   "limits_doc": "https://inference-docs.cerebras.ai/support/rate-limits",
+   "why": "the fastest inference of anything measured, with tool calling: a lane at 2-3 s per step instead of 6-20 changes what a room finishes in an evening. But it is a 30-day trial and then pay as you go, not a free tier (rate-limits page read 2026-10-19: 'no permanently free tier'), and the trial is too small to lead a lane - 1M tokens a day is about 14 calls of 70k. Our key answers 402 on every model (measured 2026-09-08)",
+   "allowance": "cerebras",
+   "class": "openai_compatible",
+   "limits": {
+    "rpm": 5,
+    "tpm": 90000,
+    "day": null,
+    "our_day": 14,
+    "token_day": 1000000,
+    "source": "documented, inference-docs.cerebras.ai/support/rate-limits read 2026-10-19, Free Trial per model (gpt-oss-120b, qwen-3.8-27b): 5 requests a minute, 30K uncached and 90K total tokens a minute, 1M tokens an hour and 1M tokens a day; no requests-a-day figure is published. `our_day` is the 1M-token day over a 70k-token request. The Developer (pay as you go) tier is far larger - gpt-oss-120b 1K RPM, 1M uncached / 3M total TPM; qwen-3.8-27b 300 RPM, 150K uncached / 750K total TPM - and applies once credits are bought; its per-token price was not found"
+   },
+   "access": "usage_based",
+   "access_source": "no permanent free tier (rate-limits page, read 2026-10-19): a new account gets $5 of credit that expires after 30 days, and a verified payment method is required - without one Playground and API access stay inactive. After that, credits are bought (pay as you go). Our key answers 402 on every model, measured 2026-09-08",
+   "tags": [
+    "usage-based",
+    "credits",
+    "needs-billing",
+    "openai-compatible"
+   ],
+   "route": "from_litellm",
+   "route_source": "derived 2026-09-14 from LiteLLM's model map; `provider-audit` re-checks it against the installed package on the gateway"
+  },
+  {
+   "id": "sambanova",
+   "name": "SambaNova",
+   "env": [
+    "SAMBANOVA_API_KEY"
+   ],
+   "prefix": "sambanova/",
+   "api_base": "https://api.sambanova.ai/v1",
+   "free": false,
+   "installed": false,
+   "limits_doc": "https://cloud.sambanova.ai/plans/pricing",
+   "why": "fast inference on open-weight models, priced per token, with a free tier of three models (DeepSeek-V3.1, Meta-Llama-3.3-70B-Instruct, gpt-oss-120b; 20 requests a day each) that opens only on an account with a payment method: until a call answers, the account says HTTP 402 PAYMENT_METHOD_REQUIRED and the owner has to add a card at the billing page; once a call shows the card is attached (`free_tier.account_open`) those three plan as free within the tier's limits (`access: free_tier_card`; every other model stays priced). Its own listing prints a price on every model (measured 2026-10-06 with the owner's key: six models, all above zero), so it is read by `adapter.catalog` and its models wait in the catalogue behind the paid switch - `free_providers` does not make them free (`lane_policy.is_metered`), `paid: {sambanova: true}` or a stated free tier does",
+   "adapter": {
+    "catalog": {
+     "url": "https://api.sambanova.ai/v1/models",
+     "auth": "bearer",
+     "models_dev": "sambanova"
+    }
+   },
+   "allowance": "sambanova",
+   "class": "openai_compatible",
+   "limits": {
+    "rpm": 20,
+    "day": 20,
+    "our_day": 16,
+    "source": "the Free Tier tab of https://docs.sambanova.ai/docs/en/models/rate-limits (owner's screenshot, 2026-10-06): per model, three models only"
+   },
+   "access": "free_tier_card",
+   "access_source": "three models are free on an account with a payment method (docs.sambanova.ai models/rate-limits, Free Tier tab: 20 RPM, 20 RPD, 200000 TPD each); every other model is priced per token (cloud.sambanova.ai/plans/pricing). Measured 2026-10-06 with the owner's key: both free models answer HTTP 402 PAYMENT_METHOD_REQUIRED with a billing_portal_url until a card is attached",
+   "free_tier": {
+    "models": [
+     "DeepSeek-V3.1",
+     "Meta-Llama-3.3-70B-Instruct",
+     "gpt-oss-120b"
+    ],
+    "limits": {
+     "rpm": 20,
+     "rpd": 20,
+     "tpd": 200000
+    },
+    "needs": "a payment method on the account",
+    "source": "https://docs.sambanova.ai/docs/en/models/rate-limits (Free Tier tab)"
+   },
+   "tags": [
+    "openai-compatible",
+    "usage-based"
+   ],
+   "route": "from_litellm",
+   "route_source": "derived 2026-09-14 from LiteLLM's model map; `provider-audit` re-checks it against the installed package on the gateway"
+  },
+  {
+   "id": "cloudflare",
+   "name": "Cloudflare Workers AI",
+   "env": [
+    "CLOUDFLARE_API_KEY",
+    "CLOUDFLARE_ACCOUNT_ID"
+   ],
+   "env_plain": [
+    "CLOUDFLARE_ACCOUNT_ID"
+   ],
+   "env_derived": {
+    "CLOUDFLARE_API_BASE": "https://api.cloudflare.com/client/v4/accounts/{CLOUDFLARE_ACCOUNT_ID}/ai/v1"
+   },
+   "adapter": {
+    "quota": {
+     "billing": "free",
+     "meters": [
+      {
+       "kind": "day",
+       "source": "http",
+       "method": "POST",
+       "url": "https://api.cloudflare.com/client/v4/graphql",
+       "auth": "bearer",
+       "body": {
+        "query": "query($account: String!, $since: Time!, $until: Time!) { viewer { accounts(filter: {accountTag: $account}) { aiInferenceAdaptiveGroups(limit: 10000, filter: {datetime_geq: $since, datetime_leq: $until}) { sum { totalNeurons } } } } }",
+        "variables": {
+         "account": "{env.CLOUDFLARE_ACCOUNT_ID}",
+         "since": "{day_start}",
+         "until": "{now_iso}"
+        }
+       },
+       "fields": {
+        "used": "data.viewer.accounts.0.aiInferenceAdaptiveGroups.*.sum.totalNeurons"
+       },
+       "limit": 10000,
+       "unit": "neurons",
+       "reset": {
+        "calendar": "day"
+       },
+       "floor_share": 0.1,
+       "estimate": {
+        "from": "spend_log",
+        "price_in": "neurons_in",
+        "price_out": "neurons_out"
+       }
+      }
+     ]
+    }
+   },
+   "prefix": "openai/",
+   "api_base": "os.environ/CLOUDFLARE_API_BASE",
+   "models_source": "GET /accounts/<id>/ai/models/search?task=Text%20Generation, function_calling=true only (18 of 31, 2026-09-30); neurons per million tokens = USD price / 0.000011",
+   "models": [
+    {
+     "id": "@cf/openai/gpt-oss-120b",
+     "context": 128000,
+     "neurons_in": 31818,
+     "neurons_out": 68182
+    },
+    {
+     "id": "@cf/openai/gpt-oss-20b",
+     "context": 128000,
+     "neurons_in": 18182,
+     "neurons_out": 27273
+    },
+    {
+     "id": "@cf/nvidia/nemotron-3-120b-a12b",
+     "context": 256000,
+     "neurons_in": 45455,
+     "neurons_out": 136364
+    },
+    {
+     "id": "@cf/moonshotai/kimi-k2.7-code",
+     "context": 262144,
+     "neurons_in": 86364,
+     "neurons_out": 363636
+    },
+    {
+     "id": "@cf/moonshotai/kimi-k2.6",
+     "context": 262144,
+     "neurons_in": 86364,
+     "neurons_out": 363636
+    },
+    {
+     "id": "@cf/zai-org/glm-5.3",
+     "context": 1048576,
+     "neurons_in": 127273,
+     "neurons_out": 400000
+    },
+    {
+     "id": "@cf/zai-org/glm-5.3-flash",
+     "context": 1048576,
+     "neurons_in": 13636,
+     "neurons_out": 45455
+    },
+    {
+     "id": "@cf/zai-org/glm-5.2",
+     "context": 262144,
+     "neurons_in": 127273,
+     "neurons_out": 400000
+    },
+    {
+     "id": "@cf/zai-org/glm-4.7-flash",
+     "context": 131072,
+     "neurons_in": 5500,
+     "neurons_out": 36364
+    },
+    {
+     "id": "@cf/meta/llama-3.3-70b-instruct-fp8-fast",
+     "context": 24000,
+     "neurons_in": 26636,
+     "neurons_out": 204818
+    },
+    {
+     "id": "@cf/meta/llama-4-scout-17b-16e-instruct",
+     "context": 131000,
+     "neurons_in": 24545,
+     "neurons_out": 77273
+    },
+    {
+     "id": "@cf/ibm-granite/granite-4.0-h-micro",
+     "context": 131000,
+     "neurons_in": 1545,
+     "neurons_out": 10182
+    },
+    {
+     "id": "@cf/deepseek-ai/deepseek-v4-flash-0731",
+     "context": 1048576,
+     "neurons_in": 40000,
+     "neurons_out": 120000
+    },
+    {
+     "id": "@cf/deepseek-ai/deepseek-v4-pro-0813",
+     "context": 1048576,
+     "neurons_in": 120000,
+     "neurons_out": 360000
+    },
+    {
+     "id": "@cf/qwen/qwen3-30b-a3b-fp8",
+     "context": 32768,
+     "neurons_in": 4627,
+     "neurons_out": 30455
+    },
+    {
+     "id": "@cf/qwen/qwen3.8-27b",
+     "context": 262144,
+     "neurons_in": 40909,
+     "neurons_out": 290909
+    },
+    {
+     "id": "@cf/google/gemma-4-26b-a4b-it",
+     "context": 256000,
+     "neurons_in": 9091,
+     "neurons_out": 27273
+    },
+    {
+     "id": "@cf/mistralai/mistral-small-3.1-24b-instruct",
+     "context": 128000,
+     "neurons_in": 31909,
+     "neurons_out": 50455
+    }
+   ],
+   "free": true,
+   "installed": false,
+   "limits_doc": "https://developers.cloudflare.com/workers-ai/platform/limits/",
+   "why": "a free daily allowance on its own clock, so it does not run out at the same moment as the others",
+   "allowance": "cloudflare",
+   "class": "native",
+   "limits": {
+    "day": 100,
+    "request_cap": 6000,
+    "neurons_day": 10000,
+    "source": "the allowance is 10,000 neurons a day (reset 00:00 UTC; over it Workers Free answers an error), about 300k input tokens on gpt-oss-120b. `day` is the requests that buys at ~65 neurons a small request; `request_cap` is the largest request in tokens - 6000 admits the fast and bulk lanes and keeps every room lane (70k) out. `quota-watch` reads the neurons used"
+   },
+   "access": "free_tier",
+   "access_source": "Workers AI includes a daily no-cost allowance per account",
+   "tags": [
+    "free-tier",
+    "openai-compatible"
+   ],
+   "route": "custom",
+   "route_source": "the OpenAI-compatible endpoint answered a tool call with gpt-oss-120b in 1.9 s (operator, 2026-09-30); LiteLLM's own cloudflare/ route is not used. The base URL holds the account id, so the gateway derives CLOUDFLARE_API_BASE from `env_derived` when the account id is saved"
+  },
+  {
+   "id": "nebius",
+   "name": "Nebius Token Factory",
+   "env": [
+    "NEBIUS_API_KEY"
+   ],
+   "prefix": "nebius/",
+   "api_base": "https://api.studio.nebius.com/v1",
+   "free": false,
+   "installed": false,
+   "limits_doc": "https://docs.nebius.com/studio/inference/quickstart",
+   "why": "a credit grant rather than a standing free tier: worth having as a reserve with paid_fallback_only, never as a first choice",
+   "allowance": "nebius",
+   "class": "openai_compatible",
+   "limits": {
+    "rpm": 20,
+    "our_day": 200,
+    "usd_day": 0.5,
+    "source": "credits: a daily money ceiling is the real limit"
+   },
+   "api_base_alt": "https://api.tokenfactory.nebius.com/v1",
+   "api_base_alt_note": "the Token Factory rename: upstream uses api.tokenfactory.nebius.com, ours is the studio host; both answered 401 on 2026-09-08",
+   "access": "usage_based",
+   "access_source": "a credit grant on sign-up rather than a standing free tier",
+   "tags": [
+    "credits",
+    "openai-compatible",
+    "usage-based"
+   ],
+   "route": "from_litellm",
+   "route_source": "derived 2026-09-14 from LiteLLM's model map; `provider-audit` re-checks it against the installed package on the gateway"
+  },
+  {
+   "id": "wandb",
+   "name": "W&B Inference",
+   "env": [
+    "WANDB_API_KEY"
+   ],
+   "prefix": "openai/",
+   "api_base": "https://api.inference.wandb.ai/v1",
+   "free": false,
+   "installed": false,
+   "limits_doc": "https://docs.wandb.ai/guides/inference/",
+   "why": "hosted open-weight models behind a W&B account. We hold no key and the terms are not published in a form we can route by, so it stays off: one key and one probe would settle it in a minute",
+   "allowance": "wandb",
+   "class": "openai_compatible",
+   "limits": {
+    "rpm": 20,
+    "our_day": 200,
+    "usd_day": 0.5,
+    "source": "credits, same shape as nebius"
+   },
+   "access": "unknown",
+   "access_source": "docs.wandb.ai/guides/inference/ (200) documents the API but states no allowance we could route by; whether a personal account serves models without a card is not written down anywhere we checked",
+   "tags": [
+    "openai-compatible",
+    "unknown-terms",
+    "credits"
+   ],
+   "route": "custom",
+   "native": "wandb",
+   "route_source": "derived 2026-09-14 from LiteLLM's model map; `provider-audit` re-checks it against the installed package on the gateway",
+   "route_note": "kept generic: not installed (no key was configured when this was checked), so a switch to the native `wandb/` route cannot be proven with a real request"
+  },
+  {
+   "id": "together",
+   "name": "Together AI",
+   "env": [
+    "TOGETHER_API_KEY"
+   ],
+   "prefix": "together_ai/",
+   "api_base": "https://api.together.xyz/v1",
+   "free": false,
+   "installed": false,
+   "limits_doc": "https://docs.together.ai/docs/rate-limits",
+   "why": "a few free endpoints and cheap paid ones; take it after the free tiers are measured",
+   "allowance": "together",
+   "class": "openai_compatible",
+   "limits": {
+    "rpm": 20,
+    "our_day": 200,
+    "usd_day": 0.5,
+    "source": "paid per token; a few endpoints are free but not reliably"
+   },
+   "api_base_alt": "https://api.together.ai/v1",
+   "api_base_alt_note": "upstream uses api.together.ai; both answered 401 without a key on 2026-09-08, so both routes are alive",
+   "access": "usage_based",
+   "access_source": "per-token billing with a starting credit",
+   "tags": [
+    "credits",
+    "openai-compatible",
+    "usage-based"
+   ],
+   "route": "from_litellm",
+   "route_source": "derived 2026-09-14 from LiteLLM's model map; `provider-audit` re-checks it against the installed package on the gateway"
+  },
+  {
+   "id": "deepinfra",
+   "name": "DeepInfra",
+   "env": [
+    "DEEPINFRA_API_KEY"
+   ],
+   "prefix": "deepinfra/",
+   "api_base": "https://api.deepinfra.com/v1/openai",
+   "free": false,
+   "installed": false,
+   "limits_doc": "https://deepinfra.com/docs/advanced/rate_limits",
+   "why": "trial credits; one basket to measure, not a strategy",
+   "allowance": "deepinfra",
+   "class": "openai_compatible",
+   "limits": {
+    "rpm": 20,
+    "our_day": 200,
+    "usd_day": 0.5,
+    "source": "trial credits, then paid per token"
+   },
+   "access": "usage_based",
+   "access_source": "per-token billing",
+   "tags": [
+    "openai-compatible",
+    "usage-based"
+   ],
+   "route": "from_litellm",
+   "route_source": "derived 2026-09-14 from LiteLLM's model map; `provider-audit` re-checks it against the installed package on the gateway"
+  },
+  {
+   "id": "opencode",
+   "name": "OpenCode Go",
+   "env": [
+    "OPENCODE_GO_API_KEY"
+   ],
+   "prefix": "opencode_go/",
+   "route_prefix": "openai/",
+   "host_owner": true,
+   "api_base": "https://opencode.ai/inference/go/openai/v1",
+   "free": false,
+   "installed": true,
+   "limits_doc": "https://opencode.ai/docs",
+   "why": "a prepaid subscription: free to use until its period ends or one of its three windows is used up, then paused until that window resets",
+   "allowance": "opencode-go",
+   "class": "subscription",
+   "limits": {
+    "usd_day": 1.0,
+    "source": "a subscription with three windows (5 hours, a week, a month) published as a share used; quota-watch reads them and the quota gate pauses the lane when one is used up"
+   },
+   "adapter": {
+    "session_header": "x-opencode-session",
+    "user_agent": true,
+    "session_source": "https://opencode.ai/docs/go/ (read 2026-10-20): 'Send a stable session ID in x-opencode-session for each conversation so we can optimize routing and prompt caching' and 'identify itself with its own user agent, such as my-coding-agent/1.0, rather than a generic SDK or HTTP-library name'. A call with no session header answers HTTP 400 MissingSessionID (51 of them 2026-09-10..13)",
+    "catalog": {
+     "url": "https://opencode.ai/inference/go/v1/models",
+     "auth": "bearer",
+     "free_marker": "-free",
+     "models_dev": "opencode-go"
+    },
+    "quota": {
+     "billing": "flat",
+     "free_daily": 500,
+     "meters": [
+      {
+       "source": "http",
+       "url": "https://opencode.ai/inference/go/v1/usage",
+       "auth": "bearer",
+       "windows_at": "usage",
+       "fields": {
+        "percent": "percent",
+        "reset": "resetsAt",
+        "status": "status"
+       },
+       "unit": "percent",
+       "stop_percent": 100,
+       "windows": {
+        "rolling": {
+         "usd": 12,
+         "hours": 5
+        },
+        "weekly": {
+         "usd": 30,
+         "hours": 168
+        },
+        "monthly": {
+         "usd": 60,
+         "hours": 720,
+         "period_end": true
+        }
+       }
+      }
+     ]
+    }
+   },
+   "access": "subscription",
+   "access_source": "a prepaid subscription: the monthly window's reset is the end of the paid period",
+   "tags": [
+    "coding-plan",
+    "subscription"
+   ],
+   "route": "local",
+   "route_source": "derived 2026-09-14 from LiteLLM's model map; `provider-audit` re-checks it against the installed package on the gateway"
+  },
+  {
+   "id": "opencode_zen",
+   "name": "OpenCode Zen",
+   "env": [
+    "OPENCODE_ZEN_API_KEY"
+   ],
+   "prefix": "opencode_zen/",
+   "route_prefix": "openai/",
+   "api_base": "https://opencode.ai/zen/v1",
+   "free": false,
+   "installed": true,
+   "limits_doc": "https://opencode.ai/docs/zen",
+   "why": "pay per use from a prepaid balance, with some models free: the vendor names those with a -free suffix and prices them at zero in its table; the listing carries no prices, so the table (models.dev) does",
+   "allowance": "opencode-zen",
+   "class": "openai_compatible",
+   "limits": {
+    "source": "the free models are rate-limited by the vendor; priced ones draw on the balance"
+   },
+   "adapter": {
+    "catalog": {
+     "url": "https://opencode.ai/zen/v1/models",
+     "auth": "bearer",
+     "free_marker": "-free",
+     "models_dev": "opencode"
+    },
+    "quota": {
+     "billing": "metered",
+     "meters": []
+    }
+   },
+   "access": "usage_based",
+   "access_source": "metered: a prepaid balance is drawn by the priced models; the free models draw nothing. Measured 2026-10-05: the endpoint has no usage or balance reading (HTTP 404), so a spent balance is seen as a 402",
+   "tags": [
+    "pay-per-use",
+    "free-models"
+   ],
+   "route": "custom",
+   "route_source": "the same OpenAI-compatible endpoint family as OpenCode Go, under /zen/v1"
+  },
+  {
+   "id": "orcarouter",
+   "name": "OrcaRouter",
+   "env": [
+    "ORCAROUTER_API_KEY"
+   ],
+   "prefix": "orcarouter/",
+   "route_prefix": "openai/",
+   "api_base": "https://api.orcarouter.ai/v1",
+   "free": false,
+   "installed": false,
+   "limits_doc": "https://docs.orcarouter.ai/routing/free-models",
+   "why": "an OpenAI-compatible router over many vendors, pay per token from a prepaid balance, with free models that are ordinary catalogue ids ending in `-free` and priced at zero (deepseek/deepseek-v4-flash-free, z-ai/glm-5.3-flash-free, the router alias `orcarouter/free`): the vendor names them with the suffix, so `adapter.catalog.free_marker` makes them free and every other model waits behind the paid switch. The free ids share per-workspace fixed windows (requests a minute, requests a day from 00:00 UTC) tiered by lifetime spend; no X-RateLimit headers are sent on free traffic. A full window answers 429 `free_rate_limited` with a Retry-After that is the exact wait (the gate holds the model for it, no backoff); a prompt over the lowest tier's per-request cap answers 400 `free_rate_limited` / `err_free_prompt_cap`, which is the size of OUR request, never a failure of the model (`adapter.size_refusal`). Not measured with a key yet: the entry is as the vendor documents it (2026-10-18) and stays off until a key is pasted on the panel",
+   "allowance": "orcarouter",
+   "class": "aggregator",
+   "limits": {
+    "rpm": 10,
+    "day": 50,
+    "our_day": 40,
+    "source": "the vendor's public tier table (api.orcarouter.ai/api/free-package/public, 2026-10-18): 10 requests a minute and 50 a day on the lowest tier (no top-up), 20 and 800 from 20 USD of lifetime spend; the docs say the values are tuned live and the per-request prompt cap is not published, so the figures are the floor and the first 429 or 400 corrects them"
+   },
+   "adapter": {
+    "catalog": {
+     "url": "https://api.orcarouter.ai/v1/models",
+     "auth": "bearer",
+     "free_marker": "-free"
+    },
+    "quota": {
+     "billing": "metered",
+     "free_daily": 50,
+     "meters": []
+    },
+    "size_refusal": [
+     "err_free_prompt_cap"
+    ]
+   },
+   "access": "usage_based",
+   "access_source": "docs.orcarouter.ai/routing/free-models (2026-10-18): free ids end in -free, carry a single `request` price of 0, and are limited by per-workspace fixed windows; every other id bills per token. No key yet, so nothing here is measured on this gateway",
+   "tags": [
+    "aggregator",
+    "pay-per-use",
+    "free-models",
+    "openai-compatible"
+   ],
+   "route": "custom",
+   "route_source": "an OpenAI-compatible endpoint (https://api.orcarouter.ai/v1, bearer key): routed as `openai/<id>` with this api_base, like OpenCode Zen"
+  },
+  {
+   "id": "llm7",
+   "name": "LLM7.io",
+   "class": "openai_compatible",
+   "env": [
+    "LLM7_API_KEY"
+   ],
+   "prefix": "openai/",
+   "api_base": "https://api.llm7.io/v1",
+   "free": true,
+   "installed": false,
+   "allowance": "llm7",
+   "limits_doc": "https://docs.llm7.io/limits",
+   "why": "free with a token, and now the primary of the `fast` lane plus a fallback in five chains. Measured 2026-09-08: of its 44 models only 3 answer on a free token (`usage_based_only` predicts the 402); `codestral-latest` answered a 30k-token question in 2.5s and both answers were exact; requests up to 30k are accepted and 60k is refused as a context window; the minute limit is enforced per second, so a burst reads as 429 and it is paced at 40 rpm rather than trusted to absorb one. `mistral-Nemo-Instruct-2407` is denied here: it refuses tools",
+   "limits": {
+    "rpm": 40,
+    "day": 2400,
+    "our_day": 200,
+    "token_day": 1000000,
+    "source": "documented at docs.llm7.io/limits for the free-token tier: 40/min, 100/hour, 1,000,000 tokens per 24 hours. `day` here is 100/hour × 24."
+   },
+   "access": "free_tier",
+   "access_source": "docs.llm7.io/limits: 1,000,000 tokens and 40 requests a minute per 24 hours on a free token - and measured to hold, 2026-09-08",
+   "tags": [
+    "free-tier",
+    "openai-compatible"
+   ],
+   "route": "custom",
+   "route_source": "derived 2026-09-14 from LiteLLM's model map; `provider-audit` re-checks it against the installed package on the gateway"
+  },
+  {
+   "id": "chutes",
+   "name": "Chutes",
+   "class": "openai_compatible",
+   "env": [
+    "CHUTES_API_KEY"
+   ],
+   "prefix": "openai/",
+   "api_base": "https://llm.chutes.ai/v1",
+   "free": false,
+   "installed": false,
+   "allowance": "chutes",
+   "limits_doc": "https://chutes.ai/",
+   "why": "a small free allowance on decentralised capacity; independent of everything else we use",
+   "limits": {
+    "rpm": 10,
+    "day": 200,
+    "our_day": 150,
+    "source": "conservative: no published free-tier numbers"
+   },
+   "access": "usage_based",
+   "access_source": "no free access: the account needs credits. Reported by the user, and it is why our key collects refusals rather than answers",
+   "tags": [
+    "openai-compatible",
+    "usage-based"
+   ],
+   "route": "custom",
+   "route_source": "derived 2026-09-14 from LiteLLM's model map; `provider-audit` re-checks it against the installed package on the gateway",
+   "native": "chutes",
+   "route_note": "kept generic: not installed (no key was configured when this was checked), so a switch to the native `chutes/` route cannot be proven with a real request (confirmed against the live gateway's own provider_list, 152 entries, 2026-09-14)"
+  },
+  {
+   "id": "novita",
+   "name": "Novita AI",
+   "class": "openai_compatible",
+   "env": [
+    "NOVITA_API_KEY"
+   ],
+   "prefix": "openai/",
+   "api_base": "https://api.novita.ai/v3/openai",
+   "free": false,
+   "installed": false,
+   "allowance": "novita",
+   "limits_doc": "https://novita.ai/pricing",
+   "why": "credits rather than a free tier; a reserve behind the free ones",
+   "limits": {
+    "rpm": 20,
+    "our_day": 200,
+    "usd_day": 0.5,
+    "source": "credits"
+   },
+   "api_base_alt": "https://api.novita.ai/openai/v1",
+   "api_base_alt_note": "upstream uses /openai/v1, ours /v3/openai; both answered 200 with 156 models on 2026-09-08",
+   "access": "usage_based",
+   "access_source": "a small trial credit, then per-token billing",
+   "tags": [
+    "credits",
+    "openai-compatible",
+    "usage-based"
+   ],
+   "route": "custom",
+   "native": "novita",
+   "route_source": "derived 2026-09-14 from LiteLLM's model map; `provider-audit` re-checks it against the installed package on the gateway",
+   "route_note": "kept generic: not installed (no key was configured when this was checked), so a switch to the native `novita/` route cannot be proven with a real request"
+  },
+  {
+   "id": "siliconflow",
+   "name": "SiliconFlow",
+   "class": "openai_compatible",
+   "env": [
+    "SILICONFLOW_API_KEY"
+   ],
+   "prefix": "openai/",
+   "api_base": "https://api.siliconflow.com/v1",
+   "free": false,
+   "installed": false,
+   "allowance": "siliconflow",
+   "limits_doc": "https://docs.siliconflow.com/",
+   "why": "credits; worth measuring once the free tiers are",
+   "limits": {
+    "rpm": 20,
+    "our_day": 200,
+    "usd_day": 0.5,
+    "source": "credits"
+   },
+   "access": "usage_based",
+   "access_source": "per-token billing; a few small models are served without a balance",
+   "tags": [
+    "openai-compatible",
+    "usage-based"
+   ],
+   "route": "custom",
+   "route_source": "derived 2026-09-14 from LiteLLM's model map; `provider-audit` re-checks it against the installed package on the gateway"
+  },
+  {
+   "id": "featherless",
+   "name": "Featherless AI",
+   "class": "openai_compatible",
+   "env": [
+    "FEATHERLESS_API_KEY"
+   ],
+   "prefix": "openai/",
+   "api_base": "https://api.featherless.ai/v1",
+   "free": false,
+   "installed": false,
+   "allowance": "featherless",
+   "limits_doc": "https://featherless.ai/",
+   "why": "a flat subscription over a very wide model list; interesting only if the flat rate holds under a room",
+   "limits": {
+    "rpm": 20,
+    "our_day": 500,
+    "usd_day": 0.5,
+    "source": "a flat subscription: interesting only if the flat rate holds under a room"
+   },
+   "access": "subscription",
+   "access_source": "a flat monthly plan rather than per-token billing",
+   "tags": [
+    "openai-compatible",
+    "subscription"
+   ],
+   "route": "custom",
+   "native": "featherless_ai",
+   "route_source": "derived 2026-09-14 from LiteLLM's model map; `provider-audit` re-checks it against the installed package on the gateway",
+   "route_note": "kept generic: not installed (no key was configured when this was checked), so a switch to the native `featherless_ai/` route cannot be proven with a real request"
+  },
+  {
+   "id": "lmstudio",
+   "name": "LM Studio (local)",
+   "class": "local",
+   "env": [
+    "LM_STUDIO_BASE_URL"
+   ],
+   "prefix": "openai/",
+   "api_base": "http://127.0.0.1:1234/v1",
+   "free": true,
+   "installed": false,
+   "secret": false,
+   "allowance": "lmstudio",
+   "limits_doc": null,
+   "why": "a second local option for a workstation that already runs it; same role as ollama",
+   "limits": {
+    "day": 1000000,
+    "source": "local, same as ollama"
+   },
+   "access": "local",
+   "access_source": "on this machine: nothing to spend",
+   "tags": [
+    "local"
+   ],
+   "route": "custom",
+   "route_source": "derived 2026-09-14 from LiteLLM's model map; `provider-audit` re-checks it against the installed package on the gateway",
+   "native": "lm_studio",
+   "route_note": "kept generic: not installed (no key was configured when this was checked), so a switch to the native `lm_studio/` route cannot be proven with a real request (confirmed against the live gateway's own provider_list, 152 entries, 2026-09-14)"
+  },
+  {
+   "id": "deepseek",
+   "name": "DeepSeek",
+   "env": [
+    "DEEPSEEK_API_KEY"
+   ],
+   "prefix": "deepseek/",
+   "api_base": "https://api.deepseek.com",
+   "free": false,
+   "installed": false,
+   "limits_doc": "https://api-docs.deepseek.com/quick_start/pricing",
+   "why": "pay per token, with an off-peak discount published as a table; worth having as a cheap reserve for the reasoning lane, never as a first choice while a free route answers",
+   "allowance": "deepseek",
+   "class": "openai_compatible",
+   "limits": {
+    "rpm": 20,
+    "usd_day": 0.25,
+    "source": "not documented by the provider or upstream; these are our own ceilings until one measured window says otherwise"
+   },
+   "from": "free-claude-code/config/provider_catalog.py",
+   "key_url": "https://platform.deepseek.com/api_keys",
+   "access": "usage_based",
+   "access_source": "per-token billing with a published off-peak discount",
+   "tags": [
+    "openai-compatible",
+    "usage-based"
+   ],
+   "route": "from_litellm",
+   "route_source": "derived 2026-09-14 from LiteLLM's model map; `provider-audit` re-checks it against the installed package on the gateway"
+  },
+  {
+   "id": "xai",
+   "name": "xAI (Grok)",
+   "env": [
+    "XAI_API_KEY"
+   ],
+   "prefix": "xai/",
+   "api_base": "https://api.x.ai/v1",
+   "free": false,
+   "installed": false,
+   "limits_doc": "https://docs.x.ai/docs/models",
+   "why": "pay per token; grok models score well on our quality index, so this is the paid route worth having for the plan lane when the free heads are all throttled",
+   "allowance": "xai",
+   "class": "openai_compatible",
+   "limits": {
+    "rpm": 20,
+    "usd_day": 0.25,
+    "source": "not documented by the provider or upstream; these are our own ceilings until one measured window says otherwise"
+   },
+   "from": "free-claude-code/config/provider_catalog.py",
+   "key_url": "https://console.x.ai",
+   "access": "usage_based",
+   "access_source": "per-token billing",
+   "tags": [
+    "openai-compatible",
+    "usage-based"
+   ],
+   "route": "from_litellm",
+   "route_source": "derived 2026-09-14 from LiteLLM's model map; `provider-audit` re-checks it against the installed package on the gateway"
+  },
+  {
+   "id": "fireworks",
+   "name": "Fireworks AI",
+   "env": [
+    "FIREWORKS_API_KEY"
+   ],
+   "prefix": "fireworks_ai/",
+   "api_base": "https://api.fireworks.ai/inference/v1",
+   "free": false,
+   "installed": false,
+   "limits_doc": "https://fireworks.ai/pricing",
+   "why": "pay per token on open-weight models we already rate; a trial credit is granted on sign-up, which makes it a short reserve rather than capacity",
+   "allowance": "fireworks",
+   "class": "openai_compatible",
+   "limits": {
+    "rpm": 30,
+    "usd_day": 0.25,
+    "source": "not documented by the provider or upstream; these are our own ceilings until one measured window says otherwise"
+   },
+   "from": "free-claude-code/config/provider_catalog.py",
+   "key_url": "https://fireworks.ai/account/api-keys",
+   "access": "usage_based",
+   "access_source": "per-token billing with a trial credit",
+   "tags": [
+    "credits",
+    "openai-compatible",
+    "usage-based"
+   ],
+   "route": "from_litellm",
+   "route_source": "derived 2026-09-14 from LiteLLM's model map; `provider-audit` re-checks it against the installed package on the gateway"
+  },
+  {
+   "id": "minimax",
+   "name": "MiniMax",
+   "env": [
+    "MINIMAX_API_KEY"
+   ],
+   "prefix": "openai/",
+   "api_base": "https://api.minimax.io/v1",
+   "free": false,
+   "installed": false,
+   "limits_doc": "https://platform.minimax.io/docs",
+   "why": "the provider behind minimax-m2.7, which LLM7 lists but keeps behind its paywall: the same model direct, at its own price, with a 200k window",
+   "allowance": "minimax",
+   "class": "openai_compatible",
+   "limits": {
+    "rpm": 20,
+    "usd_day": 0.25,
+    "source": "not documented by the provider or upstream; these are our own ceilings until one measured window says otherwise"
+   },
+   "from": "free-claude-code/config/provider_catalog.py",
+   "key_url": "https://platform.minimax.io/user-center/basic-information",
+   "access": "usage_based",
+   "access_source": "per-token billing",
+   "tags": [
+    "openai-compatible",
+    "usage-based"
+   ],
+   "route": "custom",
+   "native": "minimax",
+   "route_source": "derived 2026-09-14 from LiteLLM's model map; `provider-audit` re-checks it against the installed package on the gateway",
+   "route_note": "kept generic: not installed (no key was configured when this was checked), so a switch to the native `minimax/` route cannot be proven with a real request"
+  },
+  {
+   "id": "kimi",
+   "name": "Kimi (Moonshot)",
+   "env": [
+    "KIMI_API_KEY"
+   ],
+   "prefix": "openai/",
+   "api_base": "https://api.moonshot.ai/v1",
+   "free": false,
+   "installed": false,
+   "limits_doc": "https://platform.moonshot.ai/docs/pricing",
+   "why": "kimi-k2/k3 direct from Moonshot rather than through an aggregator, which is what our policy denies on two providers at once; a direct route is measurable on its own",
+   "allowance": "kimi",
+   "class": "openai_compatible",
+   "limits": {
+    "rpm": 20,
+    "usd_day": 0.25,
+    "source": "not documented by the provider or upstream; these are our own ceilings until one measured window says otherwise"
+   },
+   "from": "free-claude-code/config/provider_catalog.py",
+   "key_url": "https://platform.moonshot.ai/console/api-keys",
+   "access": "usage_based",
+   "access_source": "per-token billing at Moonshot",
+   "tags": [
+    "openai-compatible",
+    "usage-based"
+   ],
+   "route": "custom",
+   "native": "moonshot",
+   "route_source": "derived 2026-09-14 from LiteLLM's model map; `provider-audit` re-checks it against the installed package on the gateway",
+   "route_note": "kept generic: not installed (no key was configured when this was checked), so a switch to the native `moonshot/` route cannot be proven with a real request"
+  },
+  {
+   "id": "zai_api",
+   "name": "Z.ai API",
+   "env": [
+    "ZAI_API_KEY"
+   ],
+   "env_shared_with": [
+    "zai"
+   ],
+   "prefix": "openai/",
+   "api_base": "https://api.z.ai/api/paas/v4",
+   "free": false,
+   "installed": false,
+   "limits_doc": "https://docs.z.ai/guides/overview/pricing",
+   "why": "GLM models per token. The same key also opens the coding plan (`zai` below); this entry is the one that bills per request",
+   "allowance": "zai_api",
+   "class": "openai_compatible",
+   "limits": {
+    "rpm": 20,
+    "usd_day": 0.25,
+    "source": "not documented by the provider or upstream; these are our own ceilings until one measured window says otherwise"
+   },
+   "from": "free-claude-code/config/provider_catalog.py",
+   "key_url": "https://z.ai/manage-apikey/apikey-list",
+   "access": "usage_based",
+   "access_source": "per-token billing for the GLM models",
+   "tags": [
+    "openai-compatible",
+    "usage-based"
+   ],
+   "route": "custom",
+   "route_source": "derived 2026-09-14 from LiteLLM's model map; `provider-audit` re-checks it against the installed package on the gateway"
+  },
+  {
+   "id": "codestral",
+   "name": "Mistral Codestral",
+   "env": [
+    "CODESTRAL_API_KEY"
+   ],
+   "prefix": "codestral/",
+   "api_base": "https://codestral.mistral.ai/v1",
+   "free": false,
+   "installed": false,
+   "limits_doc": "https://docs.mistral.ai/deployment/codestral/",
+   "why": "codestral on its own endpoint with its own key and its own allowance, separate from the Mistral platform key we already hold - so it is capacity we do not have today, for the code lane specifically",
+   "allowance": "codestral",
+   "class": "openai_compatible",
+   "limits": {
+    "rpm": 30,
+    "our_day": 200,
+    "source": "not documented by the provider or upstream; these are our own ceilings until one measured window says otherwise"
+   },
+   "from": "free-claude-code/config/provider_catalog.py",
+   "key_url": "https://console.mistral.ai/codestral",
+   "access": "unknown",
+   "access_source": "Mistral does not publish the Codestral endpoint's own allowance",
+   "tags": [
+    "openai-compatible",
+    "unknown-terms"
+   ],
+   "route": "from_litellm",
+   "route_source": "derived 2026-09-14 from LiteLLM's model map; `provider-audit` re-checks it against the installed package on the gateway"
+  },
+  {
+   "id": "cohere",
+   "name": "Cohere",
+   "env": [
+    "COHERE_API_KEY"
+   ],
+   "prefix": "cohere/",
+   "api_base": "https://api.cohere.ai/compatibility/v1",
+   "free": true,
+   "installed": false,
+   "limits_doc": "https://docs.cohere.com/docs/rate-limits",
+   "why": "a trial key is rate-limited rather than billed, which makes it real free capacity - small, and their docs page is the only place the numbers are stated, so read it before trusting the ones here",
+   "allowance": "cohere",
+   "class": "openai_compatible",
+   "limits": {
+    "rpm": 20,
+    "our_day": 100,
+    "source": "trial keys are rate-limited, not billed: docs.cohere.com/docs/rate-limits"
+   },
+   "from": "free-claude-code/config/provider_catalog.py",
+   "key_url": "https://dashboard.cohere.com/api-keys",
+   "access": "free_tier",
+   "access_source": "trial keys are rate-limited, not billed: docs.cohere.com/docs/rate-limits",
+   "tags": [
+    "free-tier",
+    "openai-compatible"
+   ],
+   "route": "from_litellm",
+   "route_source": "derived 2026-09-14 from LiteLLM's model map; `provider-audit` re-checks it against the installed package on the gateway"
+  },
+  {
+   "id": "ollama_cloud",
+   "name": "Ollama Cloud",
+   "env": [
+    "OLLAMA_API_KEY"
+   ],
+   "prefix": "openai/",
+   "api_base": "https://ollama.com/v1",
+   "free": true,
+   "installed": false,
+   "limits_doc": "https://docs.ollama.com/cloud",
+   "why": "the same model names as our local Ollama, run on their hardware: the one provider where a route can be moved between local and remote without renaming anything",
+   "allowance": "ollama_cloud",
+   "class": "openai_compatible",
+   "limits": {
+    "rpm": 10,
+    "our_day": 100,
+    "source": "not documented by the provider or upstream; these are our own ceilings until one measured window says otherwise"
+   },
+   "from": "free-claude-code/config/provider_catalog.py",
+   "key_url": "https://ollama.com/settings/keys",
+   "access": "free_tier",
+   "access_source": "a free tier on the hosted service, limited per hour and per day",
+   "tags": [
+    "free-tier",
+    "openai-compatible"
+   ],
+   "route": "custom",
+   "native": "ollama",
+   "route_source": "derived 2026-09-14 from LiteLLM's model map; `provider-audit` re-checks it against the installed package on the gateway",
+   "route_note": "kept generic: not installed (no key was configured when this was checked), so a switch to the native `ollama/` route cannot be proven with a real request"
+  },
+  {
+   "id": "vercel",
+   "name": "Vercel AI Gateway",
+   "env": [
+    "AI_GATEWAY_API_KEY"
+   ],
+   "prefix": "openai/",
+   "api_base": "https://ai-gateway.vercel.sh/v1",
+   "free": false,
+   "installed": false,
+   "limits_doc": "https://vercel.com/docs/ai-gateway",
+   "why": "one key in front of most of the vendors we hold separately, with a credit grant on sign-up; useful as an emergency route when several of our own keys are spent at once",
+   "allowance": "vercel",
+   "class": "aggregator",
+   "limits": {
+    "rpm": 20,
+    "usd_day": 0.25,
+    "source": "not documented by the provider or upstream; these are our own ceilings until one measured window says otherwise"
+   },
+   "from": "free-claude-code/config/provider_catalog.py",
+   "key_url": "https://vercel.com/dashboard/ai-gateway",
+   "access": "usage_based",
+   "access_source": "a gateway billed per token, with a monthly credit on the free plan",
+   "tags": [
+    "aggregator",
+    "credits",
+    "usage-based"
+   ],
+   "route": "custom",
+   "native": "vercel_ai_gateway",
+   "route_source": "derived 2026-09-14 from LiteLLM's model map; `provider-audit` re-checks it against the installed package on the gateway",
+   "route_note": "kept generic: not installed (no key was configured when this was checked), so a switch to the native `vercel_ai_gateway/` route cannot be proven with a real request"
+  },
+  {
+   "id": "zenmux",
+   "name": "ZenMux",
+   "env": [
+    "ZENMUX_API_KEY"
+   ],
+   "prefix": "openai/",
+   "api_base": "https://zenmux.ai/api/v1",
+   "free": false,
+   "installed": false,
+   "limits_doc": "https://docs.zenmux.ai",
+   "why": "an OpenRouter-shaped gateway; worth having because our OpenRouter free basket is the single most contended thing we route to",
+   "allowance": "zenmux",
+   "class": "aggregator",
+   "limits": {
+    "rpm": 20,
+    "usd_day": 0.25,
+    "source": "not documented by the provider or upstream; these are our own ceilings until one measured window says otherwise"
+   },
+   "from": "free-claude-code/config/provider_catalog.py",
+   "key_url": "https://zenmux.ai/settings/keys",
+   "access": "unknown",
+   "access_source": "no published terms; one probe with a key would settle it",
+   "tags": [
+    "aggregator",
+    "unknown-terms"
+   ],
+   "route": "custom",
+   "route_source": "derived 2026-09-14 from LiteLLM's model map; `provider-audit` re-checks it against the installed package on the gateway"
+  },
+  {
+   "id": "tokenrouter",
+   "name": "TokenRouter",
+   "env": [
+    "TOKENROUTER_API_KEY"
+   ],
+   "prefix": "openai/",
+   "api_base": "https://api.tokenrouter.com/v1",
+   "free": false,
+   "installed": false,
+   "limits_doc": "https://tokenrouter.com",
+   "why": "another chat-completions gateway from the upstream catalogue; kept for the same reason as ZenMux - spread, so that one provider's bad hour is not our bad hour",
+   "allowance": "tokenrouter",
+   "class": "aggregator",
+   "limits": {
+    "rpm": 20,
+    "usd_day": 0.25,
+    "source": "not documented by the provider or upstream; these are our own ceilings until one measured window says otherwise"
+   },
+   "from": "free-claude-code/config/provider_catalog.py",
+   "key_url": "https://tokenrouter.com",
+   "access": "unknown",
+   "access_source": "no published terms",
+   "tags": [
+    "aggregator",
+    "unknown-terms"
+   ],
+   "route": "custom",
+   "route_source": "derived 2026-09-14 from LiteLLM's model map; `provider-audit` re-checks it against the installed package on the gateway"
+  },
+  {
+   "id": "nararoute",
+   "name": "NaraRoute",
+   "env": [
+    "NARAROUTE_API_KEY"
+   ],
+   "prefix": "openai/",
+   "api_base": "https://router.bynara.id/v1",
+   "free": false,
+   "installed": false,
+   "limits_doc": "https://router.bynara.id",
+   "why": "a chat-completions gateway; nothing is documented about its allowance, so it stays off until a key exists and one probe says what it answers",
+   "allowance": "nararoute",
+   "class": "aggregator",
+   "limits": {
+    "rpm": 10,
+    "usd_day": 0.25,
+    "source": "not documented by the provider or upstream; these are our own ceilings until one measured window says otherwise"
+   },
+   "from": "free-claude-code/config/provider_catalog.py",
+   "key_url": "https://router.bynara.id",
+   "access": "unknown",
+   "access_source": "no published terms",
+   "tags": [
+    "aggregator",
+    "unknown-terms"
+   ],
+   "route": "custom",
+   "route_source": "derived 2026-09-14 from LiteLLM's model map; `provider-audit` re-checks it against the installed package on the gateway"
+  },
+  {
+   "id": "agnes",
+   "name": "Agnes AI",
+   "env": [
+    "AGNES_API_KEY"
+   ],
+   "prefix": "openai/",
+   "api_base": "https://apihub.agnes-ai.com/v1",
+   "free": false,
+   "installed": false,
+   "limits_doc": "https://agnes-ai.com",
+   "why": "an API hub in front of several vendors; same treatment as the other undocumented gateways",
+   "allowance": "agnes",
+   "class": "aggregator",
+   "limits": {
+    "rpm": 10,
+    "usd_day": 0.25,
+    "source": "not documented by the provider or upstream; these are our own ceilings until one measured window says otherwise"
+   },
+   "from": "free-claude-code/config/provider_catalog.py",
+   "key_url": "https://agnes-ai.com",
+   "access": "unknown",
+   "access_source": "no published terms",
+   "tags": [
+    "aggregator",
+    "unknown-terms"
+   ],
+   "route": "custom",
+   "route_source": "derived 2026-09-14 from LiteLLM's model map; `provider-audit` re-checks it against the installed package on the gateway"
+  },
+  {
+   "id": "huggingface",
+   "name": "Hugging Face Router",
+   "env": [
+    "HUGGINGFACE_API_KEY"
+   ],
+   "prefix": "huggingface/",
+   "api_base": "https://router.huggingface.co/v1",
+   "free": true,
+   "installed": false,
+   "limits_doc": "https://huggingface.co/docs/inference-providers",
+   "why": "one token in front of a dozen inference providers, with a small monthly credit on a free account and more on PRO; the credit is the limit, so it is a reserve rather than a lane",
+   "allowance": "huggingface",
+   "class": "aggregator",
+   "limits": {
+    "rpm": 20,
+    "usd_day": 0.1,
+    "source": "not documented by the provider or upstream; these are our own ceilings until one measured window says otherwise"
+   },
+   "from": "free-claude-code/config/provider_catalog.py",
+   "key_url": "https://huggingface.co/settings/tokens",
+   "access": "free_tier",
+   "access_source": "a small monthly credit on a free account, larger on PRO: the credit is the limit",
+   "tags": [
+    "aggregator",
+    "credits",
+    "free-tier"
+   ],
+   "route": "from_litellm",
+   "route_source": "derived 2026-09-14 from LiteLLM's model map; `provider-audit` re-checks it against the installed package on the gateway",
+   "route_note": "confirmed live against the installed gateway's own provider_list (152 entries, 2026-09-14) - the earlier `prefix_not_priced` verdict was correct that the model-price map alone could not prove it, and this is the live check that settles it"
+  },
+  {
+   "id": "kilo",
+   "name": "Kilo.ai",
+   "env": [
+    "KILO_API_KEY"
+   ],
+   "prefix": "openai/",
+   "api_base": "https://api.kilo.ai/api/gateway",
+   "free": false,
+   "installed": false,
+   "limits_doc": "https://kilocode.ai/docs",
+   "why": "the gateway behind the Kilo Code editor extension; reachable with a plain key, which is why it is here rather than under the subscriptions",
+   "allowance": "kilo",
+   "class": "aggregator",
+   "limits": {
+    "rpm": 20,
+    "usd_day": 0.25,
+    "source": "not documented by the provider or upstream; these are our own ceilings until one measured window says otherwise"
+   },
+   "from": "free-claude-code/config/provider_catalog.py",
+   "key_url": "https://app.kilocode.ai/profile",
+   "access": "unknown",
+   "access_source": "no published terms for the gateway itself",
+   "tags": [
+    "aggregator",
+    "coding-plan",
+    "unknown-terms"
+   ],
+   "route": "custom",
+   "route_source": "derived 2026-09-14 from LiteLLM's model map; `provider-audit` re-checks it against the installed package on the gateway"
+  },
+  {
+   "id": "cline_pass",
+   "name": "ClinePass",
+   "env": [
+    "CLINE_API_KEY"
+   ],
+   "prefix": "openai/",
+   "api_base": "https://api.cline.bot/api/v1",
+   "free": false,
+   "installed": false,
+   "limits_doc": "https://docs.cline.bot",
+   "why": "Cline's own gateway; some models are served without a balance and the rest are billed, so discovery must read its listing before anything is routed here",
+   "allowance": "cline_pass",
+   "class": "aggregator",
+   "limits": {
+    "rpm": 20,
+    "usd_day": 0.25,
+    "source": "not documented by the provider or upstream; these are our own ceilings until one measured window says otherwise"
+   },
+   "from": "free-claude-code/config/provider_catalog.py",
+   "key_url": "https://app.cline.bot/account",
+   "access": "unknown",
+   "access_source": "some models are served without a balance and the rest are billed; which is which is not published, so discovery has to read the listing",
+   "tags": [
+    "aggregator",
+    "coding-plan",
+    "unknown-terms"
+   ],
+   "route": "custom",
+   "route_source": "derived 2026-09-14 from LiteLLM's model map; `provider-audit` re-checks it against the installed package on the gateway"
+  },
+  {
+   "id": "zai",
+   "name": "Z.ai Coding Plan",
+   "env": [
+    "ZAI_API_KEY"
+   ],
+   "env_shared_with": [
+    "zai_api"
+   ],
+   "prefix": "openai/",
+   "api_base": "https://api.z.ai/api/coding/paas/v4",
+   "free": false,
+   "installed": false,
+   "limits_doc": "https://docs.z.ai/devpack/overview",
+   "why": "a monthly coding plan rather than tokens: the same shape as our OpenCode purse, so it belongs to the same guard - disabled at a share of the window rather than on a refusal",
+   "allowance": "zai",
+   "class": "subscription",
+   "limits": {
+    "source": "a plan window, not a rate: watch the share consumed, not the request count"
+   },
+   "from": "free-claude-code/config/provider_catalog.py",
+   "key_url": "https://z.ai/manage-apikey/apikey-list",
+   "access": "subscription",
+   "access_source": "the Z.ai coding plan: a monthly window",
+   "tags": [
+    "coding-plan",
+    "subscription"
+   ],
+   "route": "custom",
+   "native": "zai",
+   "route_source": "derived 2026-09-14 from LiteLLM's model map; `provider-audit` re-checks it against the installed package on the gateway",
+   "route_note": "kept generic: not installed (no key was configured when this was checked), so a switch to the native `zai/` route cannot be proven with a real request"
+  },
+  {
+   "id": "kimi_code",
+   "name": "Kimi Code",
+   "env": [
+    "KIMI_CODE_API_KEY"
+   ],
+   "prefix": "openai/",
+   "api_base": "https://api.kimi.com/coding/v1",
+   "free": false,
+   "installed": false,
+   "limits_doc": "https://platform.moonshot.ai/docs",
+   "why": "Moonshot's coding plan on its own endpoint; distinct from the per-token `kimi` entry, and the key is a different one",
+   "allowance": "kimi_code",
+   "class": "subscription",
+   "limits": {
+    "source": "a plan window, not a rate"
+   },
+   "from": "free-claude-code/config/provider_catalog.py",
+   "key_url": "https://www.kimi.com/coding",
+   "access": "subscription",
+   "access_source": "Moonshot's coding plan on its own endpoint",
+   "tags": [
+    "coding-plan",
+    "subscription"
+   ],
+   "route": "custom",
+   "native": "moonshot",
+   "route_source": "derived 2026-09-14 from LiteLLM's model map; `provider-audit` re-checks it against the installed package on the gateway",
+   "route_note": "kept generic: not installed (no key was configured when this was checked), so a switch to the native `moonshot/` route cannot be proven with a real request"
+  },
+  {
+   "id": "qwencloud_coding",
+   "name": "QwenCloud Coding Plan",
+   "env": [
+    "QWENCLOUD_CODING_API_KEY"
+   ],
+   "prefix": "openai/",
+   "api_base": "https://coding-intl.dashscope.aliyuncs.com/v1",
+   "free": false,
+   "installed": false,
+   "limits_doc": "https://help.aliyun.com/zh/model-studio/",
+   "why": "Alibaba's coding plan for the qwen3 coder models, which our catalogue rates well for the code lane",
+   "allowance": "qwencloud_coding",
+   "class": "subscription",
+   "limits": {
+    "source": "a plan window, not a rate"
+   },
+   "from": "free-claude-code/config/provider_catalog.py",
+   "key_url": "https://bailian.console.aliyun.com",
+   "access": "subscription",
+   "access_source": "Alibaba's coding plan for the qwen coder models",
+   "tags": [
+    "coding-plan",
+    "subscription"
+   ],
+   "route": "custom",
+   "native": "dashscope",
+   "route_source": "derived 2026-09-14 from LiteLLM's model map; `provider-audit` re-checks it against the installed package on the gateway",
+   "route_note": "kept generic: not installed (no key was configured when this was checked), so a switch to the native `dashscope/` route cannot be proven with a real request"
+  },
+  {
+   "id": "qwencloud",
+   "name": "QwenCloud Token Plan",
+   "env": [
+    "QWENCLOUD_API_KEY"
+   ],
+   "prefix": "openai/",
+   "api_base": "https://token-plan.ap-southeast-1.maas.aliyuncs.com/compatible-mode/v1",
+   "free": false,
+   "installed": false,
+   "limits_doc": "https://help.aliyun.com/zh/model-studio/",
+   "why": "the token-bucket variant of the same plan: a pool bought in advance rather than a monthly window",
+   "allowance": "qwencloud",
+   "class": "subscription",
+   "limits": {
+    "source": "a pool bought in advance; the balance is the limit"
+   },
+   "from": "free-claude-code/config/provider_catalog.py",
+   "key_url": "https://bailian.console.aliyun.com",
+   "access": "subscription",
+   "access_source": "a token pool bought in advance; the balance is the limit",
+   "tags": [
+    "subscription"
+   ],
+   "route": "custom",
+   "native": "qwencloud",
+   "route_source": "derived 2026-09-14 from LiteLLM's model map; `provider-audit` re-checks it against the installed package on the gateway",
+   "route_note": "kept generic: not installed (no key was configured when this was checked), so a switch to the native `qwencloud/` route cannot be proven with a real request"
+  },
+  {
+   "id": "wafer",
+   "name": "Wafer Pass",
+   "env": [
+    "WAFER_API_KEY"
+   ],
+   "prefix": "openai/",
+   "api_base": "https://pass.wafer.ai/v1",
+   "free": false,
+   "installed": false,
+   "limits_doc": "https://www.wafer.ai/pass",
+   "why": "a pass in front of several vendors; nothing is documented about what the pass includes, so it stays off until a key exists",
+   "allowance": "wafer",
+   "class": "subscription",
+   "limits": {
+    "source": "a pass, not a rate; undocumented until measured"
+   },
+   "from": "free-claude-code/config/provider_catalog.py",
+   "key_url": "https://www.wafer.ai/pass",
+   "access": "unknown",
+   "access_source": "a pass whose contents are not published",
+   "tags": [
+    "coding-plan",
+    "subscription",
+    "unknown-terms"
+   ],
+   "route": "custom",
+   "route_source": "derived 2026-09-14 from LiteLLM's model map; `provider-audit` re-checks it against the installed package on the gateway"
+  },
+  {
+   "id": "poolside",
+   "name": "Poolside AI",
+   "env": [
+    "POOLSIDE_API_KEY"
+   ],
+   "prefix": "openai/",
+   "api_base": "https://inference.poolside.ai/v1",
+   "free": false,
+   "installed": false,
+   "limits_doc": "https://poolside.ai",
+   "why": "an enterprise agreement rather than a sign-up; here for completeness, because the endpoint is OpenAI-shaped and a key would work unchanged",
+   "allowance": "poolside",
+   "class": "subscription",
+   "limits": {
+    "source": "an enterprise agreement; no public allowance"
+   },
+   "from": "free-claude-code/config/provider_catalog.py",
+   "key_url": "https://poolside.ai",
+   "access": "unknown",
+   "access_source": "an enterprise agreement; no public allowance",
+   "tags": [
+    "subscription",
+    "unknown-terms"
+   ],
+   "route": "custom",
+   "route_source": "derived 2026-09-14 from LiteLLM's model map; `provider-audit` re-checks it against the installed package on the gateway"
+  },
+  {
+   "id": "github_copilot",
+   "name": "GitHub Copilot",
+   "env": [],
+   "secret": false,
+   "prefix": "github_copilot/",
+   "adapter": {
+    "quota": {
+     "billing": "flat",
+     "scarce_monthly": 2000,
+     "verify": "call",
+     "meters": [
+      {
+       "kind": "monthly",
+       "source": "file",
+       "path": "/root/.config/litellm/github_copilot/api-key.json",
+       "fields": {
+        "left": "limited_user_quotas.chat",
+        "reset": "limited_user_reset_date",
+        "plan": "sku"
+       },
+       "unit": "requests",
+       "reset": {
+        "field": "limited_user_reset_date",
+        "else": {
+         "calendar": "month"
+        }
+       },
+       "period_days": 30,
+       "limit_is_largest_seen": true,
+       "owner_reserve": 0.3,
+       "spread_per_day": true,
+       "plan_defaults": [
+        [
+         "free",
+         200
+        ],
+        [
+         "pro_plus",
+         1500
+        ],
+        [
+         "proplus",
+         1500
+        ],
+        [
+         "enterprise",
+         1000
+        ],
+        [
+         "business",
+         300
+        ],
+        [
+         "pro",
+         300
+        ],
+        [
+         "individual",
+         300
+        ]
+       ],
+       "plan_default_unknown": 200
+      }
+     ]
+    },
+    "signin": {
+     "auth_provider": "github_copilot",
+     "listing": "copilot_quota",
+     "verbs": {
+      "start": "copilot-login",
+      "forget": "copilot-forget",
+      "status": "status"
+     }
+    }
+   },
+   "api_base": "https://api.githubcopilot.com",
+   "free": true,
+   "installed": false,
+   "limits_doc": "https://docs.github.com/en/copilot",
+   "why": "a connected account, not a key: the device flow signs in and the plan decides what answers. Our own editor subscription is already paid for, which makes this the cheapest paid capacity we could add",
+   "allowance": "github_copilot",
+   "class": "subscription",
+   "limits": {
+    "source": "a seat, not a rate: the plan's own premium-request counter is the limit"
+   },
+   "from": "free-claude-code/config/provider_catalog.py",
+   "key_url": "https://github.com/settings/copilot",
+   "auth": "connected_account",
+   "credential": "a sign-in through the vendor own device flow, not a key to paste",
+   "access": "free_tier",
+   "access_source": "the Copilot Free plan grants a monthly allowance of completions and chat requests; a paid seat raises it. Reported by the user, who has the free access",
+   "tags": [
+    "coding-plan",
+    "connected-account",
+    "free-tier",
+    "subscription"
+   ],
+   "key_how": "There is no key to paste. LiteLLM signs in with GitHub's device flow: run `litellm --config /etc/litellm/config.yaml` once with a `github_copilot/` model configured, and it prints a code and a URL to open. The token is then stored on the gateway host under `~/.config/litellm/github_copilot/` and reused. A Copilot subscription (including the free plan) must be active on that GitHub account.",
+   "route": "from_litellm",
+   "route_source": "derived 2026-09-14 from LiteLLM's model map; `provider-audit` re-checks it against the installed package on the gateway"
+  },
+  {
+   "id": "openai_codex",
+   "name": "OpenAI Codex (ChatGPT plan)",
+   "env": [],
+   "secret": false,
+   "prefix": "chatgpt/",
+   "api_base": null,
+   "free": false,
+   "installed": false,
+   "limits_doc": "https://developers.openai.com/codex",
+   "why": "the ChatGPT plan as a lane, through LiteLLM's native `chatgpt` provider - a connected account rather than an API key, billed to the subscription rather than per token",
+   "allowance": "openai_codex",
+   "class": "subscription",
+   "limits": {
+    "source": "a plan window, not a rate"
+   },
+   "from": "free-claude-code/config/provider_catalog.py, corrected 2026-09-14: the inherited row routed `openai/` at https://chatgpt.com/backend-api/codex, around LiteLLM's own `chatgpt` provider",
+   "key_url": "https://chatgpt.com",
+   "auth": "connected_account",
+   "credential": "a sign-in through the vendor own device flow, not a key to paste",
+   "access": "subscription",
+   "access_source": "billed to a ChatGPT plan through a connected account, not an API key",
+   "tags": [
+    "coding-plan",
+    "connected-account",
+    "subscription"
+   ],
+   "key_how": "There is no key and no CLI. LiteLLM's own `chatgpt` provider performs GitHub-style OAuth device-code sign-in itself: it prints a URL and a one-time code, stores the credential on the gateway host under `~/.config/litellm/chatgpt/auth.json` (`CHATGPT_TOKEN_DIR`, `CHATGPT_AUTH_FILE` override it) and refreshes it afterwards with a refresh-token grant. An active ChatGPT plan on that account is what decides whether it answers.",
+   "route": "from_litellm",
+   "route_source": "derived 2026-09-14 from LiteLLM's model map; `provider-audit` re-checks it against the installed package on the gateway",
+   "adapter": {
+    "signin": {
+     "auth_provider": "chatgpt",
+     "verbs": {
+      "start": "copilot-login",
+      "forget": "copilot-forget",
+      "status": "status"
+     }
+    }
+   }
+  },
+  {
+   "id": "azure_openai",
+   "name": "Azure OpenAI",
+   "env": [
+    "AZURE_OPENAI_API_KEY"
+   ],
+   "prefix": "azure/",
+   "api_base": null,
+   "free": false,
+   "installed": false,
+   "limits_doc": "https://learn.microsoft.com/azure/ai-foundry/openai/quotas-limits",
+   "why": "a deployment name per model and a per-region quota; there is no single base URL to discover, which is why it is a class of its own here",
+   "allowance": "azure_openai",
+   "class": "cloud_account",
+   "limits": {
+    "source": "per-region quota granted to the subscription, in tokens per minute"
+   },
+   "from": "free-claude-code/config/provider_catalog.py",
+   "key_url": "https://portal.azure.com",
+   "access": "cloud_account",
+   "access_source": "a per-region quota granted to the subscription",
+   "tags": [
+    "cloud-account"
+   ],
+   "key_how": "Two values, not one: the key and the endpoint of your own deployment (`AZURE_API_KEY`, `AZURE_API_BASE`), plus a deployment name per model.",
+   "route": "from_litellm",
+   "route_source": "derived 2026-09-14 from LiteLLM's model map; `provider-audit` re-checks it against the installed package on the gateway"
+  },
+  {
+   "id": "vertex",
+   "name": "Google Vertex AI",
+   "env": [],
+   "prefix": "vertex_ai/",
+   "api_base": null,
+   "free": false,
+   "installed": false,
+   "limits_doc": "https://cloud.google.com/vertex-ai/generative-ai/docs/quotas",
+   "why": "the same gemini models as our `google` entry, billed to a GCP project with service-account credentials instead of a key - worth having only if the free Gemini allowance stops being enough",
+   "allowance": "vertex",
+   "class": "cloud_account",
+   "limits": {
+    "source": "per-project quota, in requests per minute per region"
+   },
+   "from": "free-claude-code/config/provider_catalog.py",
+   "key_url": "https://console.cloud.google.com",
+   "auth": "connected_account",
+   "credential": "a sign-in through the vendor own device flow, not a key to paste",
+   "access": "cloud_account",
+   "access_source": "a per-project quota, billed to GCP",
+   "tags": [
+    "cloud-account",
+    "connected-account"
+   ],
+   "key_how": "A service-account JSON, not a key: create one with the Vertex AI User role, put the file on the gateway host and point `GOOGLE_APPLICATION_CREDENTIALS` at it. The panel cannot hold this.",
+   "route": "from_litellm",
+   "route_source": "derived 2026-09-14 from LiteLLM's model map; `provider-audit` re-checks it against the installed package on the gateway"
+  },
+  {
+   "id": "bedrock",
+   "name": "Amazon Bedrock",
+   "env": [
+    "AWS_BEARER_TOKEN_BEDROCK"
+   ],
+   "prefix": "bedrock/",
+   "api_base": null,
+   "free": false,
+   "installed": false,
+   "limits_doc": "https://docs.aws.amazon.com/bedrock/latest/userguide/quotas.html",
+   "why": "model access is requested per model per region and billed to the account; the bearer-token form is the one shape of it that needs no SDK credentials chain",
+   "allowance": "bedrock",
+   "class": "cloud_account",
+   "limits": {
+    "source": "per-model, per-region service quota"
+   },
+   "from": "free-claude-code/config/provider_catalog.py",
+   "key_url": "https://console.aws.amazon.com/bedrock",
+   "access": "cloud_account",
+   "access_source": "per-model, per-region service quotas billed to the AWS account",
+   "tags": [
+    "cloud-account"
+   ],
+   "key_how": "A bearer token issued in the Bedrock console (`AWS_BEARER_TOKEN_BEDROCK`), and model access requested per model per region before anything answers.",
+   "route": "from_litellm",
+   "route_source": "derived 2026-09-14 from LiteLLM's model map; `provider-audit` re-checks it against the installed package on the gateway"
+  },
+  {
+   "id": "llamacpp",
+   "name": "llama.cpp server",
+   "env": [
+    "LLAMACPP_BASE_URL"
+   ],
+   "prefix": "openai/",
+   "api_base": "http://127.0.0.1:8080/v1",
+   "free": true,
+   "installed": false,
+   "limits_doc": "https://github.com/ggml-org/llama.cpp/tree/master/tools/server",
+   "why": "the second local shape after Ollama: one process, one gguf, an OpenAI-compatible endpoint. Nothing to spend, so it is the floor under everything - the route that still answers when every allowance is out",
+   "allowance": "llamacpp",
+   "class": "local",
+   "limits": {
+    "source": "no allowance to exhaust"
+   },
+   "from": "free-claude-code/config/provider_catalog.py",
+   "access": "local",
+   "access_source": "on this machine: nothing to spend",
+   "tags": [
+    "local"
+   ],
+   "route": "custom",
+   "route_source": "derived 2026-09-14 from LiteLLM's model map; `provider-audit` re-checks it against the installed package on the gateway"
+  },
+  {
+   "id": "modelscope",
+   "name": "ModelScope API-Inference",
+   "env": [
+    "MODELSCOPE_API_KEY"
+   ],
+   "prefix": "openai/",
+   "api_base": "https://api-inference.modelscope.ai/v1",
+   "free": true,
+   "installed": false,
+   "limits_doc": "https://modelscope.ai/docs/model-service/API-Inference/intro",
+   "why": "the one large free pool found on 2026-10-01 (a survey of free providers for room-sized requests): GLM-5.2, DeepSeek V4 Pro/Flash, about 2,000 calls/day in total and about 500 per model (third-party figures); needs an account bound to Alibaba Cloud or real-name verification; 70k context, TPM and tool calling unverified until probed | Owner 2026-10-04: the Alibaba Cloud binding could not be created and likely needs a paid Alibaba Cloud account - treat as not free until proven; on hold.",
+   "allowance": "modelscope",
+   "description": {
+    "uk": "Поповнюється щоденним входом на сайт ModelScope (200 кубів на день + 50 з прив'язаним Alibaba Cloud), без входу лишаються лише довгострокові куби",
+    "en": "Refilled by a daily sign-in on the ModelScope site (200 cubes a day, +50 with a linked Alibaba Cloud account); without a sign-in only the long-term cubes are left"
+   },
+   "adapter": {
+    "quota": {
+     "billing": "free",
+     "balance": {
+      "url": "https://modelscope.ai/openapi/v1/magicubes/balance",
+      "auth": "bearer",
+      "root": "data",
+      "fields": {
+       "available": "available_balance",
+       "total": "total_balance",
+       "frozen": "frozen_amount"
+      },
+      "unit": "magicubes",
+      "source": "GET /magicubes/balance of https://www.modelscope.ai/.well-known/openapi.json, answered {total_balance, available_balance, frozen_amount} with the gateway's own key, checked 2026-10-06"
+     },
+     "credits": {
+      "unit": "magicubes",
+      "refill": {
+       "tz": "Asia/Shanghai",
+       "at": "00:00",
+       "amount": 200,
+       "amount_linked_account": 250,
+       "source": "amounts: https://www.modelscope.ai/docs/magicube/intro (short-term cubes valid for the current day only). The zone and hour of the day boundary are NOT stated by the docs we could read: Beijing midnight is an assumption until the first success after a refusal shows otherwise"
+      },
+      "cost_per_call": {
+       "light": 0.5,
+       "standard": 1,
+       "flagship": 2
+      },
+      "class_of": {
+       "flagship": [
+        "(?i)-pro\\b",
+        "(?i)glm-5",
+        "(?i)(^|[-/])\\d{3,}b"
+       ],
+       "light": [
+        "(?i)flash",
+        "(?i)[-/]([0-9]|1[0-9])b\\b"
+       ],
+       "default": "standard",
+       "source": "costs: https://www.modelscope.ai/docs/model-service/API-Inference/limits (about 0.5 light, 1 standard, 2 flagship). Which model is which class is not published as a list: these patterns are our reading of the model names (Flash light, Pro and GLM-5 flagship, the rest standard) and are unverified"
+      }
+     }
+    }
+   },
+   "class": "openai_compatible",
+   "limits": {
+    "rpm": null,
+    "day": 2000,
+    "our_day": 1500,
+    "source": "third-party 2026-10-01, unverified; about 500 per model"
+   },
+   "access": "free_with_account",
+   "access_source": "read 2026-10-01; the official limits page returned no numbers",
+   "tags": [
+    "openai-compatible",
+    "free",
+    "unverified-limits"
+   ],
+   "route": "openai_compatible"
+  },
+  {
+   "id": "freeinference",
+   "name": "FreeInference",
+   "env": [
+    "FREEINFERENCE_API_KEY"
+   ],
+   "prefix": "openai/",
+   "api_base": "https://freeinference.org/v1",
+   "free": true,
+   "installed": false,
+   "limits_doc": "https://doc.freeinference.org/api_headers",
+   "why": "free GLM-5.1 (200K) and DeepSeek V4 Flash (1M), email signup, no card; sponsored by NVIDIA and Harvard SEAS. PRIVACY: its own page says all prompts and responses are logged for research and anonymized derived data may be open-sourced - private project code would leave our control. The owner decides before it is enabled",
+   "allowance": "freeinference",
+   "class": "openai_compatible",
+   "limits": {
+    "rpm": null,
+    "day": null,
+    "our_day": null,
+    "source": "not published, only a generous quota, 2026-10-01"
+   },
+   "access": "free_with_account",
+   "access_source": "freeinference.org read 2026-10-01",
+   "tags": [
+    "openai-compatible",
+    "free",
+    "logs-prompts",
+    "may-publish-data",
+    "real-user-agent-only"
+   ],
+   "route": "openai_compatible",
+   "terms_note": "Provider terms (owner, 2026-10-01): 'Account using fake user agent will be banned.' Calls must carry the real client User-Agent - LiteLLM's SDK default or the orchestrator's own 'free-llm/1.0 (+https://github.com/free-llm; model routing gateway)' - never a browser string (the Mozilla/Chrome UA in websearch-mcp is for search pages only). Headers per doc.freeinference.org/api_headers (read 2026-10-03): Authorization: Bearer <key> (keys start 'hyi-'); X-Reasoning-Passthrough: false strips reasoning_content; X-Session-ID is logged - do not put a room or task name in it; rate limits group IPv4 per address and IPv6 per /64."
+  },
+  {
+   "id": "hetzner",
+   "name": "Hetzner Inference API (experimental)",
+   "env": [
+    "HETZNER_INFERENCE_API_KEY"
+   ],
+   "prefix": "openai/",
+   "api_base": "https://inference.hetzner.com/v1",
+   "free": true,
+   "installed": false,
+   "limits_doc": "https://docs.hetzner.com/general/company-and-policy/experiments/inference/",
+   "why": "free while experimental, with a 262,144-token context and no daily cap: Qwen3.8-27B (rating 69) and Qwen3.6-35B-A3B, OpenAI-compatible, a bearer token. The binding limit is 10 requests a minute per key, far above the ~300 calls a day a code lane needs (the orchestrator capacity research of 2026-10-19 ranks it first). NOT proven for agent work: the page does not mention tool calling and no latency has been measured (one third-party reading is 24-50 tokens/s on Qwen3.6, September) - probe a tool call and a 70k-token request before it leads a lane. Hetzner offers it 'as is', says it should not be used for production, keeps no backups and may end the free status after an email",
+   "allowance": "hetzner",
+   "class": "openai_compatible",
+   "limits": {
+    "rpm": 10,
+    "rpm_scope": "key",
+    "tpm": 4000000,
+    "day": 14400,
+    "our_day": 2000,
+    "source": "documented, docs.hetzner.com page read 2026-10-19: per API key per 60 s, 4M input tokens, 100k output tokens and 10 requests, HTTP 429 above them; no daily limit is listed. `day` is the 10 requests a minute worked out over 24 hours, not a published figure; `our_day` is our own ceiling (about 7x the code lane's ~300 calls a day) for a service offered 'as is'"
+   },
+   "key_url": "https://experiments.hetzner.com",
+   "access": "free_tier",
+   "access_source": "free of charge while the service is experimental; Hetzner notifies by email before that changes (docs.hetzner.com page, read 2026-10-19). The page does not say whether a card is required (third-party sources conflict). Stores request timestamps and token counts, not the content of requests and responses",
+   "tags": [
+    "free-tier",
+    "openai-compatible",
+    "experimental"
+   ],
+   "route": "openai_compatible",
+   "route_note": "a generic `openai/` route with its own api_base, like freeinference and modelscope: the endpoint is what files a deployment under this account. The model ids come from the endpoint's /v1/models (`provider-discover`); the page names `Qwen/Qwen3.6-35B-A3B-FP8` and `Qwen3.8-27B` and says /v1/models is the authoritative list"
+  }
+ ],
+ "caps": {
+  "note": "What the panel offers per provider, and what each number means in the policy. They are four different limits and one of them is money - showing them as one field was the reason the form offered the same numbers to a provider that documents 30 requests a minute and one that documents none.",
+  "provider_rpm": {
+   "key": "provider_rpm",
+   "uk": "запитів/хв",
+   "en": "requests/min",
+   "why": "requests a minute. Blank where the provider publishes none; a free tier that answers three of our steps a minute is a fallback, not a primary.",
+   "min": 1,
+   "max": 600
+  },
+  "provider_tpm": {
+   "key": "provider_tpm",
+   "uk": "токенів/хв",
+   "en": "tokens/min",
+   "why": "tokens a minute - the limit that actually bites, because one agent step weighs 40-90k. Google gives 250k/min: three steps and the cycle stalls.",
+   "min": 1000,
+   "max": 20000000
+  },
+  "provider_request_cap": {
+   "key": "provider_request_cap",
+   "uk": "токенів у запиті (межа тарифу)",
+   "en": "tokens per request (tier limit)",
+   "why": "the largest single request, in tokens, this provider's tier accepts (Groq answers 413 above its minute budget). A lane whose request is larger never uses the provider, so leave it blank unless the provider states such a limit: it is NOT a number of requests a day (that is the field above). Prefilled only from `limits.request_cap`.",
+   "min": 1000,
+   "max": 1000000
+  },
+  "capacity": {
+   "key": "capacity",
+   "uk": "запитів/добу (дає провайдер)",
+   "en": "requests/day (the provider gives)",
+   "why": "what the provider itself allows. The planner uses it to decide who may lead a tier: a 50-requests-a-day service is a fallback, not a foundation.",
+   "min": 10,
+   "max": 10000000
+  },
+  "usd_day": {
+   "key": "usd_day",
+   "uk": "$/добу (стеля витрат)",
+   "en": "$/day (spending ceiling)",
+   "why": "the most this provider may charge in a UTC day, counted at list price from the gateway's spend log (checked every five minutes). When its calls today reach it, the gateway holds the provider out of every lane until 00:00 UTC. Empty = no ceiling: the figure the provider publishes is only a hint and is not enforced until you set your own.",
+   "min": 0.01,
+   "max": 100,
+   "paid_only": true
+  },
+  "provider_token_cap": {
+   "key": "provider_token_cap",
+   "uk": "токенів/добу",
+   "en": "tokens/day",
+   "why": "some providers meter the day in tokens rather than requests - LLM7 gives a million a day, which is twelve to twenty-five agent steps. Without this the allowance is spent before anything notices, and the provider starts answering 402.",
+   "min": 10000,
+   "max": 10000000000
+  }
+ },
+ "classes": {
+  "openai_compatible": {
+   "uk": "OpenAI-сумісний",
+   "en": "OpenAI-compatible",
+   "needs_key": true,
+   "discoverable": true,
+   "models_path": "/models",
+   "limits": "rate",
+   "note": "one base URL and one key; the model list comes from the endpoint, so adding one is a form rather than a paragraph"
+  },
+  "native": {
+   "uk": "власна інтеграція",
+   "en": "native integration",
+   "needs_key": true,
+   "discoverable": false,
+   "limits": "rate",
+   "note": "LiteLLM speaks to it in its own dialect and its own parameters; the models are named by hand because the endpoint does not list them usefully"
+  },
+  "local": {
+   "uk": "локальний",
+   "en": "local",
+   "needs_key": false,
+   "discoverable": true,
+   "models_path": "/api/tags",
+   "limits": "none",
+   "note": "no allowance to spend and nothing to exhaust: the floor under everything, and the only provider that answers when every remote one is out"
+  },
+  "subscription": {
+   "uk": "підписка",
+   "en": "subscription",
+   "needs_key": true,
+   "discoverable": false,
+   "limits": "purse",
+   "note": "a window with money in it, not a rate limit; the quota gate pauses the lane when a window is used up, until that window resets"
+  },
+  "aggregator": {
+   "uk": "агрегатор",
+   "en": "aggregator",
+   "needs_key": true,
+   "discoverable": true,
+   "models_path": "/models",
+   "limits": "rate",
+   "note": "routes to other providers, so its limits are somebody else's and its 429 says nothing about the model behind it - which is why a refusal from here must never deny a model"
+  },
+  "cloud_account": {
+   "uk": "хмарний акаунт",
+   "en": "cloud account",
+   "needs_key": true,
+   "discoverable": false,
+   "limits": "quota",
+   "note": "a project, a region and a role rather than a base URL and a key: the model list comes from the cloud console, and the allowance is a quota granted to the account, so neither discovery nor a probe can say anything useful until it is deployed"
+  }
+ },
+ "tags": {
+  "free-tier": {
+   "uk": "безкоштовний тариф",
+   "en": "free tier",
+   "note": "an allowance renewed without payment: what the routing is built on"
+  },
+  "usage-based": {
+   "uk": "оплата за токени",
+   "en": "pay per token",
+   "note": "billed per request; off until paid requests are switched on for it"
+  },
+  "subscription": {
+   "uk": "підписка",
+   "en": "subscription",
+   "note": "a monthly window rather than tokens: watched as a share consumed"
+  },
+  "cloud-account": {
+   "uk": "хмарний акаунт",
+   "en": "cloud account",
+   "note": "a project, a region and a quota; no single key and no discovery"
+  },
+  "local": {
+   "uk": "локальний",
+   "en": "local",
+   "note": "on this machine: the floor under everything, nothing to exhaust"
+  },
+  "unknown-terms": {
+   "uk": "умови невідомі",
+   "en": "terms unknown",
+   "note": "nobody publishes what it costs; admitted rather than guessed, because a wrong `free` sends traffic at a paywall"
+  },
+  "openai-compatible": {
+   "uk": "OpenAI-сумісний",
+   "en": "OpenAI-compatible",
+   "note": "one base URL and one key; the model list comes from the endpoint"
+  },
+  "native-api": {
+   "uk": "власна інтеграція",
+   "en": "native integration",
+   "note": "LiteLLM speaks its own dialect to it; models are named by hand"
+  },
+  "aggregator": {
+   "uk": "агрегатор",
+   "en": "aggregator",
+   "note": "somebody else's routing in front of many vendors"
+  },
+  "connected-account": {
+   "uk": "вхід в акаунт",
+   "en": "connected account",
+   "note": "a sign-in, not a key: nothing to paste into the panel"
+  },
+  "credits": {
+   "uk": "кредити",
+   "en": "credits",
+   "note": "a grant that runs out and does not renew: a reserve, not capacity"
+  },
+  "coding-plan": {
+   "uk": "план для кодування",
+   "en": "coding plan",
+   "note": "sold for agent work, usually with its own endpoint and its own key"
+  },
+  "needs-billing": {
+   "uk": "треба увімкнути оплату",
+   "en": "needs billing enabled",
+   "note": "has a free tier on paper and refuses ours until the account is set up"
+  },
+  "experimental": {
+   "uk": "експериментальний",
+   "en": "experimental",
+   "note": "offered as is and not for production: free today, and the provider may end it after an email"
+  }
+ },
+ "access": {
+  "free_tier": {
+   "uk": "безкоштовно",
+   "en": "free tier",
+   "colour": "good",
+   "note": "an allowance renewed without payment; what the routing is built on"
+  },
+  "usage_based": {
+   "uk": "за токени",
+   "en": "pay per token",
+   "colour": "warn",
+   "note": "billed per request: registered as paid and off until switched on"
+  },
+  "subscription": {
+   "uk": "підписка",
+   "en": "subscription",
+   "colour": "warn",
+   "note": "a monthly window; watched as a share consumed rather than per refusal"
+  },
+  "cloud_account": {
+   "uk": "хмарний акаунт",
+   "en": "cloud account",
+   "colour": "warn",
+   "note": "a project, a region and a quota; no single key, no discovery, no probe"
+  },
+  "local": {
+   "uk": "локально",
+   "en": "local",
+   "colour": "good",
+   "note": "on this machine: nothing to spend, and the route that answers when all else is out"
+  },
+  "unknown": {
+   "uk": "невідомо",
+   "en": "terms unknown",
+   "colour": "warn",
+   "note": "nobody publishes what it costs; treated as paid until one measured window says otherwise, because a wrong `free` sends traffic at a paywall"
+  }
+ },
+ "model_quirks": [
+  {
+   "pattern": "nemotron",
+   "strip": "preamble",
+   "source": "measured 2026-09-27: a nemotron head answered 'Reply with exactly: OK' with a prose reasoning preamble and no tag; chat_template_kwargs.thinking=false (the vLLM/NIM family's switch) stops it"
+  }
+ ]
+}

@@ -1,0 +1,11 @@
+[Unit]
+Description=Weekly model evidence refresh with the 30k context bench
+
+[Timer]
+# After the daily refresh (04:40 + up to 10 min) has had time to finish, so the two never write the same files at once.
+OnCalendar=Sun *-*-* 06:00:00
+Persistent=true
+RandomizedDelaySec=900
+
+[Install]
+WantedBy=timers.target

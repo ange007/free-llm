@@ -1,0 +1,427 @@
+#!/usr/bin/env python3
+"""Write a config that works before anything has been measured. The first run has no data, and needs one.
+
+`model-plan` is the right tool for a deployment that has been running: it sorts by rating, by measured latency, by
+tool-call rate, by capacity - and on a **clean host** every one of those is unknown, so every tier reports
+"0 models pass the conditions" and there is no config for the proxy to start with. That is not a bug in the
+planner; it is the difference between planning and starting.
+
+So this writes the smallest config that answers: for each lane, up to three models from the catalogue chosen
+by what the provider itself claims - a context window big enough for an agent step, tools advertised, and a
+provider that claims to charge nothing - as `model_list` entries with a fallback chain, spread across as many
+providers as there are keys for. Nothing here pretends to be a measurement:
+
+* the choice is by **claim**, and the file says so in a comment at the top;
+* `model-guard` will measure these lanes within the hour and `model-plan` will replace the whole thing as
+  soon as there is anything real to sort by;
+* it refuses to overwrite a config that `model-plan` wrote, unless asked.
+
+    model-bootstrap              write /etc/litellm/config.yaml if there is none
+    model-bootstrap --force      overwrite whatever is there
+    model-bootstrap --show       print what it would write
+"""
+import argparse
+import io
+import json
+import os
+import sys
+
+for _base in (os.path.dirname(os.path.abspath(__file__)), "/usr/local/lib/free-llm", "/etc/litellm"):
+    if os.path.isfile(os.path.join(_base, "gateway_store.py")):
+        sys.path.insert(0, _base)
+        break
+import gateway_store                                               # noqa: E402  (the only writer of config.yaml and providers.yaml)
+import provider_map                                                # noqa: E402  (the one reader of the provider registry)
+# The gateway's env-file reader (`lib/env.py`): the one place a key or an address is read from `.env`.
+for _lib in (os.environ.get("FREE_LLM_LIB"), os.path.join(os.path.dirname(os.path.abspath(__file__)), "lib"),
+             "/usr/local/lib/free-llm"):
+    if _lib and os.path.isfile(os.path.join(_lib, "env.py")):
+        sys.path.append(_lib)
+        break
+import env                                                         # noqa: E402
+
+CATALOGUE = gateway_store.store_path("model-catalog")
+POLICY = "/etc/litellm/providers.yaml"
+CONFIG = "/etc/litellm/config.yaml"
+
+# Which lane gets what. `want` is only used to order the candidates; the numbers are deliberately modest.
+LANES = [
+    ("reasoning", "the hard turn: a plan, a design decision, a long diff"),
+    ("code", "ordinary agent work, the default"),
+    ("review", "reading a change and judging it"),
+    ("plan", "planning and short reasoning"),
+    ("fast", "titles, summaries, one-liners"),
+    ("bulk", "mass, unattended, tolerant of a bad answer"),
+]
+
+# What a basket is called to LiteLLM (its route prefix), which variable holds its key and which endpoint it needs is
+# the registry's to say (`providers-registry.json`, read through `provider_map`): a provider the registry lists can be a
+# candidate, and this file carries no table of its own.
+LOCAL_BASKET = "ollama"            # the one local runtime this starter knows how to probe and size (see ollama_base)
+
+MIN_CONTEXT = 32000
+PER_LANE = 3
+
+# Models that cannot hold a conversation at all, by the families providers actually list under /models.
+# The last-resort pool below is "every row", and on 2026-09-22 a Groq basket cut to three rows made two
+# `whisper-large-v3*` (audio in, transcript out) the heads of `code`, `review` and `fast`. A claim-based
+# config may pick a weak model; it must not pick one that answers a chat request with an error.
+NOT_CHAT = ("whisper", "orpheus", "tts", "prompt-guard", "embed", "rerank", "transcri", "playai")
+
+
+def say(text):
+    print(text)
+    sys.stdout.flush()
+
+
+def configured(baskets):
+    """Which of `baskets` (the catalogue's) we have a key for. A basket with no key is not a candidate, however good it
+    looks; the variable that holds a basket's key is the registry's (`provider_map.env_of`)."""
+    present = set()
+    try:
+        for line in io.open(OLLAMA_ENV_FILE, encoding="utf-8"):
+            if "=" in line:
+                name, _, value = line.partition("=")
+                if value.strip().strip('"'):
+                    present.add(name.strip())
+    except OSError:
+        pass
+    out = set()
+    for basket in baskets:
+        env = provider_map.env_of(basket)
+        if env and env in present:
+            out.add(basket)
+    # Local needs no key, but it does need to be running - and until `candidates()` below learned to
+    # read `tool_call`, no ollama row reached the pool at all, so this was never tested by a lane.
+    # On a fresh host ollama is not installed at all, and a lane pointed at a daemon that is not
+    # there is a dead lane the gateway still advertises. One bounded connect decides it.
+    if ollama_listening():
+        out.add("ollama")
+    else:
+        say("  ollama does not answer on %s - its models are left out" % OLLAMA_BASE)
+    return out
+
+
+def candidates(catalogue, allowed):
+    """Every model we could route to, ordered by what the provider claims about it."""
+    rows = []
+    for basket, items in (catalogue.get("models") or {}).items():
+        if not isinstance(items, list) or basket not in allowed:
+            continue
+        for item in items:
+            if not isinstance(item, dict) or not item.get("id"):
+                continue
+            if any(word in str(item["id"]).lower() for word in NOT_CHAT):
+                continue
+            context = int(item.get("context") or item.get("context_length") or 0)
+            rows.append({
+                "basket": basket,
+                "id": str(item["id"]),
+                "context": context,
+                # `tools_ok` is a key of bench.json and appears nowhere in model-catalog.json;
+                # `tools_claimed` is written by only two of the seven baskets a keyed gateway has.
+                # Counted on the live catalogue: nim 0 of 82, google 0 of 40, groq 0 of 14,
+                # ollama 0 of 4 - against mistral 35 of 46 and openrouter 21 of 27. Those
+                # four carry the same kind of claim under `tool_call`, which `model-catalog` fills
+                # from models.dev and LiteLLM's price table (`supports_function_calling`), so
+                # reading only `tools_claimed` hid 56 tool-capable models and left this tool two
+                # providers to choose between however well it spread them.
+                "tools": bool(item.get("tools_claimed") or item.get("tools_ok")
+                              or item.get("tool_call")),
+                "quality": float(item.get("quality") or 0),
+                "price": price_rank(item),
+            })
+    # Claims only, in the order that matters for an agent: tools, then a window big enough for a step,
+    # then whatever quality number the catalogue happens to carry.
+    # Price leads the key now. It was absent entirely, which is how a paid meta-router claiming a
+    # 2 M window - the largest number in the catalogue - became the head of the `reasoning` lane on
+    # a host whose account had no credit, and answered 402 to the first thing the panel dispatched.
+    rows.sort(key=lambda row: (row["price"], not row["tools"], -(row["context"] or 0),
+                               -row["quality"]))
+    return rows
+
+
+# The one answer to "where is Ollama" is `env.local_base` (lib/env.py): the env file first - the panel's "set endpoint" writes it - then the
+# process environment, then the registry's `api_base`, then the loopback address Ollama listens on by default. `OLLAMA_API_BASE` is
+# LiteLLM's own name, accepted as an alias.
+OLLAMA_ENV_FILE = "/etc/litellm/.env"
+OLLAMA_REGISTRY = provider_map.registry_path()          # the registry file every tool reads (`PROVIDER_REGISTRY`, else /etc/litellm on a gateway)
+OLLAMA_DEFAULT = "http://127.0.0.1:11434"
+OLLAMA_BASE = env.local_base(("OLLAMA_BASE_URL", "OLLAMA_API_BASE"), OLLAMA_ENV_FILE,
+                             provider_map.registry_api_base("ollama", OLLAMA_REGISTRY) or OLLAMA_DEFAULT)
+
+
+def api_base(basket):
+    """The `api_base` a basket's rows must carry: the registry's where its route prefix names no endpoint of its own; for the
+    local runtime the address the probe below asked, rather than LiteLLM's default."""
+    return OLLAMA_BASE if basket == LOCAL_BASKET else provider_map.base_of(basket)
+
+
+def ollama_listening():
+    """Is there a local ollama at all? Bounded, and a failure of any kind means no."""
+    import urllib.error
+    import urllib.request
+    try:
+        with urllib.request.urlopen(OLLAMA_BASE + "/api/tags", timeout=2) as answer:
+            return 200 <= getattr(answer, "status", 200) < 300
+    except (urllib.error.URLError, TimeoutError, OSError, ValueError):
+        return False
+
+
+def price_rank(item):
+    """0 the provider claims nothing, 1 nothing is claimed either way, 2 it costs or might cost.
+
+    `free` in the catalogue can be the *listing's* property, not the model's: a row of `openrouter`
+    filed from its free listing carries `free: true`, meta-routers included. Their own price claim is the
+    sentinel `-1` - "whatever the model I pick costs" - and this gateway's rule is that an unpriced
+    model is not a free one, so `-1`, a price we cannot parse and a real number all rank 2.
+    A basket that claims no price at all (NIM, Cerebras) keeps the catalogue's `free` flag.
+    """
+    claim = item.get("price_claimed")
+    claimed = []
+    if isinstance(claim, dict):
+        for key in ("prompt", "completion", "input", "output"):
+            if key in claim:
+                claimed.append(claim[key])
+    if claimed:
+        numbers = []
+        for value in claimed:
+            try:
+                numbers.append(float(value))
+            except (TypeError, ValueError):
+                return 2                      # a shape we cannot read is not a price of zero
+        if any(number < 0 for number in numbers):
+            return 2                          # the `-1` sentinel: priced by whatever it routes to
+        return 0 if all(number == 0 for number in numbers) else 2
+    for key in ("price_in", "price_out"):
+        value = item.get(key)
+        if isinstance(value, (int, float)) and value > 0:
+            return 2
+    return 0 if item.get("free") else 1
+
+
+def spread_by_provider(pool):
+    """The same rows, interleaved one per basket, strongest basket first.
+
+    `pool` arrives sorted, so the first row seen for a basket is that basket's best and the order
+    baskets are first seen is the order of their bests. Draining them round-robin keeps the
+    strongest model at the front while making every following position a different provider.
+    """
+    order, buckets = [], {}
+    for row in pool:
+        if row["basket"] not in buckets:
+            buckets[row["basket"]] = []
+            order.append(row["basket"])
+        buckets[row["basket"]].append(row)
+    out = []
+    while any(buckets[basket] for basket in order):
+        for basket in order:
+            if buckets[basket]:
+                out.append(buckets[basket].pop(0))
+    return out
+
+
+def chain_for(spread, start):
+    """A head and up to PER_LANE-1 fallbacks, each from a provider the chain has not used yet.
+
+    A fallback on its head's own provider is not a fallback - that provider's bad hour, or its
+    empty account, answers at every position. On a deployment with fewer providers than PER_LANE a second
+    model on the same provider is still worth more than no fallback, so that is the second pass
+    rather than the first.
+    """
+    if not spread:
+        return []
+    size = len(spread)
+    chain = [spread[start % size]]
+    used = {chain[0]["basket"]}
+    for step in range(1, size):
+        if len(chain) >= PER_LANE:
+            break
+        row = spread[(start + step) % size]
+        if row["basket"] in used:
+            continue
+        chain.append(row)
+        used.add(row["basket"])
+    for step in range(1, size):
+        if len(chain) >= PER_LANE:
+            break
+        row = spread[(start + step) % size]
+        if not any(row is seen for seen in chain):
+            chain.append(row)
+    return chain[:PER_LANE]
+
+
+def entry(row, alias):
+    # `hosted_vllm/` rather than `openai/` for anything without a native LiteLLM provider. On LiteLLM 1.100
+    # an `openai/` model with an `api_base` makes the Anthropic front door pass the request through to
+    # `<api_base>/v1/messages`, which no OpenAI-compatible provider has: measured in a clean container,
+    # `/v1/messages` answered 404 `upstream_not_found` while `/v1/chat/completions` answered 200. The same
+    # model as `hosted_vllm/` answers 200 on both, tools included. Providers with a real LiteLLM provider
+    # keep it - their own translation is better.
+    prefix = provider_map.route_prefix(row["basket"])
+    if not prefix or provider_map.is_generic(prefix):
+        prefix = "hosted_vllm/"
+    params = {"model": prefix + row["id"], "timeout": 120}
+    env = provider_map.env_of(row["basket"])
+    if env:
+        params["api_key"] = "os.environ/" + env
+    base = api_base(row["basket"])
+    if base:
+        params["api_base"] = base
+    if row["basket"] == "ollama":
+        # The same window model-plan's `ollama_local_window` gives every local row:
+        # one num_ctx per model, or two rows naming it evict each other from Ollama.
+        params["num_ctx"] = 8192
+        params["think"] = False
+        params["input_cost_per_token"] = params["output_cost_per_token"] = 0   # or the context check cannot see it
+        return {"model_name": alias, "litellm_params": params, "model_info": {"max_input_tokens": 8192 - 2048}}
+    return {"model_name": alias, "litellm_params": params}
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument("--force", action="store_true", help="overwrite an existing config")
+    parser.add_argument("--show", action="store_true", help="print what it would write")
+    args = parser.parse_args()
+
+    if os.path.exists(CONFIG) and not (args.force or args.show):
+        say("  %s already exists - `model-plan` owns it from here (--force to overwrite)" % CONFIG)
+        return 0
+
+    catalogue = gateway_store.read_json(CATALOGUE)
+    if not isinstance(catalogue, dict):
+        say("  no catalogue (%s) - run `model-catalog` first" % CATALOGUE)
+        return 1
+
+    allowed = configured(list((catalogue.get("models") or {}).keys()))
+    rows = candidates(catalogue, allowed)
+    if not rows:
+        say("  the catalogue has nothing we hold a key for. Baskets with a key: %s"
+            % (", ".join(sorted(allowed)) or "none"))
+        return 1
+    say("  %d candidates from %s" % (len(rows), ", ".join(sorted({row["basket"] for row in rows}))))
+
+    with_tools = [row for row in rows if row["tools"] and row["context"] >= MIN_CONTEXT]
+    free_tools = [row for row in with_tools if row["price"] == 0]
+    big = [row for row in rows if row["context"] >= MIN_CONTEXT]
+    pool = free_tools or with_tools or big or rows
+    say("  %d claim tools and a %dk window; using %d of them"
+        % (len(with_tools), MIN_CONTEXT // 1000, len(pool)))
+    set_aside = [row for row in with_tools if row["price"] != 0]
+    if free_tools and set_aside:
+        names = sorted({row["id"] for row in set_aside})
+        say("  %d set aside because the provider does not claim a price of zero: %s%s"
+            % (len(set_aside), ", ".join(names[:4]), " ..." if len(names) > 4 else ""))
+    elif not free_tools:
+        say("  [!!] nothing here claims a price of zero - these lanes may cost money or answer 402")
+
+    # Interleaved by provider before the lanes are cut, so `reasoning` keeps the strongest model
+    # and every position after it belongs to somebody else.
+    spread = spread_by_provider(pool)
+
+    entries, fallbacks, placed = [], [], []
+    for index, (alias, why) in enumerate(LANES):
+        # Give each lane a different *provider* where there is one, so one provider's bad hour - or
+        # its empty account - does not stop everything. Shifting the pool by one row did not do
+        # that: on a catalogue where one aggregator supplies the widest windows, all six lanes and
+        # all twelve fallbacks landed on it.
+        chosen = chain_for(spread, index)
+        if not chosen:
+            continue
+        entries.append(entry(chosen[0], alias))
+        placed.extend(chosen)
+        chain = []
+        for position, row in enumerate(chosen[1:], start=1):
+            name = "%s-fb%d" % (alias, position)
+            entries.append(entry(row, name))
+            chain.append(name)
+        if chain:
+            fallbacks.append({alias: chain})
+        say("  %-10s %-16s %-44s %s" % (alias, chosen[0]["basket"][:16], chosen[0]["id"][:44], why))
+
+    tally = {}
+    for row in placed:
+        tally[row["basket"]] = tally.get(row["basket"], 0) + 1
+    say("  %d deployment(s) across %d provider(s): %s"
+        % (len(placed), len(tally),
+           ", ".join("%s %d" % (basket, n) for basket, n in sorted(tally.items()))))
+
+    # `lane` is what the documentation and the launchers tell people to use: one name that follows the
+    # measurement instead of a model that goes stale. It has to exist from the first minute, so it starts
+    # pointed at the strongest lane we just wrote and model-guard re-points it from then on.
+    head_lane = LANES[0][0] if entries else "code"
+    aliases = {
+        "lane": head_lane,
+    }
+    written = {row["model_name"] for row in entries}
+    aliases = {name: target for name, target in aliases.items() if target in written}
+
+    config = {
+        "model_list": entries,
+        "router_settings": {
+            "model_group_alias": aliases,
+            "num_retries": 2,
+            "allowed_fails": 3,
+            "cooldown_time": 180,
+            "fallbacks": fallbacks,
+            "retry_policy": {"RateLimitErrorRetries": 1},
+            "allowed_fails_policy": {"RateLimitErrorAllowedFails": 1},
+        },
+        "general_settings": {"master_key": "os.environ/LITELLM_MASTER_KEY"},
+    }
+
+    # The free heads reason out loud: the first answer through a bootstrap config was a model's entire
+    # thinking process as the message content. `strip_thinking.py` travels with the core and fixes exactly
+    # that, so it is wired here when it is present.
+    # The hooks are wired here, in this order. `ProxyLogging.pre_call_hook` walks
+    # `callbacks` in list order and its `try` catches only `SensitiveDataRouteException`, so a raising
+    # callback kills the request *and* skips everyone after it. `strip_thinking` raises `max_tokens`
+    # before `enable_pre_call_checks` reads it, so it must run first; `lane_wait` has no pre-call hook (it wraps
+    # Router.acompletion), so its place in the list does not matter. Without it - which a rebootstrapped gateway was
+    # missing until 2026-09-14 - an exhausted lane answers 429 at once instead of waiting.
+    wired = []
+    for name, module, why in (
+        ("strip_thinking.handler", "/etc/litellm/strip_thinking.py",
+         "the heads reason out loud and it takes that out of the answer"),
+        ("lane_wait.handler", "/etc/litellm/lane_wait.py",
+         "a lane whose every link is out of capacity waits for the earliest return instead of refusing"),
+        ("room_sticky.handler", "/etc/litellm/room_sticky.py",
+         "a room keeps being served by the link of its lane that holds its prompt cache until that link fails"),
+    ):
+        if os.path.exists(module):
+            wired.append(name)
+            say("  %s is wired: %s" % (name.split(".")[0], why))
+        else:
+            say("  %s is not in /etc/litellm - %s will not happen" % (os.path.basename(module), why))
+    if wired:
+        config["litellm_settings"] = {"callbacks": wired}
+
+    import yaml
+    head = ("# Written by `model-bootstrap` on a host with nothing measured yet.\n"
+            "#\n"
+            "# Every choice here is a provider's **claim** - it advertises tools and a context window - not a\n"
+            "# measurement. `model-guard` will measure these lanes within the hour, and `model-plan` replaces\n"
+            "# this file entirely as soon as there is something real to sort by. Do not tune this by hand:\n"
+            "# tune `providers.yaml` and let the planner write the routes.\n")
+
+    if args.show:
+        say(head + yaml.safe_dump(config, sort_keys=False, allow_unicode=True, width=100))
+        return 0
+
+    # A starter on a host with nothing measured (or `--force`): the planner replaces it entirely, so there is no
+    # order to keep and no earlier lane to protect.
+    try:
+        with gateway_store.plan_lock():                      # a planner run that is writing right now finishes first
+            gateway_store.write_config(config, "bootstrap", path=CONFIG, lanes=(), preserve_order=False, header=head)
+    except gateway_store.Refused as refusal:
+        say("  [!!] not written: %s" % "; ".join(refusal.args[0]))
+        return 1
+    except gateway_store.PlanBusy as busy:
+        say("  [!!] not written: %s" % busy)
+        return 1
+    say("  wrote %s: %d entries, %d lanes with fallbacks" % (CONFIG, len(entries), len(fallbacks)))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

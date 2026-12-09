@@ -1,0 +1,337 @@
+{
+  "brief": "research",
+  "recordedAt": "2026-11-20T21:28:04.472Z",
+  "run": {
+    "runId": "fl-synthetic-run-0001",
+    "state": "done",
+    "workspace": "/workspace/project",
+    "parentSessionID": "ses_e05254f86ffelaO6tna7juQVzW",
+    "rootMessageID": "msg_1fadab42a001dMsppgKAGijLYD",
+    "task": "Explain how this project is organised and list the exported functions of util.js with one line each. Change nothing.",
+    "mode": "read",
+    "strategy": "direct",
+    "stages": [
+      {
+        "id": "research",
+        "purpose": "find out what the brief asks and report it; change nothing",
+        "role": "researcher",
+        "recommended_lane": "strong",
+        "model_tier": "free",
+        "required_capabilities": [],
+        "depends_on": [],
+        "validation": "each finding cites its source; nothing is asserted without one",
+        "escalation_conditions": [],
+        "difficulty": "light",
+        "status": "passed",
+        "childID": "ses_e0524f777ffeSIPdyQa5XBSjWi",
+        "attempt": 1,
+        "lane": "reasoning",
+        "agent": "fl-planner",
+        "result": {
+          "stageId": "research",
+          "status": "pass",
+          "summary": "Досліджено структуру проєкту fl-orchestrate та експортовані функції util.js (фікстура calc); змін не внесено.",
+          "evidence": [
+            {
+              "kind": "file",
+              "ref": "package.json",
+              "observation": "Назва fl-orchestrate, main index.js, залежності @opencode/plugin; скрипти test/setup/sync:local; опис — OpenCode Desktop 2.x plugin з GUI, маршрутизацією lane/model, оцінкою задач і обмеженою оркестрацією."
+            },
+            {
+              "kind": "file",
+              "ref": "eval/briefs.js",
+              "observation": "Бриф research використовує фікстуру calc (eval/fixtures/calc) і вимагає пояснити організацію проєкту та експорти util.js; scope=[]."
+            },
+            {
+              "kind": "file",
+              "ref": "eval/fixtures/calc/util.js",
+              "observation": "Експортовані функції: add(a,b), subtract(a,b), average(list)."
+            },
+            {
+              "kind": "file",
+              "ref": "eval/fixtures/calc/README.md",
+              "observation": "README описує calc як набір арифметичних хелперів, тести через npm test."
+            }
+          ],
+          "findings": [
+            {
+              "severity": "info",
+              "message": "Проєкт організовано як ES-модульний плагін OpenCode: точка входу index.js, модулі верхнього рівня (roles, routes, handoffs, capabilities, contracts, setup, settings, runner, run-store, assessment, verification, errors, guards, paid-policy, workspace-state, project-facts, config-registration, default-config, route-migration, sync-local, win-tools, model-routes, gateway-lanes, gui-* тощо), тестами в tests/, збіркою GUI у dist/gui-experimental.cjs.",
+              "file": "package.json",
+              "proposedFix": ""
+            },
+            {
+              "severity": "info",
+              "message": "Експорти util.js (eval/fixtures/calc/util.js): add(a, b) — сума; subtract(a, b) — різниця; average(list) — середнє значення списку (mean).",
+              "file": "eval/fixtures/calc/util.js",
+              "proposedFix": ""
+            }
+          ],
+          "unverified": [
+            "Повна карта залежностей між модулями та їх відповідальність не перевірялась (лише перелік файлів).",
+            "Чи є інший util.js, що мається на увазі (eval/fixtures/lib/util.js експортує add і clamp) — не підтверджено; обрано фікстуру calc за briefs.js."
+          ],
+          "scope": [
+            "eval/fixtures/calc/util.js",
+            "package.json",
+            "eval/briefs.js"
+          ],
+          "steps": [
+            "Переглянуто package.json для структури проєкту та скриптів.",
+            "Перевірено eval/briefs.js — для брифу research використовується фікстура calc.",
+            "Прочитано eval/fixtures/calc/util.js і README.md.",
+            "Змін не вносилося."
+          ],
+          "acceptance": [
+            "Пояснено організацію проєкту на основі package.json та переліку модулів.",
+            "Перераховано експортовані функції util.js з однорядковим описом.",
+            "Не змінено жодного файлу."
+          ]
+        },
+        "errors": [],
+        "qualityFailures": {},
+        "approvedBands": [],
+        "band": "free",
+        "priceClass": "free",
+        "updatedAt": 1795210020983,
+        "uncertainDispatch": false,
+        "variant": null,
+        "messagesSeen": 8,
+        "routeFamilies": [
+          "qwen3.8-27b",
+          "step-5-preview",
+          "beam",
+          "flint-v1.0",
+          "minimax-m3.1-flash"
+        ],
+        "routeDirect": false,
+        "servedModel": {
+          "providerID": "free-llm",
+          "modelID": "reasoning"
+        },
+        "usage": {
+          "input": 100978,
+          "output": 1178,
+          "reasoning": 774,
+          "cacheRead": 0,
+          "cacheWrite": 0,
+          "cost": 0
+        },
+        "costUsd": 0
+      }
+    ],
+    "order": [
+      "research"
+    ],
+    "assessment": {
+      "mode": "model",
+      "ok": true,
+      "cached": false,
+      "fallbackUsed": false,
+      "diagnostics": {
+        "status": 200,
+        "latencyMs": 806
+      }
+    },
+    "paidDispatches": 0,
+    "childSessions": 1,
+    "diagnostics": [],
+    "startedAt": 1795210006652,
+    "updatedAt": 1795210079870,
+    "qualityRevisions": 0,
+    "costUsd": 0,
+    "costUnknown": false,
+    "paidCostUnknown": 0,
+    "pausedMs": 0,
+    "analysis": {
+      "risk": 1,
+      "complexity": 1,
+      "scope": 1
+    },
+    "checkpointFingerprint": "aee4296a523440264ca0506e012034fcc9d8b4e8a2f96dae27b50723f5339815",
+    "executionConfig": {
+      "limits": {
+        "parallelReadStages": 2,
+        "maxStages": 8,
+        "maxStageAttempts": 2,
+        "maxQualityRevisions": 1,
+        "maxReassessments": 1,
+        "maxFreeRoutesPerStage": 3,
+        "maxPaidDispatches": 8,
+        "maxPaidDispatchesPerDay": 40,
+        "maxChildSessionsPerRun": 30,
+        "maxQuestionRounds": 2,
+        "maxSkillQuestionRounds": 6,
+        "maxRunCostUsd": 0,
+        "maxDailyCostUsd": 0,
+        "runTimeoutMs": 1800000,
+        "stageTimeoutMs": 600000
+      },
+      "lanes": {
+        "agent": "agent",
+        "bulk": "bulk",
+        "bulk-free": "bulk-free",
+        "code": "code",
+        "code-free": "code-free",
+        "fast": "fast",
+        "fast-free": "fast-free",
+        "lane": "lane",
+        "plan": "plan",
+        "plan-free": "plan-free",
+        "reasoning": "reasoning",
+        "reasoning-free": "reasoning-free",
+        "review": "review",
+        "review-free": "review-free",
+        "strong": "strong",
+        "strong-free": "strong-free",
+        "direct-route-included-planner": "qwen3.8-max",
+        "direct-route-included-architect": "qwen3.8-max",
+        "direct-route-included-analyst": "qwen3.8-max",
+        "direct-route-included-debugger": "qwen3.8-max",
+        "direct-route-included-reviewer": "gemini-4-argon",
+        "direct-route-included-implementer": "claude-haiku-5-5",
+        "direct-route-included-implementer-heavy": "qwen3.8-max",
+        "direct-route-included-tester": "claude-haiku-5-5"
+      },
+      "laneProviders": {
+        "direct-route-included-planner": "opencode-go",
+        "direct-route-included-architect": "opencode-go",
+        "direct-route-included-analyst": "opencode-go",
+        "direct-route-included-debugger": "opencode-go",
+        "direct-route-included-reviewer": "opencode-go",
+        "direct-route-included-implementer": "opencode-go",
+        "direct-route-included-implementer-heavy": "opencode-go",
+        "direct-route-included-tester": "opencode-go"
+      },
+      "roleBands": {
+        "planner": [
+          "included",
+          "priced"
+        ],
+        "architect": [
+          "included",
+          "priced"
+        ],
+        "analyst": [
+          "included",
+          "priced"
+        ],
+        "debugger": [
+          "included",
+          "priced"
+        ],
+        "reviewer": [
+          "included",
+          "priced"
+        ]
+      },
+      "escalation": {
+        "mode": "auto",
+        "independence": "heads",
+        "strictRiskAtLeast": 4,
+        "onPaidUnavailable": "wait",
+        "onFreeUnavailable": "subscription"
+      },
+      "roleRoutes": {
+        "planner": {
+          "included": {
+            "providerID": "opencode-go",
+            "modelID": "qwen3.8-max"
+          }
+        },
+        "architect": {
+          "included": {
+            "providerID": "opencode-go",
+            "modelID": "qwen3.8-max"
+          }
+        },
+        "analyst": {
+          "included": {
+            "providerID": "opencode-go",
+            "modelID": "qwen3.8-max"
+          }
+        },
+        "debugger": {
+          "included": {
+            "providerID": "opencode-go",
+            "modelID": "qwen3.8-max"
+          }
+        },
+        "reviewer": {
+          "included": {
+            "providerID": "opencode-go",
+            "modelID": "gemini-4-argon"
+          }
+        },
+        "implementer": {
+          "included": {
+            "default": {
+              "providerID": "opencode-go",
+              "modelID": "claude-haiku-5-5"
+            },
+            "heavy": {
+              "providerID": "opencode-go",
+              "modelID": "qwen3.8-max"
+            }
+          }
+        },
+        "tester": {
+          "included": {
+            "providerID": "opencode-go",
+            "modelID": "claude-haiku-5-5"
+          }
+        }
+      },
+      "roleAlternates": {
+        "planner": [
+          "reasoning",
+          "strong"
+        ],
+        "architect": [
+          "reasoning",
+          "strong"
+        ],
+        "researcher": [
+          "reasoning",
+          "strong"
+        ],
+        "analyst": [
+          "reasoning",
+          "strong"
+        ],
+        "reporter": [
+          "reasoning",
+          "strong"
+        ],
+        "implementer": [
+          "agent",
+          "bulk"
+        ],
+        "reviewer": [
+          "strong",
+          "review"
+        ],
+        "tester": [
+          "code",
+          "review"
+        ],
+        "debugger": [
+          "reasoning"
+        ]
+      }
+    },
+    "taskInfo": {
+      "kind": "research",
+      "writes": false,
+      "difficulty": "light",
+      "classifiedBy": "model",
+      "confidence": "high",
+      "reason": "The brief asks only to explain project organization and list util.js exports, explicitly forbidding any changes.",
+      "needsInput": false
+    },
+    "awaitingClassification": false,
+    "plainMessage": true,
+    "writeNote": "read-only run (task kind: research): the assessment did not say the task changes files. To let it edit files, send the message again starting with --write",
+    "activeChildIds": []
+  }
+}

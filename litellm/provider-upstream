@@ -1,0 +1,198 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""What LiteLLM has learned to reach that our registry has never heard of.
+
+New providers appear in LiteLLM continuously, and some of them arrive with an allowance worth having. Today
+nothing here would notice: `provider-discover` asks providers we already know about what models they serve,
+and `provider-audit` checks that the rows we have are correct. Neither asks the opposite question - what is
+missing from the registry entirely - so a new free tier could sit in LiteLLM for months unread.
+
+The source is LiteLLM's own `model_prices_and_context_window.json`, the same file the library ships and
+updates: 3 923 models across 130 `litellm_provider` values when this was written. It is machine-readable and
+upstream-maintained, which is the whole point - a documentation page is prose and lags the package.
+
+**This reports; it imports nothing and changes nothing.** Bulk-adding what it finds would be wrong twice
+over: most of the gap is not what it looks like, and the map is not clean enough to trust blindly. Measured
+2026-09-14, of 103 provider names absent from our 49:
+
+    17   sub-routes of providers we already carry   bedrock_converse, fifteen vertex_ai-*_models, ...
+    32   serve no text at all                       deepgram, fal_ai, stability, elevenlabs, tavily, ...
+    54   genuine text providers                     and much of that is our own vendors under LiteLLM's
+                                                    name - chatgpt (our openai_codex), moonshot (kimi),
+                                                    dashscope (qwencloud), vercel_ai_gateway (vercel)
+
+One of the map's own `litellm_provider` values is the literal string `one of
+https://docs.litellm.ai/docs/providers` - an upstream data bug that would have become a provider row in any
+unvalidated import. It is dropped by the same filter that drops the rest.
+
+So what this is for is the *change*: it remembers what it saw last time and says what is new since. A
+name appearing here is a question for a person - "does this one have an allowance we can use?" - which is
+the orchestrator's existing `access`/`access_source` discipline and must not be guessed (`llm-price-sources`).
+
+    provider-upstream                 report what is new since the last run, then remember
+    provider-upstream --all           report every absent provider, not only the new ones
+    provider-upstream --no-remember   report without updating the state file
+    provider-upstream --map PATH      read the model map from a file instead of fetching it
+
+Exit codes follow the contract: 0 measured something or found nothing to do, 1 could not read what it needs.
+A provider we lack is data, not an error.
+"""
+import argparse
+import io
+import json
+import os
+import sys
+import urllib.error
+import urllib.request
+
+for _base in (os.path.dirname(os.path.abspath(__file__)), "/usr/local/lib/free-llm", "/etc/litellm"):
+    if os.path.isfile(os.path.join(_base, "gateway_store.py")):
+        sys.path.insert(0, _base)
+        break
+import gateway_store                                               # noqa: E402  (the one door to every JSON store)
+import provider_map                                               # noqa: E402  (the one reader of the provider registry, the host overlay included)
+
+# One identity for every outbound request in this process. `urllib` otherwise announces
+# `Python-urllib/3.x`, which a CDN in front of a provider's API answers with 403 - Cerebras did, with a key
+# that works. Installed as the default opener so helper functions get it too.
+def _install_user_agent():
+    opener = urllib.request.build_opener()
+    opener.addheaders = [("User-Agent", "free-llm/1.0 (+https://github.com/free-llm; model routing gateway)")]
+    urllib.request.install_opener(opener)
+
+
+_install_user_agent()
+
+REGISTRY = os.environ.get("PROVIDER_REGISTRY", "/etc/litellm/providers-registry.json")
+STATE = os.environ.get("PROVIDER_UPSTREAM_STATE", "/var/lib/provider-upstream/seen.json")
+MAP_URL = os.environ.get(
+    "LITELLM_MODEL_MAP",
+    "https://raw.githubusercontent.com/BerriAI/litellm/main/model_prices_and_context_window.json")
+
+# A model that answers prompts. Everything else in the map - speech, image, video, embeddings, rerank,
+# search tools - is a different product this gateway does not route, and listing those providers would bury the
+# ones that matter.
+TEXT_MODES = {"chat", "completion", "responses"}
+
+# Sub-routes of a provider we already carry: LiteLLM splits these for pricing, not for configuration. There
+# is nothing to add - the parent is already in the registry.
+SUBROUTE_PREFIXES = ("vertex_ai", "bedrock")
+
+
+def fail(text):
+    print(text, file=sys.stderr)
+    sys.exit(1)
+
+
+def load_map(path):
+    if path:
+        try:
+            return json.load(io.open(path, encoding="utf-8"))
+        except (OSError, ValueError) as error:
+            fail("cannot read the model map at %s: %s" % (path, error))
+    try:
+        with urllib.request.urlopen(MAP_URL, timeout=120) as response:
+            return json.loads(response.read().decode("utf-8"))
+    except (urllib.error.URLError, TimeoutError, OSError, ValueError) as error:
+        fail("cannot fetch the model map: %s" % error)
+    return {}
+
+
+def registry_names():
+    """Every name our registry already answers to - its own ids and the prefixes it claims."""
+    try:
+        data = provider_map.read_registry(REGISTRY)
+    except (OSError, ValueError) as error:
+        fail("cannot read the registry at %s: %s" % (REGISTRY, error))
+    names = set()
+    for item in data.get("providers") or []:
+        if item.get("id"):
+            names.add(item["id"])
+        prefix = (item.get("prefix") or "").rstrip("/")
+        if prefix:
+            names.add(prefix)
+    return names
+
+
+def by_provider(model_map):
+    """provider -> (text model count, a few model names), counting only what we would route."""
+    counts, samples = {}, {}
+    for name, record in model_map.items():
+        if not isinstance(record, dict):
+            continue
+        provider = record.get("litellm_provider")
+        if not provider or not isinstance(provider, str):
+            continue
+        if record.get("mode") not in TEXT_MODES:
+            counts.setdefault(provider, 0)
+            continue
+        counts[provider] = counts.get(provider, 0) + 1
+        samples.setdefault(provider, []).append(name)
+    return counts, samples
+
+
+def interesting(provider, text_models):
+    """Is this a provider a person should be asked about, or noise?"""
+    if text_models <= 0:
+        return False                                           # speech, image, video, embeddings, tools
+    if provider.startswith(SUBROUTE_PREFIXES):
+        return False                                           # a sub-route of something we already carry
+    # The map carries at least one non-name: `one of https://docs.litellm.ai/docs/providers`. A provider
+    # name with whitespace or a scheme in it is upstream debris, not a provider.
+    if " " in provider or "://" in provider:
+        return False
+    return True
+
+
+def load_seen():
+    data = gateway_store.read_json(STATE, {})                    # first run is not a failure
+    return set((data.get("providers") if isinstance(data, dict) else None) or [])
+
+
+def remember(names):
+    try:
+        gateway_store.write_json(STATE, {"providers": sorted(names)})
+    except OSError as error:
+        print("could not write %s: %s" % (STATE, error), file=sys.stderr)
+
+
+def main():
+    parser = argparse.ArgumentParser(description="providers LiteLLM carries and our registry does not")
+    parser.add_argument("--all", action="store_true", help="every absent provider, not only the new ones")
+    parser.add_argument("--no-remember", action="store_true", help="do not update the state file")
+    parser.add_argument("--map", help="read the model map from a file instead of fetching it")
+    args = parser.parse_args()
+
+    model_map = load_map(args.map)
+    known = registry_names()
+    counts, samples = by_provider(model_map)
+
+    absent = {name: counts[name] for name in counts if name not in known}
+    worth = {name: n for name, n in absent.items() if interesting(name, n)}
+
+    seen = load_seen()
+    fresh = {name: n for name, n in worth.items() if name not in seen}
+
+    print("== %d models, %d providers in LiteLLM's map; %d in our registry"
+          % (len(model_map), len(counts), len(known)))
+    print("   absent from the registry: %d, of which %d serve text and are not sub-routes"
+          % (len(absent), len(worth)))
+
+    show = worth if args.all else fresh
+    if not show:
+        print("   nothing new since the last run" if not args.all else "   nothing absent worth asking about")
+    else:
+        print("   %s:" % ("absent" if args.all else "NEW since the last run"))
+        for name in sorted(show, key=lambda key: -show[key]):
+            few = ", ".join(samples.get(name, [])[:3])
+            print("     %-26s %4d text models   %s" % (name, show[name], few))
+        if not args.all:
+            print("   each of these is a question, not an import: does it have an allowance we can use?")
+
+    if not args.no_remember:
+        remember(set(seen) | set(worth))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

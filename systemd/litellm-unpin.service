@@ -1,0 +1,7 @@
+[Unit]
+Description=Lift the pin of a model whose free window has passed
+After=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/litellm-unpin

@@ -1,0 +1,1379 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""Restart the proxy - but only if something changed, only once for several callers, and never blind.
+
+    litellm-reload --why "model-guard denied gemma-4"     # the normal call from a guard
+    litellm-reload --now --why "coalesced"                # from the transient timer, skips the debounce
+    litellm-reload --urgent --why "replaced a dead head"  # never waits for a restart that happens anyway, skips the gap
+    litellm-reload --force --why "operator"               # restart even if nothing changed
+    litellm-reload --status                               # what it knows, changing nothing
+    litellm-reload --publish                              # the unit's ExecStartPre: config.yaml -> config.running.yaml
+
+Exit 0 when the proxy is running and ready (including "nothing to do"), 1 when the restart failed or the
+proxy did not become ready.
+
+Settings (environment of the caller; the defaults are the numbers behind them in the comments below):
+    RELOAD_COALESCE_SECONDS     600    two requests this close share one restart (`--now`/`--urgent` skip it)
+    RELOAD_LAZY_HOLD_SECONDS    3600   a write of only lazy rows (`lazy_rows`) is held at least this long ...
+    RELOAD_LAZY_QUIET_SECONDS   300    ... and goes in alone once the gateway has been quiet this long
+    RELOAD_LAZY_MAX_SECONDS     7200   ... or after this long whatever the traffic
+    RELOAD_LAZY_ROOM_HEADS      0      1: the head of a lane rooms run on may wait too (`head_may_wait`); 0: never
+    RELOAD_LOCK_WAIT_SECONDS    300    how long --urgent/--now wait for the reload that holds the lock
+    RELOAD_LIVE_APPLY           1      0: a row the proxy does not hold always waits for a restart (no `/model/new`)
+    RELOAD_DAILY_RESTARTS       6      starts in any 24 h after which churn (rows that could not go in live) waits
+    RELOAD_DRAIN_POLL_SECONDS   2      how often a deferred restart asks whether the proxy has gone quiet
+A hold is re-evaluated by every call, and by litellm-reload-recheck.timer (`--recheck`, every 5 min), which does nothing
+while no hold is set - so the maximum is a maximum even when nothing else calls.
+
+What needs a restart, read from LiteLLM 1.99 (`proxy_server._update_llm_router`, `Router.update_settings`) and measured on the
+a live gateway over the 7 days to 2026-10-26 (552 snapshots of config.yaml, 166 changes):
+  * nothing, for a removed row and the router keys `fallbacks`, `context_window_fallbacks`, `model_group_alias`: the proxy's own
+    30 s reconcile applies them (`gateway_store.restart_view`);
+  * nothing, for a row's `timeout`, `rpm`, `tpm` and `model_info.adapt`/`since`/`head_since`/`room_start`: the callbacks read them from
+    config.yaml at call time (`live_timeout.py`: every one of the 166 changes moved an rpm/tpm share);
+  * nothing, for a row the proxy does not hold (153 of the 166): it goes in through `/model/new` (`apply_live`), unless the row
+    names its own `model_info.id` (1 of 166) or the proxy cannot be asked;
+  * a restart, for everything else: a setting outside those keys, the `.env`, a callback module or one it imports (3 of 166, all
+    installs). The journal line names the parts that changed (`digest_parts`), and every row that did not go in live says why.
+
+Rows go in live. A row the running proxy does not hold - a new lane member, a head that changed model, a renumbered
+`-fbN` link - is handed to the proxy's own model API (`/model/new`, stored in its database, served at once) when the
+proxy keeps models in its database (`STORE_MODEL_IN_DB`) and runs on the copy (`--publish`). Measured 2026-10-25 on the
+a live gateway over 24 h: 33 restarts asked by the planner, and every one of them was rows alone - nothing else in
+config.yaml, its `.env` or its callbacks had changed - while 34 of the 35 drains ran out at 150 s with requests in flight,
+so each restart cut live calls. Such a row is `free-llm-live-<row digest>` in the database while the running copy names
+it; the next start loads it from the file instead, and `--publish` empties the database of them first.
+"""
+import argparse
+import hashlib
+import io
+import json
+import os
+import re
+import subprocess
+import sys
+import time
+import urllib.error
+import urllib.request
+import yaml
+
+for _base in (os.path.dirname(os.path.abspath(__file__)), "/usr/local/lib/free-llm", "/etc/litellm"):
+    if os.path.isfile(os.path.join(_base, "gateway_store.py")):
+        sys.path.insert(0, _base)
+        break
+import gateway_store                                               # noqa: E402  (the one door to every JSON store: atomic write)
+import filestore as fs                                              # noqa: E402  (gateway_store has put it on the path: the one door every file is written through)
+import live_timeout                                                # noqa: E402  (whole_rates: one reading of a row's rpm/tpm, the proxy's and this tool's)
+# The consumer's notice hook (`lib/notify.py`): the gateway tells nobody by itself, it runs the hook FREE_LLM_NOTIFY names.
+for _lib in (os.environ.get("FREE_LLM_LIB"), os.path.join(os.path.dirname(os.path.abspath(__file__)), "lib"),
+             "/usr/local/lib/free-llm"):
+    if _lib and os.path.isfile(os.path.join(_lib, "notify.py")):
+        sys.path.append(_lib)
+        break
+import notify as hook                                              # noqa: E402
+import env                                                         # noqa: E402  (lib/env.py, beside notify.py: an empty setting is an unset one)
+
+CONFIG = "/etc/litellm/config.yaml"
+POLICY = "/etc/litellm/providers.yaml"      # read only for its `roles:` (which lanes rooms run on), never hashed
+ENV = "/etc/litellm/.env"
+STATE = "/var/lib/litellm-reload/state.json"
+LOCK = "/run/litellm-reload.lock"
+UNIT = "litellm-reload-pending.service"
+# Seconds between restarts: two requests inside one gap share a restart. 180 s was shorter than a restart plus the
+# planner's next run (measured 2026-10-17 on 104: 23 of 161 restarts in 7 days came <= 10 min after the one before).
+MIN_GAP = int(os.environ.get("RELOAD_COALESCE_SECONDS", "600"))
+READY_WAIT = 90        # the proxy opens its database before it listens; measured at 20-40 s
+PENDING_MAX = 900      # a coalesced restart that somehow never fired must not wait for ever
+
+
+# Which digest `state["hash"]` holds: 3 left the rows and the router keys the proxy re-applies by itself out of
+# the hash (`gateway_store.restart_view`) and records the rows in `state["rows"]`; 4 is the hash of `digest_parts`, which
+# `state["parts"]` keeps so a restart can say what changed. An older hash never matches, so installing v4 restarts the
+# proxy once - which installing live_timeout.py (a module the callbacks import) does anyway.
+DIGEST_VERSION = 4
+# A change to nothing but rows the running proxy can do without (see `lazy_rows`) waits for a restart that is needed
+# anyway. It goes in alone once it has been held LAZY_HOLD seconds AND the proxy has been quiet for LAZY_QUIET seconds,
+# or once it has been held LAZY_MAX seconds, whatever the traffic. Measured 2026-10-17 on 104 (7 days, 161 restarts):
+# 20 were a new/changed `-fbN` row alone, 31 a head of a lane no room runs on, 83 a head of a room lane.
+LAZY_HOLD = int(os.environ.get("RELOAD_LAZY_HOLD_SECONDS", "3600"))
+LAZY_QUIET = int(os.environ.get("RELOAD_LAZY_QUIET_SECONDS", "300"))
+LAZY_MAX = int(os.environ.get("RELOAD_LAZY_MAX_SECONDS", "7200"))
+# 1: a new head of a lane rooms run on may wait too (`head_may_wait`). Off: an independent review found nothing that
+# proves a held head is still good, and a room's calls are what a wrong head costs.
+LAZY_ROOM_HEADS = os.environ.get("RELOAD_LAZY_ROOM_HEADS", "0") not in ("0", "", "false", "no")
+# How long an urgent or --now caller waits for the reload that holds the lock before it gives up (the holder drains up to
+# DEFER_MAX seconds, then restarts and waits READY_WAIT for readiness).
+LOCK_WAIT = int(os.environ.get("RELOAD_LOCK_WAIT_SECONDS", "300"))
+# Rows the proxy lacks go in through its model API (see the module docstring); off, they wait for a restart as before.
+LIVE_APPLY = str(env.setting("RELOAD_LIVE_APPLY", "1")).strip().lower() not in ("0", "false", "no", "off")
+LIVE_PREFIX = "free-llm-live-"     # the database ids of those rows: nothing else on the proxy carries this prefix
+LIVE_ASKS, LIVE_ASK_GAP = 3, 5.0   # how often, and how far apart, a live apply asks the proxy what it serves before it gives up
+# When the proxy last started, written by `--publish` (whoever started it): a live row put in before it is one the file the proxy
+# started from carries (`sync_live`).
+STARTED = os.path.join(os.path.dirname(STATE), "started.json")
+# At most this many starts in any BUDGET_WINDOW before churn waits: rows that could not go in live. One over it waits, and the
+# recheck timer applies it once the oldest start leaves the window. Sized on 2026-10-25 (24 h), when the rpm/tpm drift still
+# restarted (every 6 h, at most 4 a day) and 6 left two for the starts nobody plans (memory-watch); the drift now goes in live
+# (`live_timeout.apply_rates`). Every start counts, whoever made it; a change outside the rows (an install), an urgent one (a dead
+# head), a forced one and a repair a room depends on never wait for it.
+DAILY_RESTARTS = int(env.setting("RELOAD_DAILY_RESTARTS", "6"))
+BUDGET_WINDOW = 24 * 3600
+# How often a restart that waits for a quiet moment asks. The gap between two calls of a room is short (p50 6 s, measured
+# 2026-09-22), so a 30 s poll found the proxy busy at every look: 34 of 35 waits ran out on 2026-10-25.
+DRAIN_POLL = float(env.setting("RELOAD_DRAIN_POLL_SECONDS", "2"))
+COOLDOWNS = gateway_store.legacy_env("FREE_LLM_COOLDOWN_SNAPSHOT", "/run/litellm/cooldowns.json")   # cooldown_bound.py's snapshot
+COOLDOWNS_MAX_AGE = 600
+FALLBACK_GROUP = re.compile(r"-fb\d+$")
+MODULE_REF = re.compile(r'"([A-Za-z_]\w*)\.[A-Za-z_]\w*"')
+IMPORT = re.compile(r"^\s*(?:from|import)\s+([A-Za-z_]\w*)", re.M)
+
+
+def _sha(value):
+    return hashlib.sha256(value if isinstance(value, bytes) else json.dumps(value, sort_keys=True, default=str).encode("utf-8")).hexdigest()
+
+
+def digest_parts(path=None):
+    """{part: hash} of what the running proxy is built from (see `digest`): `config <key>` for each top-level key of the
+    config outside the rows (`config router_settings.<key>` for each router setting, the live ones as "present"), `.env`, and
+    `module <name>` for each callback module and local module it imports. Comparing two of these names what a restart is for."""
+    parts, raw = {}, b"missing"
+    try:
+        raw = io.open(path or CONFIG, "rb").read()
+        cfg = yaml.safe_load(raw)
+    except Exception:                                             # noqa: BLE001 - then the bytes decide
+        cfg = None
+    if isinstance(cfg, dict):
+        for key, value in gateway_store.restart_view(cfg)[1].items():
+            if key == "router_settings" and isinstance(value, dict):
+                parts["config router_settings"] = _sha(sorted(value))
+                for name, setting in value.items():
+                    parts["config router_settings.%s" % name] = _sha(setting)
+            else:
+                parts["config %s" % key] = _sha(value)
+        named = json.dumps(cfg, sort_keys=True, default=str)
+    else:
+        parts["config (unparsed)"] = _sha(raw)
+        named = raw.decode("utf-8", "replace")
+    try:
+        parts[".env"] = _sha(io.open(ENV, "rb").read())
+    except OSError:
+        parts[".env"] = "missing"
+    todo = sorted(set(MODULE_REF.findall(named)))
+    seen = set()
+    while todo:
+        name = todo.pop(0)
+        path = os.path.join(os.path.dirname(CONFIG), name + ".py")
+        if name in seen or not os.path.isfile(path):
+            continue
+        seen.add(name)
+        source = io.open(path, "rb").read()
+        parts["module %s" % name] = _sha(source)
+        todo += sorted(set(IMPORT.findall(source.decode("utf-8", "replace"))) - seen)
+    return parts
+
+
+def changed_parts(state, parts=None):
+    """The names of the parts (`digest_parts`) that differ from what the proxy was started with, in words."""
+    held = state.get("parts")
+    if not isinstance(held, dict):
+        return "no record of the parts the proxy started with (its last start predates the record)"
+    parts = digest_parts() if parts is None else parts
+    names = sorted(k for k in set(held) | set(parts) if held.get(k) != parts.get(k))
+    return ("changed since the proxy started: %s%s" % (", ".join(names[:10]), " and %d more" % (len(names) - 10) if len(names) > 10 else "")
+            if names else "nothing outside the rows differs from the start's record")
+
+
+def digest(path=None):
+    """The hash of what the running proxy is built from - measured, not assumed - over `digest_parts`. `path`: the config to
+    hash (default config.yaml; the running copy, to record what a restart actually served).
+
+    Measured 2026-09-23 over the seven days to that date: 354 starts of `litellm.service`. The old hash
+    covered the bytes of `config.yaml` and `providers.yaml`, and that was wrong both ways:
+
+      * `providers.yaml` is the orchestrator's policy. The proxy never opens it - its only inputs are
+        `--config config.yaml`, `EnvironmentFile=/etc/litellm/.env` and the callback modules on
+        `PYTHONPATH=/etc/litellm`. Of the 185 `model-daily-cap` passes that rebuilt the config, 163 had
+        done nothing but rewrite a deny entry already in the policy, and 118 of those ended in a restart.
+      * `.env` and the callback modules are read by the proxy and were not hashed at all, so a changed
+        key or `lane_wait.py` needed `--force`.
+
+    So: `config.yaml` parsed (a comment, quoting or key order is not a change), `.env`, and every module
+    under /etc/litellm the config names as `module.attr`, with the local modules those import.
+
+    The `model_list` rows are not in `hard` (stable lanes): the running proxy deletes
+    a row config.yaml no longer has and re-applies `fallbacks`, `context_window_fallbacks` and
+    `model_group_alias` by itself every 30 s, so a dropped link, a removed row or a new chain order is live
+    without a restart (`gateway_store.restart_view`). A row the proxy does not hold - new, or changed in
+    anything but `timeout`/`rpm`/`tpm`/`model_info.adapt`/`.since`/`.head_since`/`.room_start` - is what `rows_not_held()` reports, and
+    `apply_live` hands it to the proxy. A row's `timeout`, `rpm`, `tpm` and `model_info.adapt` never need a restart: the
+    callbacks read them from config.yaml at call time (live_timeout.py). The rpm/tpm drift was a separate `soft` hash until
+    2026-10-26 that restarted the proxy after 6 h; every one of the 166 config changes in the 7 days to then moved it.
+    """
+    return _sha(digest_parts(path))
+
+
+def describe_rows(rows):
+    """Which rows (`name: model`) a restart is for, and whether each is new or changed: the journal line that says
+    what kind of change made it. Rows are told apart by their digest, and a group of several deployments is compared
+    against that group's rows in the running config, not against one of them."""
+    try:
+        now = [r for r in gateway_store.load_config(CONFIG).get("model_list") or [] if gateway_store._row_digest(r) in rows]
+        old = {}
+        for r in gateway_store.load_config(gateway_store.running_path(CONFIG)).get("model_list") or []:
+            old.setdefault(r.get("model_name"), []).append(r)
+    except Exception:                                              # noqa: BLE001 - a description is not worth a failure
+        return "%d row(s)" % len(rows)
+
+    def kind(row):
+        held = old.get(row.get("model_name"))
+        if not held:
+            return "new"
+        model = (row.get("litellm_params") or {}).get("model")
+        return "params changed" if any((h.get("litellm_params") or {}).get("model") == model for h in held) else "model changed"
+    return ", ".join("%s %s" % (row.get("model_name"), kind(row)) for row in now[:12])
+
+
+def config_rows(path):
+    """`gateway_store.restart_view` row digests of a config file; an unreadable file has none."""
+    try:
+        return gateway_store.restart_view(gateway_store.load_config(path))[0]
+    except Exception:                                             # noqa: BLE001
+        return set()
+
+
+def rows_not_held(state):
+    """Rows config.yaml has that the running proxy does not hold, so only a restart serves them.
+
+    The copy (`config.running.yaml`) holds exactly that, whoever restarted the proxy. The unit's ExecStartPre
+    writes it before every start, and between starts it only takes what the proxy applies by itself: a removed
+    row (the 30 s reconcile deletes it and never adds one back) and the live router keys. With no copy, the unit
+    reads config.yaml itself. A row removed and written back between two calls cannot be seen then, so any row
+    change from the last restart's record (`state["rows"]`) is a restart.
+    """
+    running = gateway_store.running_path(CONFIG)
+    rows = config_rows(CONFIG)
+    if not os.path.exists(running):
+        return sorted(rows ^ set(state["rows"])) if "rows" in state else []
+    return sorted(rows - config_rows(running))
+
+
+def caller():
+    """Who asked: the systemd unit (or login session) this process runs in, and its parents' names.
+
+    Written to the journal with every decision. Measured 2026-09-23: 43 of 354 restarts in a week could
+    not be attributed from the journal, because a caller that captures this tool's output (all of them but
+    the transient callback) leaves no line saying it asked - 34 of them turned out to be `model-guard`
+    moving its `lane` alias, found only by reading what else ran in the same second.
+    """
+    unit = ""
+    try:
+        for line in io.open("/proc/self/cgroup", encoding="utf-8"):
+            unit = line.strip().rsplit("/", 1)[-1] or unit
+    except OSError:
+        pass
+    names, pid = [], os.getppid()
+    for _ in range(4):
+        try:
+            names.append(io.open("/proc/%d/comm" % pid, encoding="utf-8").read().strip())
+            pid = int(io.open("/proc/%d/stat" % pid, encoding="utf-8").read().rsplit(")", 1)[1].split()[1])
+        except (OSError, ValueError, IndexError):
+            break
+        if pid <= 1:
+            break
+    return "%s via %s" % (unit or "?", ">".join(names) or "?")
+
+
+def running_as_pending():
+    """True when this process's own systemd unit is UNIT itself - the transient callback a deferred
+    reload scheduled, not a fresh external call that merely passed `--now`.
+
+    `schedule()` needs this so it never stops the unit it is running in - see its guard - and `main()`
+    needs it so the callback waits out the rest of the budget in place instead of asking `schedule()`
+    to reschedule it, which would fail now (or, before this fix, kill the callback outright: measured
+    2026-09-29 13:51:51-52, see the module docstring).
+    """
+    try:
+        for line in io.open("/proc/self/cgroup", encoding="utf-8"):
+            if line.strip().rsplit("/", 1)[-1] == UNIT:
+                return True
+    except OSError:
+        pass
+    return False
+
+
+def say(text, why=""):
+    """Print the decision for the caller, and put it in the journal with who asked."""
+    print(text)
+    try:
+        subprocess.run(["logger", "-t", "litellm-reload-why", "%s | caller=%s | why=%s"
+                        % (text[:300], caller(), (why or "-")[:200])], check=False, timeout=10)
+    except Exception:                                             # noqa: BLE001 - the decision stands anyway
+        pass
+
+
+def load():
+    return gateway_store.read_json(STATE, {})
+
+
+def save(state):
+    gateway_store.write_json(STATE, state)
+
+
+def hold():
+    """Serialise the callers. Returns the handle, or None if somebody else is in the door right now."""
+    return fs.try_lock(LOCK)
+
+
+def acquire(args, wait=None):
+    """The lock, or None. A caller that says --urgent, --now or --force asserts its restart is wanted, so it waits (up to
+    LOCK_WAIT) for the reload that holds the lock instead of leaving with "picked up by it"."""
+    lock = hold()
+    if lock is not None or not (args.urgent or args.now or args.force):
+        return lock
+    deadline = time.time() + (LOCK_WAIT if wait is None else wait)
+    while lock is None and time.time() < deadline:
+        time.sleep(2)
+        lock = hold()
+    return lock
+
+
+def ready(seconds):
+    """Wait for the proxy to answer its own readiness endpoint. True if it did."""
+    deadline = time.time() + seconds
+    while time.time() < deadline:
+        try:
+            with urllib.request.urlopen("http://127.0.0.1:4000/health/readiness", timeout=5) as answer:
+                if answer.status == 200:
+                    return True
+        except Exception:                                         # noqa: BLE001 - not up yet
+            pass
+        time.sleep(3)
+    return False
+
+
+def notify(text):
+    hook.notify(text, "litellm-reload")
+
+
+def schedule(seconds, reasons, force=False, urgent=False):
+    """Ask systemd to call us back once the gap has passed. Returns True if a callback is now pending.
+
+    `force` is carried: without it the callback hashes the files, finds them unchanged and returns - which
+    is how a forced restart disappeared 184 seconds after it was asked for. `urgent` is carried for the same reason: a
+    deferred dead-head restart must not meet the daily budget as if it were routine churn.
+
+    Refuses outright when called from inside UNIT itself (`running_as_pending()`): measured 2026-09-29
+    13:51:51-52, a deferred `--now --force` reload's own re-defer called this with `force=True`, which
+    skips the "already scheduled" check below and goes straight to `systemctl stop timer UNIT` -
+    stopping the very unit the caller was running in and killing the process mid-decision. Nothing was
+    logged, because the kill landed before `say()` could run: the journal showed the pending service
+    started and, one second later, "Stopping .../Stopped ..." with no restart of `litellm` in between.
+    `main()` handles the wait itself when this returns False - see the loop keyed on the same check.
+    """
+    if running_as_pending():
+        return False
+    timer = UNIT.replace(".service", ".timer")
+    # The timer is what waits; the service is inactive until it fires, so asking the service whether
+    # anything is scheduled always answered "no".
+    if not force and not urgent:
+        for unit in (timer, UNIT):
+            if subprocess.run(["systemctl", "is-active", "--quiet", unit], check=False).returncode == 0:
+                return True                                       # already scheduled by an earlier caller
+    # A forced call asserts something the files do not say, so it may not be carried by a callback that
+    # was created without `--force`: that callback re-hashes, finds nothing changed, and returns.
+    # A spent transient unit keeps its name (`loaded inactive dead`), and the next systemd-run then fails
+    # with "unit already exists" - which is how coalescing stopped working after its first use.
+    subprocess.run(["systemctl", "reset-failed", timer, UNIT], capture_output=True, check=False)
+    subprocess.run(["systemctl", "stop", timer, UNIT], capture_output=True, check=False)
+    made = subprocess.run(
+        ["systemd-run", "--quiet", "--unit", UNIT, "--on-active=%ds" % max(5, int(seconds)),
+         "/usr/local/bin/litellm-reload", "--now"] + (["--force"] if force else []) + (["--urgent"] if urgent else [])
+        + ["--why", "; ".join(reasons)[:200] or "coalesced"],
+        capture_output=True, text=True, check=False)
+    return made.returncode == 0
+
+
+
+# How long to wait before asking again while requests are in flight. Measured 2026-09-22 across 4076
+# keyed room turns over seven days: p50 6.0s, p90 26.4s, p99 141.6s. Asking once every ten minutes, as
+# this did, cannot notice a gap in traffic whose median length is six seconds.
+DEFER_SECONDS = int(os.environ.get("RELOAD_DEFER_SECONDS", "30"))
+# The bound on that patience: >= the p99 turn above, and its own number rather than the unit's
+# TimeoutStopSec (see `defer_max_seconds()`). An hour was far too much: the longest call in the week was 587s.
+DEFER_MAX = int(os.environ.get("RELOAD_DEFER_MAX_SECONDS", "150"))
+
+
+
+# The lanes a room can be dispatched onto. A config that names one and a router that does not serve it is
+# the state this whole check exists to catch.
+LANES = tuple(w for w in os.environ.get(
+    "RELOAD_LANES", "code:review:reasoning:plan:fast:bulk").split(":") if w)
+
+
+def lanes_missing_from_router():
+    """Lanes the config file names but the *running* proxy does not serve. Empty when all is well.
+
+    Measured 2026-09-21: `model-repair` wrote a config that restored `review` at 19:34, and the running
+    router went on answering `ProxyModelNotFoundError: model=review` until the restart an hour later -
+    writing the rows back into the file does not put them back into the router. So "is the proxy currently
+    broken" cannot be read off the file; it has to be asked of the proxy.
+
+    Unknown counts as *not* missing: if the proxy cannot be reached or the file cannot be read, this must
+    not be the thing that forces a restart - `ready()` and the ordinary path already handle a proxy that
+    is down.
+    """
+    try:
+        with io.open(CONFIG, encoding="utf-8") as fh:
+            named = {str(row.get("model_name") or "")
+                     for row in ((yaml.safe_load(fh) or {}).get("model_list") or [])}
+    except Exception:                                              # noqa: BLE001
+        return []
+    wanted = [lane for lane in LANES if lane in named]
+    if not wanted:
+        return []
+    # `/v1/models` is authenticated. Asking it without a key returns 401, the `except` below turns that
+    # into "nothing is missing", and the bypass this whole function exists for can never fire - which is
+    # exactly what happened on 2026-09-22: seven queued restarts, every lane absent from the router, and
+    # `a room is working - deferring` on every call while no room could possibly be working.
+    try:
+        request = urllib.request.Request("http://127.0.0.1:4000/v1/models")
+        token = env.master_key(CONFIG, ENV)
+        if token:
+            request.add_header("Authorization", "Bearer " + token)
+        with urllib.request.urlopen(request, timeout=10) as answer:
+            served = {str(m.get("id") or "") for m in (json.load(answer).get("data") or [])}
+    except Exception:                                              # noqa: BLE001
+        return []
+    if not served:
+        return []
+    return [lane for lane in wanted if lane not in served]
+
+
+def names_in_file():
+    """Every name the config file says the proxy answers to: `model_name`s and `model_group_alias` keys."""
+    names = gateway_store.served_names(gateway_store.load_config(CONFIG))
+    names.discard("")
+    return names
+
+
+def names_served():
+    """What the running proxy lists on `/v1/models`, or None when it cannot be asked (unknown is not drift)."""
+    try:
+        request = urllib.request.Request("http://127.0.0.1:4000/v1/models")
+        token = env.master_key(CONFIG, ENV)
+        if token:
+            request.add_header("Authorization", "Bearer " + token)
+        with urllib.request.urlopen(request, timeout=10) as answer:
+            served = {str(m.get("id") or "") for m in (json.load(answer).get("data") or [])}
+    except Exception:                                              # noqa: BLE001
+        return None
+    return served or None
+
+
+def unserved_names(state=None):
+    """Names the file has and the running proxy does not serve, less what a restart already failed to fix.
+
+    "Unchanged" used to mean "the file hashes as it did when this tool last restarted", which says nothing about
+    what the proxy serves now: measured 2026-10-08, the proxy served 6 of 9 lanes, the file had all 9, the hash
+    matched, and the reload answered "unchanged - no restart" for twelve hours. So the proxy is asked.
+    `state["unserved"]` is the set that was still missing right after the last restart (a name the proxy never
+    lists); it is not drift, so a name in it never forces another restart.
+    """
+    try:
+        wanted = names_in_file()
+    except Exception:                                              # noqa: BLE001
+        return []
+    served = names_served()
+    if served is None:
+        return []
+    known = set((state or {}).get("unserved") or [])
+    return sorted(wanted - served - known)
+
+
+def api(method, path, body=None, timeout=30):
+    """`(status, answer)` of one call to the proxy's management API with its master key: the parsed JSON on 2xx, the error text
+    otherwise; status 0 when the proxy could not be asked at all."""
+    data = None if body is None else json.dumps(body, default=str).encode("utf-8")
+    request = urllib.request.Request("http://127.0.0.1:4000" + path, data=data, method=method)
+    request.add_header("Content-Type", "application/json")
+    token = env.master_key(CONFIG, ENV)
+    if token:
+        request.add_header("Authorization", "Bearer " + token)
+    try:
+        with urllib.request.urlopen(request, timeout=timeout) as answer:
+            raw = answer.read()
+            return answer.status, (json.loads(raw) if raw else None)
+    except urllib.error.HTTPError as error:
+        try:
+            detail = error.read().decode("utf-8", "replace")
+        except Exception:                                          # noqa: BLE001
+            detail = ""
+        return error.code, detail[:300]
+    except Exception as error:                                     # noqa: BLE001 - not up, refused, timed out
+        return 0, str(error)[:300]
+
+
+def live_id(digest):
+    """The database id of a row this tool put into the running proxy: its digest (`gateway_store._row_digest`), so asking twice
+    for the same row is the same row."""
+    return LIVE_PREFIX + digest
+
+
+def live_params():
+    """{LIVE_PREFIX id: its litellm_params} as the running proxy reports them (`/model/info`), or None when it cannot be asked."""
+    status, body = api("GET", "/model/info")
+    if status != 200 or not isinstance(body, dict):
+        return None
+    out = {}
+    for item in body.get("data") or []:
+        model_id = str(((item or {}).get("model_info") or {}).get("id") or "") if isinstance(item, dict) else ""
+        if model_id.startswith(LIVE_PREFIX):
+            out[model_id] = item.get("litellm_params") if isinstance(item.get("litellm_params"), dict) else {}
+    return out
+
+
+def live_served():
+    """The LIVE_PREFIX ids the running proxy serves now (`/model/info`), or None when it cannot be asked."""
+    held = live_params()
+    return None if held is None else set(held)
+
+
+def sync_live_rates(state, why=""):
+    """Bring the rpm/tpm of the rows this tool put into the proxy's database (`/model/new`) to what config.yaml gives the same row.
+    Returns the number of rows updated.
+
+    The callbacks put a file row's numbers on the router in place (`live_timeout.apply_rates`), but not on a database row: the proxy's
+    30 s reconcile (`Router.upsert_deployment`) compares it with the stored row and would add it back with the stored numbers. Until
+    2026-10-26 such a row took the new numbers at the restart the rpm/tpm drift forced every 6 h; with that gone, a by-name group going in
+    live with a low rpm (2 or 15 a minute) would keep a stale one until an unrelated restart - over-sending, or refused by the router's
+    own pre-call rpm check. So the stored row is updated through the proxy's model API (`PATCH /model/{id}/update`, which reloads it);
+    a number the row no longer carries cannot be patched away, so that row goes out and in again under the same id. The id is the row's
+    digest, which leaves rpm/tpm out, so it is the same row either way."""
+    if not state.get("live") or state.get("digest_version") not in (None, DIGEST_VERSION):
+        return 0
+    held = live_params()
+    if not held:
+        return 0
+    try:
+        rows = {gateway_store._row_digest(row): row for row in gateway_store.load_config(CONFIG).get("model_list") or [] if isinstance(row, dict)}
+    except Exception:                                              # noqa: BLE001 - nothing to compare with
+        return 0
+    moved, failed = [], []
+    for model_id, params in sorted(held.items()):
+        row = rows.get(model_id[len(LIVE_PREFIX):])
+        if row is None:
+            continue                            # the file no longer has it: `sync_live` takes it out
+        want, have = live_timeout.whole_rates(row.get("litellm_params")), live_timeout.whole_rates(params)
+        if want == have:
+            continue
+        if set(have) - set(want):
+            left = drop_live([model_id])
+            ok = not left and not add_live({model_id[len(LIVE_PREFIX):]: row})[1]
+        else:
+            status, _answer = api("PATCH", "/model/%s/update" % model_id, {"litellm_params": want})
+            ok = status == 200
+        (moved if ok else failed).append("%s %s" % (row.get("model_name"), "->".join(
+            ["/".join("%s %s" % (k, have.get(k, "-")) for k in live_timeout.RATE_PARAMS),
+             "/".join("%s %s" % (k, want.get(k, "-")) for k in live_timeout.RATE_PARAMS)])))
+    if moved or failed:
+        say("live rows' rpm/tpm brought to config.yaml through the proxy's model API - no restart: %s%s"
+            % (", ".join(moved[:8]) or "none", "; could not update %s" % ", ".join(failed[:6]) if failed else ""), why)
+    return len(moved)
+
+
+def live_body(row, digest):
+    """The `/model/new` request for one config row: the row as written, its id the live one."""
+    info = dict(row.get("model_info") or {}) if isinstance(row.get("model_info"), dict) else {}
+    info["id"] = live_id(digest)
+    return {"model_name": row.get("model_name"), "litellm_params": dict(row.get("litellm_params") or {}), "model_info": info}
+
+
+def add_live(rows):
+    """Hand `rows` ({digest: row}) to the running proxy through `/model/new`. Returns `(ids added, error or "")`; it stops at the
+    first refusal, so the caller can take back what went in."""
+    added = []
+    for digest, row in sorted(rows.items()):
+        status, answer = api("POST", "/model/new", live_body(row, digest))
+        if status != 200:
+            return added, "/model/new %s: HTTP %s %s" % (row.get("model_name"), status, str(answer)[:160])
+        added.append(live_id(digest))
+    return added, ""
+
+
+def drop_live(ids):
+    """Take LIVE_PREFIX rows out of the running proxy and its database (`/model/delete`). Returns the ids still there.
+
+    Only this tool's ids: `/model/delete` also takes the deployment out of the router, and a row the proxy loaded from its file
+    would then be gone until the next restart (its reconcile never adds a file row back)."""
+    left = []
+    for model_id in sorted(ids):
+        if not str(model_id).startswith(LIVE_PREFIX):
+            continue
+        status, answer = api("POST", "/model/delete", {"id": model_id})
+        if status != 200 and not (status == 400 and "not found" in str(answer).lower()):
+            left.append(model_id)
+    return left
+
+
+def record_started():
+    """`--publish`: stamp the start, and empty the proxy's database of live rows - every row the running copy names is now in the
+    file the proxy reads, so a live copy of it would only be a second deployment of the same row.
+
+    The database rows are deleted while the proxy is stopped (it reads them as it starts). When that fails (no database yet at boot),
+    the first `sync_live` after the start takes them out through the API instead; until then the rows are served twice, which is the
+    same route weighed double, not a wrong one.
+
+    The stamp carries what the proxy starts with (`digest_parts` of the file it reads, the `.env` and the modules, taken here, before
+    the start): every start passes through here, whoever made it - `Restart=always`, memory-watch, an install, a hand restart - so this,
+    not the record this tool keeps of its own restarts, says what the running proxy serves outside the rows (`start_record`)."""
+    try:
+        running = gateway_store.running_path(CONFIG)
+        parts = digest_parts(running if os.path.exists(running) else CONFIG)
+        gateway_store.write_json(STARTED, {"at": time.time(), "parts": parts, "hash": _sha(parts)})
+    except Exception as error:                                     # noqa: BLE001 - never block a start
+        print("litellm-reload: could not record the rows the proxy starts with (%s)" % str(error)[:120], file=sys.stderr)
+    if not (load().get("live") or []):
+        return
+    sql = "DELETE FROM \"LiteLLM_ProxyModelTable\" WHERE model_id LIKE '%s%%'" % LIVE_PREFIX
+    try:
+        subprocess.run(["su", "-", "postgres", "-c", "psql -d litellm -q -c \"%s\"" % sql.replace('"', '\\"')],
+                       capture_output=True, text=True, timeout=15)
+    except Exception:                                             # noqa: BLE001 - sync_live takes them out after the start
+        pass
+
+
+def start_record(state, since=None):
+    """Point `state["hash"]`/`state["parts"]` at what the proxy last started with, as `--publish` recorded it (`record_started`); the
+    state is left as it is when there is no such record, or (`since`) the record is older than that epoch. Returns True when it took one.
+
+    A restart this tool did not make (Restart=always, memory-watch, an install, a hand restart) loaded config.yaml as it was then. Review
+    of 2026-10-26: with only this tool's own record, a write that put the settings of before such a start back passed as unchanged, and
+    its rows went in live while the proxy kept serving what it had loaded. The record also reads the modules and the `.env` at the start,
+    not up to READY_WAIT seconds after it."""
+    data = gateway_store.read_json(STARTED, {})
+    if not isinstance(data, dict) or not isinstance(data.get("parts"), dict) or not data.get("hash"):
+        return False
+    try:
+        if since is not None and float(data.get("at") or 0) < since:
+            return False
+    except (TypeError, ValueError):
+        return False
+    state["hash"], state["parts"] = data["hash"], data["parts"]
+    return True
+
+
+def started_at():
+    """When the proxy last started (`--publish` stamps it), or None when not recorded."""
+    data = gateway_store.read_json(STARTED, {})
+    try:
+        return float(data.get("at")) if isinstance(data, dict) and data.get("at") else None
+    except (TypeError, ValueError):
+        return None
+
+
+def sync_live(state, why=""):
+    """Take out of the proxy the live rows it no longer needs. `state["live"]` is {id: when it was put in}; does nothing while empty.
+
+    Not needed: a row the running copy no longer names (a later write dropped it - the proxy's own reconcile keeps a database row
+    whatever its file says), and one put in before the proxy's last start (the file it started from carries it). Not "a row the
+    proxy loaded from its file at the start": a head that changes and changes back is such a row, the reconcile took its file
+    deployment out when the head first changed, and the live copy is then all that serves it."""
+    live = state.get("live")
+    if not live or state.get("digest_version") not in (None, DIGEST_VERSION):
+        return          # a record of an older digest: its live ids may not be the row digests of this version - the next start settles it
+    live = live if isinstance(live, dict) else {model_id: 0 for model_id in live}
+    since = started_at()
+    served = live_served()
+    if since is None or served is None:
+        return
+    named = {live_id(digest) for digest in config_rows(gateway_store.running_path(CONFIG))}
+    stale = {model_id for model_id in served if float(live.get(model_id) or 0) < since or model_id not in named}
+    left = set(drop_live(stale))
+    state["live"] = {model_id: added for model_id, added in live.items()
+                     if (model_id in served and model_id not in stale) or model_id in left}
+    if stale:
+        say("took %d live row(s) back out of the proxy - the running config no longer names them, or the proxy's file carries "
+            "them since its start%s" % (len(stale) - len(left), " (%d could not be deleted)" % len(left) if left else ""), why)
+
+
+def recent_starts(now=None):
+    """Start times of the proxy inside BUDGET_WINDOW, whoever started it: `gateway_store.note_restart` (run by `--publish`, the
+    unit's ExecStartPre) keeps the last ones, so a crash, an install or memory-watch counts as much as a plan does."""
+    now = time.time() if now is None else now
+    try:
+        at = (gateway_store.read_json("gateway-restarts", {}) or {}).get("at") or []
+    except Exception:                                              # noqa: BLE001 - unknown: no budget is spent
+        return []
+    return [float(t) for t in at if isinstance(t, (int, float)) and 0 <= now - float(t) < BUDGET_WINDOW]
+
+
+def publish_text(text):
+    """Write `text` (the config this tool just made the proxy serve) as the running copy, under the copy's own lock - not
+    config.yaml as it is by now: a write that landed meanwhile is not held, and the next call must still see it as not held."""
+    running = gateway_store.running_path(CONFIG)
+    with gateway_store._publish_lock(running):
+        gateway_store._fs.atomic_write(running, text)
+
+
+def apply_live(state, why=""):
+    """Serve the rows config.yaml has and the running copy lacks without a restart: `/model/new` each, check the proxy lists every
+    one, then make config.yaml (as read here) the running copy, so the proxy's 30 s reconcile drops what the new config left out.
+    True when done. Anything less - the API refuses, a row does not show up, the proxy cannot be asked - takes back what went in
+    and returns False: the caller goes on as before (lazy hold, coalesced restart). Every such answer but "nothing to apply" says
+    why in the journal: measured 2026-10-25/26 on a live gateway, 3 of the 4 restarts the planner still caused after rows went
+    in live were rows alone that this declined without a word."""
+    def declined(reason):
+        if state.get("declined") != reason:     # once per reason: a held change is looked at again every 5 min (`--recheck`)
+            say("rows not applied live - %s" % reason, why)
+        state["declined"] = reason
+        return False
+
+    running = gateway_store.running_path(CONFIG)
+    if not LIVE_APPLY:
+        return False            # the operator's choice (RELOAD_LIVE_APPLY=0): nothing to explain each time
+    if not os.path.exists(running):
+        return declined("the proxy reads config.yaml itself (no %s): a database row could outlive its restart" % running)
+    if started_at() is None:
+        return declined("no record of when the proxy started (%s): a database row could outlive its restart" % STARTED)
+    text = gateway_store._fs.read_text(CONFIG, default=None)
+    try:
+        cfg = yaml.safe_load(text) if text else None
+    except Exception:                                              # noqa: BLE001
+        cfg = None
+    if not isinstance(cfg, dict):
+        return declined("config.yaml does not parse")
+    # Outside the rows, config.yaml must be what the proxy STARTED with (`state["parts"]`), not what the running copy says now: between
+    # starts the copy takes removals only (`gateway_store.publish`), and pruning a removed `-fbN` out of a key the proxy never re-reads
+    # (`content_policy_fallbacks`) made the copy differ from a config the proxy serves unchanged. Measured 2026-10-25 08:40 and 09:07 on
+    # a live gateway: `plan-fb2` changed model, the copy's `content_policy_fallbacks` lost it, and two restarts followed for 6
+    # rows that could have gone in live. With no record of the start (a proxy started before the record), the copy is all there is.
+    mine = digest_parts()
+    theirs = state.get("parts") if isinstance(state.get("parts"), dict) else digest_parts(running)
+    outside = sorted(k for k in set(mine) | set(theirs) if mine.get(k) != theirs.get(k))
+    if outside:
+        return declined("config.yaml differs from what the proxy %s outside the rows (%s): that is a restart's"
+                        % ("started with" if isinstance(state.get("parts"), dict) else "runs on", ", ".join(outside)[:200]))
+    held = config_rows(running)
+    rows = {}
+    for row in cfg.get("model_list") or []:
+        if isinstance(row, dict) and gateway_store._row_digest(row) not in held:
+            rows[gateway_store._row_digest(row)] = row
+    if not rows:
+        return False
+    named = sorted({str(row.get("model_name")) for row in rows.values() if isinstance(row.get("model_info"), dict) and row["model_info"].get("id")})
+    if named:
+        # A row that names its own id keeps that id in the router whatever its params: the old deployment would go on serving
+        # beside the live copy until a restart, so such a change is a restart's.
+        return declined("%s name their own model_info.id: the proxy would serve the old deployment beside the new one" % ", ".join(named[:6]))
+    served = None
+    for attempt in range(LIVE_ASKS):                # a busy proxy answers its model list late now and then: ask again before a restart
+        served = live_served()
+        if served is not None:
+            break
+        if attempt + 1 < LIVE_ASKS:
+            time.sleep(LIVE_ASK_GAP)
+    if served is None:
+        return declined("the proxy did not answer /model/info %d times in a row" % LIVE_ASKS)
+    described = describe_rows(set(rows))
+    added, error = add_live({digest: row for digest, row in rows.items() if live_id(digest) not in served})
+    if not error:
+        now = live_served() or set()
+        missing = sorted(str(rows[d].get("model_name")) for d in rows if live_id(d) not in now)
+        if missing:
+            error = "the proxy took them but does not list %s" % ", ".join(missing[:6])
+    live = dict(state.get("live") or {}) if isinstance(state.get("live"), dict) else {}
+    if error:
+        left = drop_live(added)
+        live.update({model_id: time.time() for model_id in left})     # not named by the running copy: the next sync retries
+        state["live"] = live
+        say("could not apply %d row(s) live (%s) - %s; going on as before" % (
+            len(rows), error, "taken back" if not left else "%d left in the proxy's database" % len(left)), why)
+        return False
+    publish_text(text)
+    state.pop("declined", None)
+    live.update({live_id(d): time.time() for d in rows})              # those already served too: needed now, whenever they went in
+    state["live"] = live
+    say("applied %d row(s) live through the proxy's model API - no restart: %s" % (len(rows), described), why)
+    sync_live(state, why)
+    sync_live_rates(state, why)
+    if gateway_store._fs.read_text(CONFIG, default=None) != text and schedule(5, [why or "model-plan", "a write landed during a live apply"]):
+        say("config.yaml changed while its rows went in - looking again in 5 s", why)
+    return True
+
+
+# Same window and same idea `model-repair`'s `live_traffic()` already uses to call a lane "live": "a lane
+# carrying a room's steps is answering by definition, so it is not asked."
+LANE_LIVE_MINUTES = 40
+LANE_LIVE_CALLS = 1     # this only gates a bypass of the drain, not a pin - one real call already proves
+                        # a room depends on the lane, unlike model-repair's higher bar for substituting one
+
+
+def lane_needed(lane):
+    """Whether a room actually depends on `lane` right now: a real, successful call on it in the last
+    `LANE_LIVE_MINUTES` minutes - the same evidence and window `model-repair`'s `live_traffic()` already
+    uses to call a lane "live".
+
+    Measured 2026-09-28: this restarted through a 5-request drain ("not deferring: the running proxy
+    serves no plan - restarting now to apply the repair") because the config named `plan` and the router
+    did not serve it - but nothing has ever dispatched a room onto `plan`, so nothing needed that repair
+    to land *now*. Bypassing the drain is only correct for a lane the in-flight work actually needs;
+    unknown counts as *not* needed, the same direction `lanes_missing_from_router()` already takes - this
+    must not be the thing that lets a restart cut work that has nothing to do with the lane being fixed.
+    """
+    sql = ("SELECT count(*) FROM \"LiteLLM_SpendLogs\" "
+           "WHERE coalesce(nullif(model_group,''), model) = '%s' AND status = 'success' "
+           "AND \"startTime\" > (now() AT TIME ZONE 'UTC') - interval '%d minutes'"
+           % (str(lane).replace("'", ""), LANE_LIVE_MINUTES))
+    try:
+        result = subprocess.run(
+            ["su", "-", "postgres", "-c",
+             "psql -d litellm -P pager=off -A -F'|' -t -c \"%s\"" % sql.replace('"', '\\"')],
+            capture_output=True, text=True, timeout=30)
+        for line in reversed((result.stdout or "").splitlines()):
+            line = line.strip()
+            if line.isdigit():
+                return int(line) >= LANE_LIVE_CALLS
+    except Exception:                                             # noqa: BLE001 - then it is not confirmed needed
+        pass
+    return False
+
+
+def defer_max_seconds():
+    """How long a restart waits for in-flight requests to finish before it cuts them.
+
+    This is the patience of THIS tool, not the unit's `TimeoutStopSec`. It used to read that
+    (`drain_seconds()`), right while the stop carried the drain. On 2026-10-01 the drain moved here and
+    TimeoutStopSec went to 20, and the coupling shrank the wait to 20s. Measured 2026-10-10 over seven days:
+    256 stops of the proxy, 171 `State 'stop-sigterm' timed out. Killing.`, and 197 journal lines "the
+    restart has waited Ns - as long as the 20s drain ... Applying it" (149 of them model-plan) with
+    requests still in flight. Room turns run p99 141.6s (4076 turns, 2026-09-22), so a 20s wait cut work a
+    150s one lets finish. TimeoutStopSec stays the cut for whatever outlives this wait.
+    """
+    return DEFER_MAX
+
+
+def requests_in_flight():
+    """How many requests the proxy says are executing *right now*, or -1 when it cannot be asked.
+
+    `/health/backlog` reports LiteLLM's own `InFlightRequestsMiddleware` counter - incremented when a
+    request enters the ASGI app, decremented in a `finally` when it leaves. That is precisely the work a
+    restart cuts.
+
+    It replaces a count of `LiteLLM_SpendLogs` rows, which could not answer the question being asked of
+    it. A spend-log row is written when a call *completes*, so that count reported calls that were
+    already safely over and was blind to the one still streaming: busy for ten minutes after the last
+    room went quiet, and silent about a call that started nine minutes ago and is still running.
+    Measured 2026-09-22 over a 300s window, this gateway reported 5-10 requests in flight continuously,
+    more than it had open connections - a request whose client has gone still runs until the provider
+    answers.
+
+    Our own request goes through the same middleware and counts itself, so it is subtracted. -1 is
+    treated as not busy by the caller, for the reason the old function gave and which still holds: a
+    configuration that can never be applied because one query failed is worse than a restart that
+    interrupts nothing.
+    """
+    try:
+        request = urllib.request.Request("http://127.0.0.1:4000/health/backlog")
+        token = env.master_key(CONFIG, ENV)
+        if token:
+            request.add_header("Authorization", "Bearer " + token)
+        with urllib.request.urlopen(request, timeout=10) as answer:
+            return max(0, int(json.load(answer).get("in_flight_requests") or 0) - 1)
+    except Exception:                                             # noqa: BLE001
+        return -1
+
+
+def room_lane(group, pol=None):
+    """True when a call on `group` is a room-sized agent conversation (`lane_roles`: `steps`, under the policy's own
+    `roles:` when `pol` is given). Unknown counts as a room lane: the cautious answer is the one that keeps restarting."""
+    try:
+        import lane_roles
+        return bool(lane_roles.role_of(group, pol).get("steps"))
+    except Exception:                                              # noqa: BLE001
+        return True
+
+
+def cooling_models(group):
+    """The models of `group` the running router has in cooldown right now, or None when that cannot be known (no
+    snapshot, or one older than COOLDOWNS_MAX_AGE: the proxy writes it every few seconds while it runs)."""
+    try:
+        with io.open(COOLDOWNS, encoding="utf-8") as fh:
+            body = json.load(fh)
+        if time.time() - float(body.get("written") or 0) > COOLDOWNS_MAX_AGE:
+            return None
+        return {str(c.get("model") or "") for c in body.get("cooldowns") or []
+                if str(c.get("model_name") or "") == group and float(c.get("remaining") or 0) > 0}
+    except Exception:                                              # noqa: BLE001
+        return None
+
+
+def lazy_rows(not_held):
+    """Split the rows the proxy does not hold into `(lazy, urgent)` lists of `model_name`s.
+
+    What may wait for a restart that is needed anyway (the proxy keeps serving what it holds; `gateway_store.publish`
+    keeps the old head of a group and prunes every chain link to a row it lacks):
+      * a `-fbN` row: the tail of a lane's chain, new or changed;
+      * the head of a lane no room runs on (`room_lane`);
+      * the head of a lane rooms run on, only with RELOAD_LAZY_ROOM_HEADS=1 (off by default) and only while
+        `head_may_wait`: the held head is still in the lane's new chain, not cooling down, not spent or held.
+    Never lazy: a group the running proxy does not serve at all (a new lane or head), and a room lane's head whose state
+    cannot be known."""
+    try:
+        wanted_cfg = gateway_store.load_config(CONFIG)
+        wanted = [r for r in wanted_cfg.get("model_list") or [] if gateway_store._row_digest(r) in not_held]
+        running = gateway_store.load_config(gateway_store.running_path(CONFIG)).get("model_list") or []
+    except Exception:                                              # noqa: BLE001
+        return [], ["?"]
+    held = {}
+    for row in running:
+        held.setdefault(str(row.get("model_name")), []).append(row)
+    try:
+        policy = yaml.safe_load(io.open(POLICY, encoding="utf-8").read())
+    except Exception:                                              # noqa: BLE001 - the shipped roles then decide
+        policy = None
+    lazy, urgent = [], []
+    for group in sorted({str(r.get("model_name")) for r in wanted}):
+        if FALLBACK_GROUP.search(group):
+            lazy.append(group)
+        elif group not in held:
+            urgent.append(group)
+        elif not room_lane(group, policy if isinstance(policy, dict) else None):
+            lazy.append(group)
+        elif not LAZY_ROOM_HEADS:
+            urgent.append(group)
+        else:
+            (lazy if head_may_wait(group, held[group], wanted_cfg) else urgent).append(group)
+    return lazy, urgent
+
+
+def head_may_wait(group, old_rows, cfg):
+    """A room lane's head may wait only when nothing says the head the proxy holds is in trouble: it is still in the lane's
+    new chain (a pure reorder, not a removal), none of its models is in the router's cooldown, and none is spent or held by
+    the quota gate. Anything unknown says it is in trouble."""
+    models = {str((r.get("litellm_params") or {}).get("model") or "") for r in old_rows}
+    try:
+        chain, mirrors = gateway_store.lane_chain(cfg, group)
+        kept = {str((r.get("litellm_params") or {}).get("model") or "") for r in chain + mirrors}
+    except Exception:                                              # noqa: BLE001
+        return False
+    cooling = cooling_models(group)
+    if cooling is None or not models or not models <= kept or models & cooling:
+        return False
+    return not quota_trouble(old_rows)
+
+
+def quota_trouble(rows):
+    """True when the quota gate holds any of `rows` (a provider spent until its reset, or a 429 hold) - or cannot say."""
+    try:
+        import quota_gate
+        try:
+            holds = (json.load(io.open(quota_gate.HOLDS_FILE, encoding="utf-8")) or {}).get("holds") or []
+        except (OSError, ValueError):
+            holds = []
+        links = quota_gate.deployment_links(rows, now=time.time(), holds=holds, spent=quota_gate.spent_now(time.time()))
+        return any(link.get("kind") for group in links.values() for link in group)
+    except Exception:                                              # noqa: BLE001
+        return True
+
+
+def quiet_for(seconds):
+    """True when no request is in flight and the last call finished more than `seconds` ago. Unknown is not quiet."""
+    if requests_in_flight() != 0:
+        return False
+    sql = ("SELECT coalesce(extract(epoch from ((now() AT TIME ZONE 'UTC') - max(\"endTime\"))), 1e9) "
+           "FROM \"LiteLLM_SpendLogs\"")
+    try:
+        result = subprocess.run(
+            ["su", "-", "postgres", "-c", "psql -d litellm -P pager=off -A -t -c \"%s\"" % sql.replace('"', '\\"')],
+            capture_output=True, text=True, timeout=30)
+        for line in reversed((result.stdout or "").splitlines()):
+            try:
+                return float(line.strip()) >= seconds
+            except ValueError:
+                continue
+    except Exception:                                             # noqa: BLE001
+        pass
+    return False
+
+
+def publish_registry():
+    """Keep the merged registry the panel reads (`providers-registry.merged.json`) in step with the registry and the host's overlay: a reload is
+    when an overlay change takes effect. It never blocks a reload."""
+    try:
+        import provider_map
+        if provider_map.is_live_registry():                       # this gateway's own registry, not a checkout's
+            provider_map.publish()
+    except Exception as error:                                  # noqa: BLE001 - a stale copy is the panel's "not carried", never a failed reload
+        print("litellm-reload: the merged registry was not published (%s)" % str(error)[:120], file=sys.stderr)
+
+
+def main():
+    args = _parse_args()
+
+    if args.publish:
+        return _publish_for_start()
+
+    if not args.status:
+        publish_registry()
+    # The lock first, then the state and the digests: read before it, they could be a holder's old ones - a write that
+    # landed while it restarted was told "picked up by it" though its restart had copied the file already (measured
+    # 2026-10-17 12:13:25, the second restart of a model-repair run). An urgent or --now caller waits for the holder.
+    lock = None
+    if not args.status:
+        lock = acquire(args)
+        if lock is None:
+            say("another reload held the door for %s - this change waits for the next call (the holder may already have "
+                "copied the file)" % ("%ds" % LOCK_WAIT if (args.urgent or args.now or args.force) else "now"), args.why)
+            return 0
+    state = load()
+    start_record(state)                # what the proxy started with, whoever started it (`--publish`)
+    if args.recheck and not state.get("lazy_since") and not state.get("budget_since"):
+        return _recheck_idle(state)
+    if args.recheck:
+        args.why = args.why or "lazy-recheck"
+    parts = digest_parts()
+    current = _sha(parts)
+    rows, not_held = config_rows(CONFIG), rows_not_held(state)
+    if args.status:
+        return _print_status(state, current, rows, not_held, parts)
+
+    unchanged = _settle_unchanged(state, args, current, not_held)
+    if unchanged and not args.force:
+        # A chain edit or a removed row is the running proxy's to apply (its 30 s reconcile), and a row's timeout/rpm/tpm the
+        # callbacks' (live_timeout.py): make sure its copy has it.
+        return _unchanged(state, args)
+
+    # Only rows differ from what the proxy holds (the hard hash is the one it was started with): they go in through its model API.
+    # Urgent or --now changes too - a dead head replaced live is replaced at once - but not --force, which asks for the restart.
+    if not_held and current == state.get("hash") and not args.force and apply_live(state, args.why):
+        state.update({"pending": [], "pending_since": 0, "lazy_since": 0, "budget_since": 0, "deferred_since": 0})
+        save(state)
+        return 0
+
+    # What may wait for a restart that happens anyway: only rows differ from what was last applied (the hard hash leaves
+    # them out). --urgent, --now (a guard settling a repair) and --force assert the restart is wanted now, and so is the
+    # callback a deferred restart scheduled (it runs with --now).
+    if not_held and current == state.get("hash") and not (args.urgent or args.now or args.force):
+        code = _lazy_gate(state, args, not_held)
+        if code is not None:
+            return code
+    since = time.time() - float(state.get("restarted_at") or 0)
+    reasons = [r for r in (state.get("pending") or []) if r]
+    if args.why:
+        reasons.append(args.why)
+    if not args.now and not args.urgent and since < MIN_GAP:
+        code = _coalesce(state, reasons, since, args)
+        if code is not None:
+            return code
+
+    # A room mid-step loses its call to this restart and does not necessarily come back: measured
+    # 2026-09-21, a room errored one second after `Stopped` and still read `running`, doing
+    # nothing, half an hour later. Wait for it - but not for ever.
+    waited = time.time() - float(state.get("deferred_since") or 0)
+    broken = _repair_lanes(args)
+    # The daily budget bounds churn: rows that could not go in live and the rpm/tpm drift. Once the proxy has started
+    # DAILY_RESTARTS times in the window such a change waits, the running proxy serving what it holds; the recheck timer looks
+    # every 5 min and applies it once the window has room. A change outside the rows - a callback, a module, the `.env` - is an
+    # install's or an operator's and never churn (0 in the 24 h measured): it restarts (drained, coalesced) and counts.
+    starts = recent_starts()
+    if DAILY_RESTARTS > 0 and len(starts) >= DAILY_RESTARTS and current == state.get("hash") \
+            and not (args.urgent or args.force or broken):
+        return _hold_for_budget(state, reasons, args, starts)
+    _say_why_restarting(state, args, current, parts, not_held)
+    code = _drain(state, args, reasons, broken, waited)
+    if code is not None:
+        return code
+
+    # The unit's ExecStartPre (`--publish`) copies config.yaml for the proxy between the stop and the start. Not
+    # before the stop: uvicorn drains for up to TimeoutStopSec with the event loop - and the 30 s reconcile - still
+    # running (118 of 228 stops measured in "Waiting for background tasks to complete", 90-timeout-stop.conf).
+    started = time.time()
+    code = _restart_proxy(args, reasons)
+    if code is not None:
+        return code
+
+    _record_restart(state, parts, started, current, args, rows, reasons)
+
+    _check_policy_drift(reasons)
+    return 0
+
+
+def _recheck_idle(state):
+    """The timer's call with nothing held: take out the live rows a later write dropped, quietly."""
+    if state.get("live"):          # live rows a later write dropped: out of the proxy, quietly; the rest at the file's rpm/tpm
+        sync_live(state, "lazy-recheck")
+        sync_live_rates(state, "lazy-recheck")
+        save(state)
+    return 0                       # the timer's call: nothing is held, so nothing to look at (and nothing to log)
+
+
+def _settle_unchanged(state, args, current, not_held):
+    """Whether anything needs a restart: a proxy that does not serve a name the file names forces one."""
+    unchanged = current == state.get("hash") and not not_held
+    drifted = unserved_names(state) if unchanged else []
+    if drifted:
+        # The file matches what this tool last applied, but the running proxy does not serve all of it.
+        unchanged = False
+        args.force = True
+        say("the running proxy does not serve %s that config.yaml names - the file is not 'unchanged' "
+            "for it, restarting" % ", ".join(drifted[:12]), args.why)
+    for stale in ("soft_hash", "soft_since"):           # the rpm/tpm drift record of DIGEST_VERSION 3: the drift goes in live now
+        state.pop(stale, None)
+    return unchanged
+
+
+def _lazy_gate(state, args, not_held):
+    """Rows the running proxy can do without wait for a quiet moment. Returns an exit code while they wait, None when the restart is due."""
+    lazy, urgent = lazy_rows(set(not_held))
+    held_lazy = time.time() - float(state.get("lazy_since") or time.time())
+    if lazy and not urgent:
+        if held_lazy >= LAZY_MAX or (held_lazy >= LAZY_HOLD and quiet_for(LAZY_QUIET)):
+            args.why = ("%s; " % args.why if args.why else "") + "held %ds" % held_lazy
+        else:
+            return _hold_lazy(state, args, lazy, held_lazy)
+
+
+def _repair_lanes(args):
+    """The lanes the router lacks that a room depends on: a repair, never deferred."""
+    # A repair is never deferred: the wait would be spent inside the fault it is fixing. Measured
+    # 2026-09-21 - a repaired config sat unapplied for 63 minutes while every call to the `review` lane
+    # died, because the deferral could not tell a repair from routine churn.
+    #
+    # But "the router lacks a lane the config names" is not by itself proof that anything is waiting on
+    # the fix - measured 2026-09-28, this cut a 5-request drain to apply a repair to `plan`, a lane
+    # nothing has ever dispatched a room onto. Only a lane the in-flight work actually needs may bypass
+    # the drain this way (see `lane_needed()`); a missing lane nothing depends on waits like any other
+    # change.
+    missing = lanes_missing_from_router()
+    broken = [lane for lane in missing if lane_needed(lane)]
+    if broken:
+        say("not deferring: the running proxy serves no %s and a room depends on it - restarting now to "
+            "apply the repair" % ", ".join(broken), args.why)
+    elif missing:
+        say("the running proxy serves no %s, but nothing has called it in the last %d minutes - the "
+            "drain still applies" % (", ".join(missing), LANE_LIVE_MINUTES), args.why)
+    return broken
+
+
+def _say_why_restarting(state, args, current, parts, not_held):
+    """Say in the journal what the restart is for."""
+    if current != state.get("hash"):
+        say("restarting for a change outside the rows - %s" % changed_parts(state, parts), args.why)
+    elif args.force and not not_held:
+        say("restarting because it was forced (%s)" % (args.why or "no reason given"), args.why)
+    if not_held:
+        say("restarting for %d row(s) the proxy does not hold: %s" % (len(not_held), describe_rows(not_held)), args.why)
+
+
+def _parse_args():
+    """The command line."""
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--why", default="", help="what changed, carried into the journal and the chat")
+    parser.add_argument("--now", action="store_true", help="skip the debounce (the timer uses this)")
+    parser.add_argument("--force", action="store_true", help="restart even if nothing changed")
+    parser.add_argument("--urgent", action="store_true",
+                        help="the change replaces a dead head: never wait for a restart that happens anyway, skip the gap")
+    parser.add_argument("--recheck", action="store_true",
+                        help="the recheck timer's call: look at a held lazy change (and apply it when it is due); does "
+                             "nothing, silently, when none is held")
+    parser.add_argument("--status", action="store_true", help="print what is known and change nothing")
+    parser.add_argument("--publish", action="store_true",
+                        help="copy config.yaml to config.running.yaml (the unit's ExecStartPre: the proxy is stopped)")
+    args = parser.parse_args()
+    return args
+
+
+def _publish_for_start():
+    """The unit's ExecStartPre: copy config.yaml for the proxy and record what it starts with."""
+    # No lock, no state: systemd runs this between the stop and the start of every restart, whoever asked for
+    # it (this tool, the update tool, Restart=always), so whatever starts reads what config.yaml says now.
+    gateway_store.note_restart()
+    copied = gateway_store.publish(CONFIG, force=True)
+    record_started()                # what the proxy loads from its file now (the copy, or the previous one if this failed)
+    return 0 if copied else 1
+
+
+def _print_status(state, current, rows, not_held, parts):
+    """The --status report."""
+    last = state.get("restarted_at") or 0
+    print("applied hash : %s" % (state.get("hash") or "none")[:16])
+    print("current hash : %s%s" % (current[:16], "" if current == state.get("hash") else "   (%s)" % changed_parts(state, parts)))
+    print("rows         : %d, %d not held by the running proxy" % (len(rows), len(not_held)))
+    print("last restart : %s" % (time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(last))
+                                 if last else "unknown"))
+    print("lazy rows    : %s" % ("held since %s" % time.strftime("%H:%M:%S", time.localtime(state["lazy_since"]))
+                                  if state.get("lazy_since") else "nothing waiting"))
+    print("pending      : %s" % ", ".join(state.get("pending") or []) or "nothing")
+    print("live rows    : %d in the proxy's database (%s)" % (len(state.get("live") or []),
+                                                          "applied live" if LIVE_APPLY else "RELOAD_LIVE_APPLY=0"))
+    print("restarts 24h : %d of a budget of %d%s" % (len(recent_starts()), DAILY_RESTARTS, (
+        ", a change held since %s" % time.strftime("%H:%M:%S", time.localtime(state["budget_since"]))
+        if state.get("budget_since") else "")))
+    return 0
+
+
+def _unchanged(state, args):
+    """Nothing that needs a restart changed: keep the running copy in step and clear what was pending."""
+    gateway_store.publish(CONFIG)
+    say("nothing that needs a restart changed - no restart; the running proxy applies chain edits, removed rows and the "
+        "rows' timeout/rpm/tpm itself within 30 s (%s)" % (args.why or "no reason given"), args.why)
+    # Nothing to apply means nothing is pending either; otherwise the next real change would carry a
+    # stranger's reason into the chat.
+    state["pending"], state["pending_since"], state["lazy_since"], state["budget_since"] = [], 0, 0, 0
+    sync_live(state, args.why)      # a live row this write dropped: the copy no longer names it, the database still does
+    sync_live_rates(state, args.why)    # ... and the ones it keeps at the file's rpm/tpm (the callbacks cannot reach a database row)
+    save(state)
+    return 0
+
+
+def _hold_lazy(state, args, lazy, held_lazy):
+    """Rows the proxy can do without: publish the removals and chain edits, keep the additions waiting."""
+    gateway_store.publish(CONFIG)           # the removals and chain edits go live now, the additions wait
+    state["lazy_since"] = state.get("lazy_since") or time.time()
+    save(state)
+    if not args.recheck:                    # the timer looks every 5 min: it says something only when it acts
+        say("only rows the running proxy can do without changed (%s) - no restart; they ride the next one, "
+            "or go in alone after %ds quiet for %ds (held %ds, at most %ds) (%s)"
+            % (", ".join(lazy)[:120], LAZY_HOLD, LAZY_QUIET, held_lazy, LAZY_MAX,
+               args.why or "no reason given"), args.why)
+    return 0
+
+
+def _coalesce(state, reasons, since, args):
+    """Put the restart off to the end of the minimum gap. Returns an exit code when a restart is already due, None to restart now."""
+    state["pending"] = reasons[-8:]
+    state["pending_since"] = state.get("pending_since") or time.time()
+    save(state)
+    wait = int(MIN_GAP - since) + 5
+    if schedule(wait, reasons, force=args.force):
+        say("coalesced: a restart is already due in %ds and will carry this change (%s)"
+            % (wait, args.why or "no reason given"), args.why)
+        return 0
+    say("could not schedule a coalesced restart - restarting now instead", args.why)
+
+
+def _hold_for_budget(state, reasons, args, starts):
+    """Hold the change for the daily restart budget."""
+    state["pending"] = reasons[-8:]
+    state["pending_since"] = state.get("pending_since") or time.time()
+    state["budget_since"] = state.get("budget_since") or time.time()
+    state["deferred_since"] = 0
+    gateway_store.publish(CONFIG)                   # the removals and chain edits still go live now
+    save(state)
+    if not args.recheck:
+        say("held: the proxy started %d times in the last %dh, the budget (RELOAD_DAILY_RESTARTS) - this change waits "
+            "about %ds for the oldest to leave it, the proxy serving what it holds meanwhile (%s)"
+            % (len(starts), BUDGET_WINDOW // 3600, int(min(starts) + BUDGET_WINDOW - time.time()),
+               args.why or "no reason given"), args.why)
+    return 0
+
+
+def _drain(state, args, reasons, broken, waited):
+    """Wait for in-flight requests before the restart: defer it, wait here, or apply it. Returns an exit code when the restart is deferred, None to go on."""
+    in_flight, defer_max = requests_in_flight(), defer_max_seconds()
+    if not broken and in_flight > 0 and (not state.get("deferred_since") or waited < defer_max):
+        state["pending"] = reasons[-8:]
+        state["pending_since"] = state.get("pending_since") or time.time()
+        state["deferred_since"] = state.get("deferred_since") or time.time()
+        save(state)
+        if running_as_pending():
+            # We already are the transient callback a defer scheduled - schedule() now refuses to
+            # touch its own unit (see its guard), so asking it again would only fail. Wait out the
+            # rest of the budget in this same process instead of vanishing silently - see the
+            # measurement in schedule()'s docstring.
+            say("%d request(s) in flight - waiting here up to %ds rather than rescheduling (%s)"
+                % (in_flight, defer_max, args.why or "no reason given"), args.why)
+            # Asked every DRAIN_POLL seconds (a quiet moment between two room calls lasts seconds); whether a repair has become
+            # urgent costs a database query, so that is asked every DEFER_SECONDS.
+            asked_broken = time.time()
+            while True:
+                remaining = defer_max - (time.time() - float(state.get("deferred_since") or time.time()))
+                if remaining <= 0:
+                    break
+                time.sleep(max(0.5, min(DRAIN_POLL, remaining)))
+                in_flight = requests_in_flight()
+                if in_flight <= 0:
+                    break
+                if time.time() - asked_broken >= DEFER_SECONDS:
+                    asked_broken = time.time()
+                    missing = lanes_missing_from_router()
+                    broken = [lane for lane in missing if lane_needed(lane)]
+                    if broken:
+                        break
+            waited = time.time() - float(state.get("deferred_since") or 0)
+            if broken:
+                say("not waiting further: the running proxy serves no %s and a room depends on it - "
+                    "restarting now to apply the repair" % ", ".join(broken), args.why)
+            elif in_flight > 0:
+                say("the restart has waited %ds - as long as the %ds it waits for a quiet moment, and "
+                    "what is still running is cut by the stop timeout anyway. Applying it."
+                    % (int(waited), defer_max), args.why)
+            # either way, falls through to the restart below
+        elif schedule(DEFER_SECONDS, reasons, force=args.force, urgent=args.urgent):
+            say("%d request(s) in flight - deferring the restart %ds, at most %ds (%s)"
+                % (in_flight, DEFER_SECONDS, defer_max, args.why or "no reason given"), args.why)
+            return 0
+        else:
+            say("%d request(s) in flight but the deferral could not be scheduled - restarting now instead"
+                % in_flight, args.why)
+    elif state.get("deferred_since") and waited >= defer_max:
+        say("the restart has waited %ds - as long as the %ds it waits for a quiet moment, and "
+            "what is still running is cut by the stop timeout anyway. Applying it." % (waited, defer_max), args.why)
+
+
+def _restart_proxy(args, reasons):
+    """Restart the unit and wait for the proxy to answer. Returns an exit code on a failure, None when it is ready."""
+    result = subprocess.run(["systemctl", "restart", "litellm"], capture_output=True, text=True)
+    if result.returncode:
+        notify("litellm-reload could not restart the proxy: %s" % (result.stderr or "")[:200])
+        say("the restart failed: %s" % (result.stderr or "").strip()[:200], args.why)
+        return 1
+    if not ready(READY_WAIT):
+        notify("the proxy restarted but did not become ready within %ds (%s)"
+               % (READY_WAIT, "; ".join(reasons)[:200]))
+        say("the proxy restarted but is not answering /health/readiness after %ds" % READY_WAIT, args.why)
+        return 1
+
+
+def _record_restart(state, parts, started, current, args, rows, reasons):
+    """Record what the proxy was started with, not what was asked for, and say the restart is done."""
+    # Record what the proxy was started with, not what was asked for. With the copy that is the copy. The
+    # ExecStartPre that writes it is `-`, so a failed copy starts the proxy on the previous one. Recording `current`
+    # then marked a callback or general_settings change as applied, though it was never served. Without a copy,
+    # `rows` was read before the restart: a write landing during it is then not held, which costs one more restart
+    # rather than a row the proxy never loaded.
+    running = gateway_store.running_path(CONFIG)
+    if os.path.exists(running):
+        if os.path.getmtime(running) < started and gateway_store.restart_view(gateway_store.load_config(running)) \
+                != gateway_store.restart_view(gateway_store.load_config(CONFIG)):
+            notify("litellm-reload: the proxy restarted on a stale %s - its ExecStartPre (`litellm-reload --publish`) "
+                   "did not copy config.yaml. Check `journalctl -u litellm`." % running)
+            say("the restart did not refresh %s: the proxy serves the previous config" % running, args.why)
+        parts, rows = digest_parts(running), config_rows(running)
+        current = _sha(parts)
+    # Better still, what `--publish` read just before the start: the modules and the `.env` as they were loaded, not as they are now (an
+    # install landing in the READY_WAIT after the start would otherwise be recorded as loaded).
+    if start_record(state, since=started):
+        current, parts = state["hash"], state["parts"]
+    state.update({"hash": current, "parts": parts, "rows": sorted(rows),
+                  "digest_version": DIGEST_VERSION, "declined": "",
+                  "restarted_at": time.time(), "pending": [], "pending_since": 0, "lazy_since": 0,
+                  "deferred_since": 0, "budget_since": 0, "last_reasons": reasons[-8:],
+                  "unserved": unserved_names()})        # still missing right after a restart: not drift next time
+    sync_live(state, args.why)          # the file carries every live row now: a copy the start did not delete goes
+    save(state)
+    say("restarted and ready%s" % ((" - " + "; ".join(reasons)[:160]) if reasons else ""), args.why)
+
+
+def _check_policy_drift(reasons):
+    """After a restart, say so when the applied config no longer obeys the policy."""
+    drift = subprocess.run(["/usr/local/bin/policy-drift"], capture_output=True, text=True, check=False)
+    if drift.returncode:
+        tail = (drift.stdout or drift.stderr or "").strip().split("\n")[-6:]
+        notify("the applied config no longer obeys the policy after: %s\n%s"
+               % ("; ".join(reasons)[:120], "\n".join(tail)[:600]))
+        print("policy-drift is unhappy:\n%s" % "\n".join(tail))
+
+
+if __name__ == "__main__":
+    sys.exit(main())

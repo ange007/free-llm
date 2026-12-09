@@ -1,0 +1,195 @@
+#!/usr/bin/env python3
+"""modelplan-install - install the `modelplan` package (and the planner's entry with it) on the gateway, as one atomically swapped release.
+
+    modelplan-install --ref <sha> --source-dir <dir> [--install-launcher] [--root DIR] [--launcher-path PATH] [--dry-run]
+    modelplan-install --ref <sha> --source-tar <path-or-'-'> ...
+    modelplan-install --rollback [--root DIR] [--dry-run]
+    modelplan-install --restore-launcher [--launcher-path PATH]
+
+Design: part of the planner split into the `modelplan` package. The mechanism is `pkginstall.py`'s, the generic half of an
+atomically swapped release; this is a thin caller of it. Nothing is restarted: no daemon holds the planner, each run imports the package
+when it starts.
+
+source   `--source-dir` names a directory holding `litellm/modelplan/` (the package), `litellm/model-plan` (the entry: what is left of
+         the planner) and, for `--install-launcher`, `litellm/model-plan-launcher`: the layout of this repository's own tree. Built with
+             git archive --format=tar <ref> litellm | ssh ... modelplan-install --ref <ref> --source-tar -
+         (`devtools-stacks/litellm/` in place of `litellm/` is still read; see `find_litellm`.)
+install  stages `<root>/.modelplan-releases/<sha12>/modelplan/` (the package, plus `_entry.py` = the entry file) and `MANIFEST.json` beside it;
+         refuses when a live file does not match the manifest of the installed release (a hand edit, a stopped install); compiles it; then moves
+         the relative symlink `<root>/modelplan` onto it with one `os.replace`. Code and entry are in one release directory, so one swap installs
+         both and `--rollback` (re-point at the previous release) removes both. Keeps the 5 newest releases. Installing the ref that is
+         installed, unmodified, says "already installed" and touches nothing.
+launcher `--install-launcher` puts `model-plan-launcher` at `--launcher-path` (default /usr/local/bin/model-plan) atomically (filestore.atomic_write: a
+         temporary file beside it, mode 755, one replace), after the swap. What was there is kept once as `<path>.bak-modelplan` (the whole planner, the file this replaces);
+         `--restore-launcher` puts it back. The launcher never changes after its first install: every later change is a release.
+"""
+import argparse
+import io
+import os
+import shutil
+import sys
+import tarfile
+import tempfile
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+LIB = os.environ.get("FREE_LLM_LIB") or "/usr/local/lib/free-llm"           # the helpers: beside this tool, else here
+for _name in ("pkginstall.py", "filestore.py"):
+    for _dir in (HERE, LIB):
+        if os.path.isfile(os.path.join(_dir, _name)):
+            sys.path.insert(0, _dir)
+            break
+import pkginstall  # noqa: E402
+import filestore  # noqa: E402  (the one door every file of the orchestrator is written through: a temporary file beside it, fsync, one replace)
+
+PACKAGE = "modelplan"
+DEFAULT_ROOT = "/usr/local/lib/free-llm"
+DEFAULT_LAUNCHER = "/usr/local/bin/model-plan"
+ENTRY_NAME = "_entry.py"
+BACKUP_SUFFIX = ".bak-modelplan"
+
+
+def load_source(args):
+    """(scratch dir, litellm dir inside it): the tree at --ref, copied (a tar: extracted), so the caller's own directory is never changed."""
+    tmp = tempfile.mkdtemp(prefix="modelplan-src-")
+    if args.source_dir:
+        shutil.copytree(args.source_dir, tmp, dirs_exist_ok=True)
+    else:
+        data = sys.stdin.buffer.read() if args.source_tar == "-" else open(args.source_tar, "rb").read()
+        with tarfile.open(fileobj=io.BytesIO(data)) as tf:
+            tf.extractall(tmp)  # noqa: S202 - operator-provided archive of this repo, on our own host
+    litellm = find_litellm(tmp)
+    if litellm is None:
+        shutil.rmtree(tmp, ignore_errors=True)
+        raise pkginstall.InstallError("the source has no litellm/modelplan/ and litellm/model-plan - a bad --source-dir/tar?")
+    return tmp, litellm
+
+
+def find_litellm(tree):
+    """The directory of `tree` that holds the package and the entry: `litellm/` (this repository's layout), else, compat, `devtools-stacks/litellm/`
+    (the layout an older source tree had; removed before the public release). None when neither has them."""
+    for parts in (("litellm",), ("devtools-stacks", "litellm")):
+        found = os.path.join(tree, *parts)
+        if os.path.isdir(os.path.join(found, PACKAGE)) and os.path.isfile(os.path.join(found, "model-plan")):
+            return found
+    return None
+
+
+def install_launcher(source, target, dry_run=False):
+    """Put `source` at `target` as an executable, atomically; keep what was there once as `target + BACKUP_SUFFIX`. True when it changed."""
+    if pkginstall.md5_file(source) == pkginstall.md5_file(target):
+        print("launcher already in place (%s)" % target)
+        return False
+    if dry_run:
+        print("[dry-run] would put the launcher at %s (the file there is kept as %s)" % (target, target + BACKUP_SUFFIX))
+        return True
+    backup = target + BACKUP_SUFFIX
+    if os.path.isfile(target) and not os.path.exists(backup):
+        with open(target, "rb") as old:
+            filestore.atomic_write(backup, old.read(), mode=0o755, keep=False)
+    with open(source, "rb") as new:
+        filestore.atomic_write(target, new.read(), mode=0o755, keep=False)
+    print("launcher installed: %s" % target)
+    return True
+
+
+def do_install(args):
+    releases_dir = pkginstall.releases_dir_of(args.root, PACKAGE)
+    live_link = os.path.join(args.root, PACKAGE)
+    tmp, litellm = load_source(args)
+    try:
+        package_dir = os.path.join(litellm, PACKAGE)
+        entry = os.path.join(litellm, "model-plan")
+        if os.path.exists(os.path.join(package_dir, ENTRY_NAME)):
+            raise pkginstall.InstallError("%s/%s is reserved for the planner's entry file; the package may not have one" % (PACKAGE, ENTRY_NAME))
+        extra = {ENTRY_NAME: entry}
+        manifest = pkginstall.manifest_of(package_dir, args.ref, extra)
+        current = pkginstall.read_current_manifest(live_link)
+        launcher_source = os.path.join(litellm, "model-plan-launcher")
+        if args.install_launcher and not os.path.isfile(launcher_source):
+            raise pkginstall.InstallError("--install-launcher: the source has no model-plan-launcher")
+        if current and current.get("sha") == args.ref and pkginstall.live_matches_manifest(current, live_link):
+            print("already installed (%s)" % args.ref)
+            if args.install_launcher:
+                install_launcher(launcher_source, args.launcher_path, args.dry_run)
+            return 0
+        problems = pkginstall.precheck(manifest, current, live_link)
+        if problems:
+            for problem in problems:
+                print("  [precheck] %s" % problem)
+            raise pkginstall.InstallError("the live package does not match what this install expects - stop (parity first)")
+        release_dir = os.path.join(releases_dir, args.ref[:12])
+        if args.dry_run:
+            print("[dry-run] would stage %s and move %s onto it%s" % (release_dir, live_link, ", then install the launcher" if args.install_launcher else ""))
+            pkginstall.print_md5_table(manifest)
+            if args.install_launcher:
+                install_launcher(launcher_source, args.launcher_path, dry_run=True)
+            return 0
+        staged = pkginstall.stage_release(release_dir, package_dir, PACKAGE, manifest, extra)
+        pkginstall.verify_compileall(staged)
+        pkginstall.swap_link(live_link, PACKAGE, args.ref[:12])
+        pkginstall.prune_old_releases(releases_dir)
+        if args.install_launcher:
+            install_launcher(launcher_source, args.launcher_path)       # after the swap: the old planner keeps running until the package is there
+        pkginstall.print_md5_table(manifest)
+        return 0
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def do_rollback(args):
+    releases_dir = pkginstall.releases_dir_of(args.root, PACKAGE)
+    live_link = os.path.join(args.root, PACKAGE)
+    if not os.path.islink(live_link):
+        raise pkginstall.InstallError("%s is not a symlink yet - nothing to roll back" % live_link)
+    current = pkginstall.current_release(live_link)
+    previous = pkginstall.previous_release(releases_dir, current)
+    print("rolling back %s -> %s" % (current, previous))
+    if args.dry_run:
+        print("[dry-run] would re-point %s at %s" % (live_link, previous))
+        return 0
+    pkginstall.swap_link(live_link, PACKAGE, previous)
+    manifest = pkginstall.read_current_manifest(live_link)
+    if manifest:
+        pkginstall.print_md5_table(manifest)
+    return 0
+
+
+def do_restore_launcher(args):
+    backup = args.launcher_path + BACKUP_SUFFIX
+    if not os.path.isfile(backup):
+        raise pkginstall.InstallError("no %s: the launcher was never installed over another file" % backup)
+    with open(backup, "rb") as old:
+        filestore.atomic_write(args.launcher_path, old.read(), mode=0o755, keep=False)
+    print("restored %s from %s" % (args.launcher_path, backup))
+    return 0
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--ref", help="the sha this source tree was built from")
+    ap.add_argument("--source-dir", help="a directory already holding the tree at --ref")
+    ap.add_argument("--source-tar", help="a tar of the same tree; '-' reads it from stdin")
+    ap.add_argument("--root", default=DEFAULT_ROOT, help="the library directory holding the package link (default %(default)s)")
+    ap.add_argument("--launcher-path", default=DEFAULT_LAUNCHER, help="where the launcher goes (default %(default)s)")
+    ap.add_argument("--install-launcher", action="store_true", help="also put the launcher at --launcher-path (once; it never changes)")
+    ap.add_argument("--restore-launcher", action="store_true", help="put back the file the launcher replaced")
+    ap.add_argument("--rollback", action="store_true", help="re-point the package at the previous release")
+    ap.add_argument("--dry-run", action="store_true")
+    args = ap.parse_args(argv)
+    try:
+        if args.rollback:
+            return do_rollback(args)
+        if args.restore_launcher:
+            return do_restore_launcher(args)
+        if not args.source_dir and not args.source_tar:
+            ap.error("need --source-dir or --source-tar")
+        if not args.ref:
+            ap.error("--ref is required (the sha this source tree was built from)")
+        return do_install(args)
+    except pkginstall.InstallError as error:
+        print("modelplan-install: %s" % error, file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

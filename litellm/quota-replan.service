@@ -1,0 +1,11 @@
+[Unit]
+Description=Re-plan once when a spent or paused provider is due back
+# Silent unless a provider is due; then one `model-plan --apply --write` (it reloads litellm by the usual path) and one info notice.
+After=litellm.service
+
+[Service]
+EnvironmentFile=-/etc/litellm/hooks.env
+Type=oneshot
+ExecStart=/usr/local/bin/quota-replan
+Nice=10
+TimeoutStartSec=1700

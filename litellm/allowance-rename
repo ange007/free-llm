@@ -1,0 +1,395 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""Move every store that is keyed by an account's old name to its new one (`aliases` in providers-registry.json).
+
+An account was filed under a name that no longer says what it is (`openrouter-free`: one OpenRouter account with a free daily
+band AND paid credit). The registry now names it `openrouter` and lists the old name under `aliases`, so `provider_map` reads old
+data as the account it names and nothing breaks between the deploy and this run. This tool is the second half: it writes the
+stores down under the new name, so the alias can be dropped one day.
+
+    allowance-rename                dry run (the default): says what would change, writes nothing
+    allowance-rename --apply        write it
+    allowance-rename --dir DIR      work on the stores in DIR (a copy, or the panel host's mirror) instead of the gateway's
+    allowance-rename --rename OLD=NEW   one more pair, beside the registry's `aliases`
+
+What it renames: every store `gateway_store.STORES` names (quota-state, usage, plan-membership, model-limits, providers-state,
+measured-rating, probe, bench, bench-big, health, model-catalog, quota-replan, answer-seen, ...) - a key, a `OLD|model` key, a
+value, a sentence - and the policy `providers.yaml` (a list item, a key, a value, a comment; the file's own text and comments stay).
+In the policy, two entries that become one must be EQUAL (the second is then cut out); entries that differ are refused with a clear message and a
+non-zero exit, nothing is renamed. In the stores two entries that become one are merged by one rule: the one already under the new name wins, the other fills what it lacks; the
+bench's per-route records are merged the way the planner reads them (`modelplan.evidence.big_for`: the newest tool verdict and the
+newest size measurement), a probe by its newest stamp. The catalogue's two baskets become one list and its counts are recounted.
+
+Safe to run twice: a store with no old name in it is not touched, so the second `--apply` writes nothing. The write goes through
+`gateway_store` only: the plan lock (a planner run in progress is waited for, then refused), one atomic install per file, the file as it
+was kept beside it as `<file>.bak-allowance-rename`. A file that is not valid JSON, or a policy whose rename would leave one key twice,
+is reported and left alone. `config.yaml` is the planner's to write: it is only counted here.
+"""
+import argparse
+import json
+import os
+import sys
+
+import yaml
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+for _base in (HERE, "/usr/local/lib/free-llm", "/etc/litellm"):
+    if os.path.isfile(os.path.join(_base, "provider_map.py")):
+        sys.path.insert(0, _base)
+        break
+import gateway_store                                         # noqa: E402  (the only writer of the policy and the JSON stores)
+import provider_map                                          # noqa: E402  (the registry's aliases, and the rename rules)
+
+SUFFIX = ".bak-allowance-rename"
+# The two groups of fields of a bench record the planner merges when one route is filed under two names (`modelplan.settings`
+# BIG_TOOL_FIELDS / BIG_SIZE_FIELDS; a test keeps the copies equal).
+BENCH_TOOL_FIELDS = ("tools_ok", "tools_rate", "tools_note", "tools_path", "tools_when", "tools_forced",
+                     "tools_fixture", "tools_served", "tools_floor")
+BENCH_SIZE_FIELDS = ("big_ok", "big_tries", "big_correct", "big_latency", "big_worst", "big_error", "chars", "when")
+
+
+class Unmergeable(Exception):
+    """A policy whose two spellings of one name cannot be merged line by line (an inline mapping holds both)."""
+
+
+# ------------------------------------------------------------------------------------------------ the alias table
+def load_table(registry=None, pairs=()):
+    """`{old name: new name}`: the registry's `aliases`, then the `OLD=NEW` pairs given. A new name that is itself renamed is refused."""
+    table = {}
+    path = registry or provider_map.registry_path()
+    raw = gateway_store._fs.read_text(path, default=None)
+    if raw is None:
+        raise SystemExit("the provider registry %s cannot be read" % path)
+    table.update(provider_map.alias_table(json.loads(raw)))
+    for pair in pairs:
+        old, _sep, new = str(pair).partition("=")
+        if not old or not new:
+            raise SystemExit("--rename wants OLD=NEW, got %r" % pair)
+        table[old] = new
+    table = {old: new for old, new in table.items() if old != new}
+    clash = sorted(new for new in table.values() if new in table)
+    if clash:
+        raise SystemExit("a name is both renamed and renamed to: %s" % ", ".join(clash))
+    return table
+
+
+# ------------------------------------------------------------------------------------------------ the JSON stores
+def _stamp(record, key):
+    try:
+        return float(record.get(key))
+    except (AttributeError, TypeError, ValueError):
+        return 0.0
+
+
+def merge_bench(kept, other):
+    """One bench record for a route filed under two names, as the planner reads it (`modelplan.evidence.big_for`): the record under the new
+    name is the base; the tool verdict is the newest one that has a verdict (a verdict asked through the gateway beats one asked at the
+    provider), the size measurement the newest one that measured; a fact only the other record holds is kept."""
+    if not (isinstance(kept, dict) and isinstance(other, dict)):
+        return provider_map.merge_values(kept, other)
+    rows = [kept, other]                                     # closest first
+    merged = dict(kept)
+    for key, value in other.items():
+        merged.setdefault(key, value)
+    verdicts = [(rank, row) for rank, row in enumerate(rows) if row.get("tools_ok") is not None]
+    if verdicts:
+        _rank, best = max(verdicts, key=lambda pair: (str(pair[1].get("tools_path") or "").startswith("proxy:"),
+                                                      str(pair[1].get("tools_when") or ""), -pair[0]))
+        for field in BENCH_TOOL_FIELDS:
+            if field in best:
+                merged[field] = best[field]
+            else:
+                merged.pop(field, None)
+    sizes = [(rank, row) for rank, row in enumerate(rows) if row.get("big_tries") or row.get("big_ok")]
+    if sizes:
+        _rank, best = max(sizes, key=lambda pair: (str(pair[1].get("when") or ""), -pair[0]))
+        for field in BENCH_SIZE_FIELDS:
+            if field in best:
+                merged[field] = best[field]
+    return merged
+
+
+def newest_probe(kept, other):
+    """The probe result with the later `ts` (the one under the new name when equal)."""
+    if isinstance(kept, dict) and isinstance(other, dict):
+        return other if _stamp(other, "ts") > _stamp(kept, "ts") else kept
+    return provider_map.merge_values(kept, other)
+
+
+# store name -> how two records of one route (`name|model`) are merged; every other store merges by `provider_map.merge_values`
+RECORD_MERGES = {"bench-big": merge_bench, "probe": newest_probe}
+
+
+def merge_route_keys(data, table, merge, stats):
+    """`data` with every `OLD|route` record that has a `NEW|route` twin merged into the twin (the pair is one key afterwards)."""
+    out = dict(data)
+    for key in list(data):
+        head, sep, rest = str(key).partition("|")
+        if not sep or head not in table:
+            continue
+        twin = table[head] + "|" + rest
+        if twin in out:
+            out[twin] = merge(out[twin], out.pop(key))
+            stats["merged"] = stats.get("merged", 0) + 1
+    return out
+
+
+def transform_json(label, data, table, stats):
+    """The store as it reads once every old name is the new one."""
+    if isinstance(data, dict) and label in RECORD_MERGES:
+        data = merge_route_keys(data, table, RECORD_MERGES[label], stats)
+    data = provider_map.rename_tree(data, table, text=True, stats=stats)
+    if label == "model-catalog" and isinstance(data, dict) and isinstance(data.get("models"), dict) and isinstance(data.get("counts"), dict):
+        for basket in set(table.values()) & set(data["models"]):
+            if isinstance(data["models"][basket], list):         # two baskets became one list: its count is the list's
+                data["counts"][basket] = len(data["models"][basket])
+    return data
+
+
+def run_json(label, path, table, apply):
+    """`(occurrences, merged, note)` for one store; writes it when `apply` and there is something to rename."""
+    raw = gateway_store._fs.read_text(path, default=None)
+    if raw is None:
+        return 0, 0, "absent"
+    found = provider_map.count_aliases(raw, table)
+    if not found:
+        return 0, 0, ""
+    try:
+        data = json.loads(raw)
+    except ValueError:
+        return found, 0, "not valid JSON - left alone"
+    stats = {}
+    transform_json(label, data, table, stats)               # the dry run's answer
+    if apply:
+        stats = {}                                           # recounted on the file as it is once its lock is ours
+
+        def mutate(current):
+            return transform_json(label, current, table, stats)
+        gateway_store.update_json(path, mutate, default=None, backup=SUFFIX)
+    return found, stats.get("merged", 0), ""
+
+
+# ------------------------------------------------------------------------------------------------ the policy
+def _same(a, b):
+    """Two YAML nodes with one content (marks and comments ignored)."""
+    if type(a) is not type(b):
+        return False
+    if isinstance(a, yaml.ScalarNode):
+        return a.value == b.value
+    if isinstance(a, yaml.SequenceNode):
+        return len(a.value) == len(b.value) and all(_same(x, y) for x, y in zip(a.value, b.value))
+    return len(a.value) == len(b.value) and all(_same(k1, k2) and _same(v1, v2) for (k1, v1), (k2, v2) in zip(a.value, b.value))
+
+
+def _span(lines, start, end):
+    """`(start, end)` line range of one entry, without the comment and blank lines that trail it (they belong to the next entry)."""
+    end = max(start + 1, min(end, len(lines)))
+    while end - 1 > start and (not lines[end - 1].strip() or lines[end - 1].lstrip().startswith("#")):
+        end -= 1
+    return start, end
+
+
+def _entry_end(value, following):
+    """The line after an entry's last: where the next entry starts, else where its own value ends."""
+    if following is not None:
+        return following
+    if isinstance(value, yaml.ScalarNode) or value.flow_style:
+        return value.end_mark.line + (1 if value.end_mark.column > 0 else 0)
+    return value.end_mark.line
+
+
+def plan_policy(text, table):
+    """`(new text, notes, comments dropped)` for the policy `text`, or `(None, [], 0)` when it names no old name.
+
+    Two spellings of one name in one mapping (or one list) become the one already under the new name: the other's lines are cut out,
+    a pair whose values DIFFER is refused (`Unmergeable`: lanes, paused, deny, paid and the rest are money and holds, never guessed). Every other mention - a key, an item, a value, a comment - is
+    renamed in place, so the rest of the file is byte for byte as it was. Raises `Unmergeable` for a pair that cannot be cut line by line."""
+    if not provider_map.count_aliases(text, table):
+        return None, [], 0
+    lines = text.splitlines(keepends=True)
+    root = yaml.compose(text)
+    cuts, notes = [], []
+
+    def walk(node, where):
+        if isinstance(node, yaml.MappingNode):
+            pairs = node.value
+            groups = {}
+            for index, (key, _value) in enumerate(pairs):
+                if isinstance(key, yaml.ScalarNode):
+                    groups.setdefault(table.get(key.value, key.value), []).append(index)
+            gone = set()
+            for new, indexes in groups.items():
+                if len(indexes) < 2:
+                    continue
+                keep = next((i for i in indexes if pairs[i][0].value == new), indexes[0])
+                for index in indexes:
+                    if index == keep:
+                        continue
+                    if node.flow_style:
+                        raise Unmergeable("%s: %s and %s are in one inline mapping" % (where, pairs[index][0].value, pairs[keep][0].value))
+                    following = pairs[index + 1][0].start_mark.line if index + 1 < len(pairs) else None
+                    cuts.append(_span(lines, pairs[index][0].start_mark.line, _entry_end(pairs[index][1], following)))
+                    gone.add(index)
+                    if not _same(pairs[index][1], pairs[keep][1]):
+                        raise Unmergeable("%s: `%s` and `%s` hold different values - nothing is renamed; decide which is right, delete the other entry, and run again"
+                                          % (where, pairs[index][0].value, pairs[keep][0].value))
+            for index, (key, value) in enumerate(pairs):
+                if index not in gone:
+                    walk(value, "%s/%s" % (where, getattr(key, "value", "?")))
+        elif isinstance(node, yaml.SequenceNode):
+            items = node.value
+            groups = {}
+            for index, item in enumerate(items):
+                if isinstance(item, yaml.ScalarNode):
+                    groups.setdefault(table.get(item.value, item.value), []).append(index)
+            gone = set()
+            for new, indexes in groups.items():
+                if len(indexes) < 2 or all(items[i].value == new for i in indexes):
+                    continue                                   # a repeated item that no rename makes: not ours to remove
+                keep = next((i for i in indexes if items[i].value == new), indexes[0])
+                for index in indexes:
+                    if index == keep:
+                        continue
+                    if node.flow_style:
+                        raise Unmergeable("%s: %s is listed twice in one inline list" % (where, new))
+                    following = items[index + 1].start_mark.line if index + 1 < len(items) else None
+                    cuts.append(_span(lines, items[index].start_mark.line, _entry_end(items[index], following)))
+                    gone.add(index)
+            for index, item in enumerate(items):
+                if index not in gone:
+                    walk(item, where)
+
+    walk(root, "providers.yaml")
+    dropped = set()
+    for start, end in cuts:
+        dropped.update(range(start, end))
+    kept = [line for number, line in enumerate(lines) if number not in dropped]
+    comments = gateway_store.comments_in("".join(line for number, line in enumerate(lines) if number in dropped))
+    new = provider_map.rename_text("".join(kept), table)
+    parsed = yaml.compose(new)
+    twice = _twice(parsed, set(table.values()))
+    if twice:
+        raise Unmergeable("the rename would leave `%s` twice in one mapping" % twice)
+    yaml.safe_load(new)
+    return new, notes, comments
+
+
+def _twice(node, targets):
+    """A key of `targets` that a mapping under `node` holds twice, else ''."""
+    if isinstance(node, yaml.MappingNode):
+        seen = set()
+        for key, value in node.value:
+            if isinstance(key, yaml.ScalarNode) and key.value in targets:
+                if key.value in seen:
+                    return key.value
+                seen.add(key.value)
+            found = _twice(value, targets)
+            if found:
+                return found
+    elif isinstance(node, yaml.SequenceNode):
+        for item in node.value:
+            found = _twice(item, targets)
+            if found:
+                return found
+    return ""
+
+
+def run_policy(path, table, apply):
+    """`(occurrences, notes, note)` for the policy; writes it when `apply`."""
+    text = gateway_store._fs.read_text(path, default=None)
+    if text is None:
+        return 0, [], "absent"
+    found = provider_map.count_aliases(text, table)
+    if not found:
+        return 0, [], ""
+    try:
+        new, notes, comments = plan_policy(text, table)
+    except (Unmergeable, yaml.YAMLError) as error:
+        return found, [], "left alone: %s" % str(error)[:160]
+    if apply:
+        def change(current):
+            try:
+                return plan_policy(current, table)[0]           # the policy as it is once the plan lock is ours
+            except (Unmergeable, yaml.YAMLError):
+                return None
+        refused = gateway_store.update_policy(change, "allowance-rename", path=path, keep_comments=True, drop_comments=comments)
+        if refused:
+            return found, notes, "NOT written: %s" % refused
+    return found, notes, ""
+
+
+# ------------------------------------------------------------------------------------------------ the run
+def stores_in(directory):
+    """`[(name, path)]` of every store of `gateway_store.STORES` that exists, in `directory` or where the gateway keeps it."""
+    out = []
+    for name in sorted(gateway_store.STORES):
+        path = os.path.join(directory, gateway_store.STORES[name][0]) if directory else gateway_store.store_path(name)
+        if os.path.isfile(path):
+            out.append((name, path))
+    return out
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description="Rename an account in every store keyed by it (dry run unless --apply).")
+    parser.add_argument("--apply", action="store_true", help="write the changes (the default only says what would change)")
+    parser.add_argument("--dir", help="the stores live in DIR (a copy, the panel mirror) instead of beside the gateway config")
+    parser.add_argument("--policy", help="the policy file (default: DIR/providers.yaml, else the gateway's)")
+    parser.add_argument("--registry", help="the provider registry whose `aliases` are renamed (default: the live one)")
+    parser.add_argument("--rename", action="append", default=[], metavar="OLD=NEW", help="one more pair")
+    parser.add_argument("--also", action="append", default=[], metavar="FILE", help="one more JSON file (a store not in STORES)")
+    args = parser.parse_args(argv)
+
+    table = load_table(args.registry, args.rename)
+    if not table:
+        print("the registry lists no alias and no --rename was given: nothing to rename")
+        return 0
+    policy = args.policy or (os.path.join(args.dir, "providers.yaml") if args.dir else gateway_store.POLICY)
+    print("%s - %s" % ("applying" if args.apply else "dry run (nothing is written; --apply writes)",
+                       ", ".join("%s -> %s" % pair for pair in sorted(table.items()))))
+
+    def everything():
+        total, problems = 0, 0
+        if args.apply:                       # a policy that cannot be renamed stops the whole run: stores renamed under a policy that is not are worse than none
+            found, _notes, note = run_policy(policy, table, False)
+            if note not in ("", "absent"):
+                print("  %-18s %-48s %3d name(s)  %s" % ("policy", policy, found, note))
+                print("refused: the policy cannot be renamed, so nothing was written")
+                return 0, 1
+        found, notes, note = run_policy(policy, table, args.apply)
+        if note != "absent":
+            print("  %-18s %-48s %3d name(s)%s" % ("policy", policy, found, ("  " + note) if note else ""))
+            for line in notes:
+                print("      [!] " + line)
+            total += found
+            problems += bool(note)
+        files = stores_in(args.dir) + [(os.path.basename(path), path) for path in args.also]
+        for name, path in files:
+            try:
+                found, merged, note = run_json(name, path, table, args.apply)
+            except OSError as error:
+                found, merged, note = 0, 0, "NOT written: %s" % str(error)[:120]
+            if found or note not in ("", "absent"):
+                print("  %-18s %-48s %3d name(s)%s%s" % (name, path, found, ("  %d merged" % merged) if merged else "", ("  " + note) if note else ""))
+            total += found
+            problems += note not in ("", "absent")
+        return total, problems
+
+    try:
+        if args.apply and not args.dir:
+            with gateway_store.plan_lock():
+                total, problems = everything()
+        else:
+            total, problems = everything()
+    except gateway_store.PlanBusy as busy:
+        print("refused: %s" % busy)
+        return 3
+    config = gateway_store._fs.read_text(os.path.join(args.dir, "config.yaml") if args.dir else gateway_store.CONFIG, default="")
+    left = provider_map.count_aliases(config, table)
+    if left:
+        print("  config.yaml names an old name %d time(s): the planner writes it, the next plan renames them" % left)
+    print("%d name(s) %s%s" % (total, "renamed" if args.apply else "would be renamed", "" if not problems else "; %d file(s) need a look" % problems))
+    return 1 if problems else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

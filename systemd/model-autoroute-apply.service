@@ -1,0 +1,8 @@
+[Unit]
+Description=Install the proposed routing, verify every tier, roll back on failure
+After=network-online.target litellm.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/model-autoroute --apply
+TimeoutStartSec=9000

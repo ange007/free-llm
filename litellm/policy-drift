@@ -1,0 +1,154 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""Does the applied config still obey the policy? Nothing checked, and two decisions were being ignored.
+
+Written after an audit found two of them live at the same time:
+
+* `paused: openrouter` was recorded with its evidence ("4818 attempts today against a documented 1000
+  a day"), and all 13 OpenRouter deployments were still in `config.yaml`, four of them as chain heads. In
+  the ten hours after the pause was written they took **926 attempts, 0 successes, 922 rate-limit
+  refusals** - every one of them an agent step paying a full round trip before falling through;
+* `agent_unfit: codestral` ("gives up on a task within minutes, three rooms") and `openai/codestral-latest`
+  held six routing positions including a group primary.
+
+Both were recorded correctly and neither was applied, because a decision only reaches the routing when
+something re-plans - and nothing was watching the gap. A policy that is written and not applied is worse
+than one that was never written: it reads as done.
+
+This compares the two files and says what diverges. It changes nothing - the remedy is
+`model-plan --apply --write`, and whether to pay its restart is a decision for whoever reads this.
+
+    policy-drift              print the divergence, exit 1 if there is any
+    policy-drift --quiet      exit code only
+"""
+import argparse
+import io
+import os
+import sys
+import time
+
+import yaml
+
+for _base in (os.path.dirname(os.path.abspath(__file__)), "/usr/local/lib/free-llm", "/etc/litellm"):
+    if os.path.isfile(os.path.join(_base, "provider_map.py")):
+        sys.path.insert(0, _base)
+        break
+import provider_map                                                # noqa: E402
+import day_window                                                  # noqa: E402  (a provider's own calendar: a pause's date is read in it)
+import lane_policy                                                 # noqa: E402
+import lane_roles                                                  # noqa: E402  (what each lane is for)
+
+POLICY = "/etc/litellm/providers.yaml"
+CONFIG = "/etc/litellm/config.yaml"
+
+
+def load():
+    policy = lane_policy.normalise(yaml.safe_load(io.open(POLICY, encoding="utf-8").read()) or {})
+    config = yaml.safe_load(io.open(CONFIG, encoding="utf-8").read()) or {}
+    return policy, config
+
+
+def still_paused(name, rule, now):
+    """The same rule as the planner (`modelplan.quota.paused_now`): a pause is active while the PROVIDER's date (`day_window`) is before
+    its `retry_after`. On that date the basket is routed again, and complaining about it then made this tool disagree with the only
+    writer of the config for the whole of the pause's last day."""
+    if not isinstance(rule, dict):
+        return True                                                # no date: paused until somebody says so
+    until = str(rule.get("retry_after") or "")
+    return not (until and day_window.arrived(name, until, now))
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument("--quiet", action="store_true", help="exit code only")
+    args = parser.parse_args()
+
+    policy, config = load()
+    deployments = config.get("model_list") or []
+    say = (lambda text: None) if args.quiet else print
+
+    # The same set the planner plans from, and for the same reason this tool exists: it must not disagree
+    # with the only writer of the config. `enabled` is the panel's list of free baskets; a paid
+    # subscription is enabled by `paid: <name>: true` instead, and `model-plan` unions the two
+    # (`enabled |= paid_providers`). Reading only `enabled` made every opencode-go deployment a
+    # divergence - 20 to 22 of them on every run, every 30 minutes, none of them true - and the one real
+    # line in that list ("denied `minimax-m3` is still routed as `reasoning-paid-value`") was printed
+    # underneath them where nobody read it.
+    enabled = set(policy.get("enabled") or ())
+    enabled |= lane_policy.paid_accounts(policy)
+    paused = {name: rule for name, rule in (policy.get("paused") or {}).items()
+              if still_paused(name, rule, time.time())}
+    unfit = policy.get("agent_unfit") or {}
+    denied = policy.get("deny") or {}
+    # The lanes an agent runs a loop on (role `shape: loop`): `agent_unfit` is about those, not about `fast` or `bulk`.
+    loop_lanes = set(lane_roles.lanes_where(policy, "shape", "loop"))
+
+    problems = []
+
+    for item in deployments:
+        name = str(item.get("model_name") or "")
+        params = item.get("litellm_params") or {}
+        model = str(params.get("model") or "")
+        basket = provider_map.deployment_basket(params)   # `identity.of_params`: the endpoint first (twenty providers share `openai/`)
+
+        # `enabled` decides what may be planned at all, and this check never read it - so a provider
+        # taken out from the panel stayed routed and nothing noticed until the next plan.
+        if enabled and basket and basket not in enabled:
+            problems.append("`%s` is routed as `%s` but is not in `enabled`" % (basket, name))
+        if basket in paused:
+            rule = paused[basket] if isinstance(paused[basket], dict) else {}
+            problems.append("paused `%s` is still routed as `%s` (%s) - until %s: %s"
+                            % (basket, name, model.split("/")[-1],
+                               rule.get("retry_after", "?"), str(rule.get("reason", ""))[:80]))
+
+        lane = name.split("-fb")[0]
+        if lane in loop_lanes:
+            for pattern, reason in unfit.items():
+                if str(pattern) in model:
+                    # A tail position is defensible - an imperfect answer beats none. A head is not.
+                    where = "the head of" if "-fb" not in name else "in"
+                    if "-fb" not in name:
+                        problems.append("agent_unfit `%s` is %s `%s`: %s"
+                                        % (pattern, where, name, str(reason)[:80]))
+
+        bare = model.split("/")[-1]
+        for pattern, rule in denied.items():
+            if not lane_policy.deny_matches(pattern, rule, (bare,)):
+                continue
+            scope = (rule or {}) if isinstance(rule, dict) else {}
+            providers = scope.get("providers") or []
+            tiers = scope.get("tiers") or []
+            if providers and basket not in providers:
+                continue
+            if tiers and lane not in tiers:
+                continue
+            problems.append("denied `%s` is still routed as `%s`: %s"
+                            % (pattern, name, str(scope.get("reason", ""))[:80]))
+
+    # Everything above walks the deployments the config holds, so the one fault it could never see is a
+    # deployment that is not there: a lane with no `model_list` row at all is simply a lane this loop never
+    # visits, and it reported "the applied config obeys the policy". That is the worst state the config can
+    # be in. The proxy answers `Invalid model name passed in model=<lane>` to every caller of it, and a
+    # room dies on the first one - measured 2026-09-21, four refusals of `review` between 19:55 and 20:25
+    # EEST against key alias `<bridge key>`, and two of `reasoning` and `fast` at 19:38:12.
+    # Asked from the policy's side: every tier the policy names has to be reachable by its own name.
+    served = {str(item.get("model_name")) for item in deployments}
+    for lane in sorted(policy.get("tiers") or {}):
+        if lane not in served:
+            problems.append("lane `%s` has no deployment at all - the alias does not exist and every "
+                            "call to it is refused with `Invalid model name`" % lane)
+
+    if not problems:
+        say("  the applied config obeys the policy: %d deployments, %d paused basket(s), %d unfit "
+            "pattern(s), %d deny rule(s)" % (len(deployments), len(paused), len(unfit), len(denied)))
+        return 0
+
+    say("  %d divergence(s) between the policy and the applied config:" % len(problems))
+    for line in sorted(set(problems)):
+        say("    " + line)
+    say("  the remedy is `model-plan --apply --write` - which restarts the proxy, so it is a decision")
+    return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

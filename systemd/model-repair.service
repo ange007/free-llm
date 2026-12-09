@@ -1,0 +1,11 @@
+[Unit]
+Description=Repair a model tier that has stopped answering with tool calls
+After=network-online.target litellm.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/model-repair
+# A whole pass probes every tier, may re-plan and re-probe: minutes, not seconds. The kill is a guard against
+# a hung provider holding the timer, not a normal end.
+TimeoutStartSec=3600
+Nice=10

@@ -1,0 +1,233 @@
+#!/usr/bin/env python3
+"""Turn the catalog and the provider policy into the tier chains LiteLLM should route.
+
+`model-catalog` says what exists and how good it is; `providers.yaml` says which services we are willing to
+use and what each tier needs. This puts the two together and proposes, for every tier, a primary model and a
+fallback chain — the thing that was written by hand and then drifted, because a model disappearing or a
+provider being switched off leaves the chain pointing at nothing.
+
+Rules that come from measurement, not taste:
+
+  * a model under `min_context` cannot hold one step of agent work (~22k tokens of input) — excluded outright
+  * our own bench outranks any leaderboard: it tests the four things the roles actually need
+  * a chain never ends on a provider that can run out — the local model is the floor, always last
+  * the same provider twice in a row is not a fallback: when a provider is having a bad hour, every model
+    behind it fails together, which is exactly how the whole chain burned in one go
+
+Default is to print the plan and a diff against the live config. `--apply` writes config.yaml (keeping a
+backup), validates the YAML, and reloads the proxy. Nothing else in the config is touched: model_list entries
+are left as they are, only the tier aliases and `router_settings.fallbacks` are rewritten.
+"""
+import argparse
+import copy
+import datetime
+import io
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import time
+import urllib.parse
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+# Where the planner's siblings are, in this order and as ONE slice (a loop of insert(0) would reverse it): this file's own directory when it is
+# a checkout (it holds provider_map.py; an installed `modelplan/_entry.py` sits in a package directory, which must not be on the path - its
+# modules would shadow top-level names), then the gateway's directory and the library's, each when it exists. Resolution of a name both
+# hold is the gateway's first, as it always was. The two directories are written out here as well as in `modelplan.settings` (LITELLM_DIR,
+# LIB_DIR): the package that names them cannot be imported before they are on the path (tests/test_model_plan_shim.py holds the two equal).
+sys.path[0:0] = [_dir for _dir in (HERE if os.path.isfile(os.path.join(HERE, "provider_map.py")) else None, "/etc/litellm", "/usr/local/lib/free-llm")
+                 if _dir and os.path.isdir(_dir)]
+import provider_map                                                # noqa: E402
+import gateway_store                                                    # noqa: E402  (the only writer of config.yaml and providers.yaml)
+from gateway_store import resolvable_names, chain_row_absent, prune_chain_links, lane_chain  # noqa: E402,F401
+import lane_policy                                                 # noqa: E402  (the one reader of where a provider's models may be used: `lanes:`)
+import plan_gate                                                   # noqa: E402  (when a live lane member may be replaced: margin and dwell)
+import lane_roles                                                  # noqa: E402  (what each lane is for: one table keyed by role)
+try:
+    import free_tier                                              # noqa: E402  (a free tier behind a card: which models are free once an account answers, and its limits)
+except ImportError:                                               # the models stay as the registry's `free` says
+    free_tier = None
+try:
+    import plan_limits                                         # noqa: E402  (what each model's own 429s said its plan gives)
+except ImportError:                                               # the planner then plans by its declared capacities, and says so
+    plan_limits = None
+try:
+    import capability_carry                                       # noqa: E402  (tool calling inherited from the same model elsewhere, and its one probe)
+except ImportError:                                               # an inherited model is then never confirmed, so no lane that needs tool calls takes it
+    capability_carry = None
+try:
+    import quota_state                                            # noqa: E402  (the one quota state: used-up windows, scarce allowances, purses)
+except ImportError:                                               # then no window is known spent and only the registry says what is scarce
+    quota_state = None
+try:
+    import copilot_quota as plan_verdicts                         # noqa: E402  (the per-model verdict call of a provider whose quota says `verify: call`)
+except ImportError:                                               # then a tail is placed unverified, as before the verdicts existed
+    plan_verdicts = None
+
+# What has moved into the `modelplan` package (the planner split), re-exported so the code that is still here
+# and the tests keep calling it by the name they always did. the move tool (`--package modelplan`) keeps this block; the shim of
+# tests/conftest.py (`_PlannerModule`) writes a patch to both places. It shrinks to nothing at the shim exit (S13).
+# >>> modelplan re-exports (design section 4.1) >>>
+from modelplan.cli import *  # noqa: F401,F403
+from modelplan.write import *  # noqa: F401,F403
+from modelplan.preview import *  # noqa: F401,F403
+from modelplan.chain import *  # noqa: F401,F403
+from modelplan.audition import *  # noqa: F401,F403
+from modelplan.writer import *  # noqa: F401,F403
+from modelplan.stability import *  # noqa: F401,F403
+from modelplan.served import *  # noqa: F401,F403
+from modelplan.marked import *  # noqa: F401,F403
+from modelplan.ordering import *  # noqa: F401,F403
+from modelplan.lane_rules import *  # noqa: F401,F403
+from modelplan.eligibility import *  # noqa: F401,F403
+from modelplan.report import *  # noqa: F401,F403
+from modelplan.local import *  # noqa: F401,F403
+from modelplan.scoring import *  # noqa: F401,F403
+from modelplan.limits import *  # noqa: F401,F403
+from modelplan.rows import *  # noqa: F401,F403
+from modelplan.answering import *  # noqa: F401,F403
+from modelplan.evidence import *  # noqa: F401,F403
+from modelplan.quota import *  # noqa: F401,F403
+from modelplan.stores import *  # noqa: F401,F403
+from modelplan.state import *  # noqa: F401,F403
+from modelplan.settings import *  # noqa: F401,F403
+# <<< modelplan re-exports <<<
+
+# Which LiteLLM prefix, key variable and base URL a provider needs, which names one provider goes by and which providers
+# are the local floor are `provider_map`'s answers, read from the provider registry. A basket the registry does not know
+# is dropped with a message (`route_missing`), never routed by a table written here.
+
+
+# Which capability each role is judged on is the role's `category` (lane_roles): `code` on the coding rating, `review` and
+# `reasoning` on the general one (docs/plans/PLAN-code-lane-by-coding-evidence.md); `resolve_lane_rules` writes it into the tier.
+
+
+# << the-planner-reads-a-heads-latency-tail
+
+
+# << agent-lanes-survive-one-provider
+
+
+    # << agent-lanes-survive-one-provider
+
+
+# << bulk-is-scored-on-a-benchmark-its-own-requests-never-reach
+
+
+# << a-fim-only-model-headed-the-fast-chat-lane
+
+
+# << a-spent-allowance-is-planned-as-a-dead-provider
+
+
+# << gateway-p3
+
+
+# One context window for every local deployment. Ollama reloads a model
+# whenever num_ctx changes, so two rows asking for the same model with different windows evict each other:
+# measured, `fast-local` (32768) and `bulk-fb4` (no num_ctx, Ollama's 4096) made qwen3:4b reload on every
+# alternation and a call took 140-165 s against 3.9 s direct. 8192 holds every locally served request of
+# three days (all under 250 prompt tokens) with a wide margin. KV cache = 2 x layers x kv_heads x head_dim
+# x ctx x 2 bytes: qwen3:4b and qwen3:8b 1152 MiB at 8192 (4608 / 5760 MiB at 32768 / 40960),
+# qwen2.5-coder:7b 448 MiB. The output reserve is what `max_input_tokens` leaves of the window, so the
+# router's pre-call check sends a room prompt (p50 38,887 tokens) past the local rows instead of into them.
+
+
+# << provider-limits
+
+
+# << a-chain-has-no-wall-clock
+
+
+# << gateway-p2
+
+
+# << room-lanes-collapsed-to-one-deployment
+
+
+# << a-presiding-service-for-planning-and-review
+
+
+# << lane-membership-is-one-setting
+
+
+# << paid-money-is-spent-only-by-an-explicit-last-rung
+
+
+# << a-room-lane-head-has-a-day-and-a-provider-has-headroom
+
+
+# << docs/plans/PLAN-code-lane-by-coding-evidence.md
+
+
+# A lane of few calls that must be right (role `head_p95_max`: strong, review, reasoning, plan, lead, arbiter...) has a longer bound, so the strongest head
+# that answers leads even when it is slow (owner, 2026-10-07); policy `tiers.<lane>.head_p95_seconds` overrides. What a lane gives up
+# first when nothing clears both its floor and its bound is the role's `relax_first` (policy `tiers.<lane>.relax_first` overrides):
+# `code` runs many steps, so a somewhat weaker head beats a slow one there (owner, 2026-10-07); the others relax speed.
+
+
+# << the-planner-heads-room-lanes-with-weak-or-unrated-models
+
+
+# << agent-lanes-survive-one-provider
+
+
+# The lanes an agent runs a loop on are role `shape: loop`; `fast` and `bulk` are not: a model that abandons a hundred-step task is
+# still the right one for a title or a bulk pass. The lanes whose answer decides something (a plan, a review verdict, a dispute, a lead
+# call, the last rung of a ladder) are `shape: decisive`.
+
+
+# << gateway-rpm-two-levels
+
+
+# << provider-limits
+
+
+    # << provider-limits
+
+
+# ---------------------------------------------------------------------------------------------------
+# `paid: tail` (formerly the policy's `paid_fallback_only`) as a gate on the file, not a line in a report.
+#
+# The policy says `paid_fallback_only: [code, reasoning, review]` and nothing compared that to the config
+# being written. Measured 2026-09-22: `reasoning` carried `opencode-go` at weight 20 against 1 - 95.2% of
+# the lane - onto a subscription window that was 100% spent against its own 85% ceiling; by 14:20 all
+# three named lanes were led by it. Every call answered `Go usage limit exceeded` with a retry-after of
+# 1,714,456 s, which LiteLLM honours as a 19.8-day per-deployment cooldown. Three rooms died on it.
+#
+# Everything below asks the service, never the SDK prefix, through `provider_map.deployment_basket`: on this gateway
+# `openai/` is `https://opencode.ai/zen/go/v1` (paid) fifteen times and `https://api.llm7.io/v1` (free)
+# twice, so `primary.split("/")[0] == "openai"` - what health checks and `chain-audit` ask - calls a free
+# account paid and cannot tell the two apart. It also reads the whole chain rather than the primary: a
+# paid deployment at 5% of a lane is still not a fallback, and that is how `review` passed clean.
+
+
+# << only-two-providers-can-lead-an-agent-lane (M4)
+
+
+# << only-two-providers-can-lead-an-agent-lane (M3)
+
+
+# << room-lanes-collapsed-to-one-deployment
+
+
+# head hysteresis >>
+# Measured 2026-10-06 (independent review): lane heads changed 48 times in 54 h, so a room meets several models mid-task.
+# A planning pass compared with the live head on every run, and a half-point swing in a score moved it. A current head is
+# now replaced only when (1) the head failed (spent, unusable, resting, or a failure share over a threshold), or (2) the
+# challenger is better by a margin the planner itself calls a real difference AND the head has served the dwell (stable
+# lanes S2, owner 2026-10-11: 5 points, 24 h; `plan_gate`, policy `stability:`). The fallback members follow the same rule
+# (`hold_members`). The count of passes a challenger had won ("beaten_passes", store head-hold.json) is gone: the number of
+# passes per hour follows the triggers, so it was a clock that ran at the callers' speed.
+
+
+# << head hysteresis
+
+
+# << tests-on-model-plans-pure-selection-functions
+
+
+if __name__ == "__main__":
+    sys.exit(main())

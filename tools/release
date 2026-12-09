@@ -1,0 +1,24 @@
+#!/usr/bin/env -S python3 -I
+# -*- coding: utf-8 -*-
+"""release - the core's own tag-cutting tool (maintainers only: it is not installed on a gateway host).
+
+    tools/release describe [<rev>]                      0.4.0, or 0.4.0+5.g1a2b3c4d when <rev> is past its tag; on a tag also its private tag and public export commit
+    tools/release mark-green                            record that the full suite is green for this tree (what `cut` reads)
+    tools/release cut --candidate [patch|minor|major]   tag a clean, suite-green tree (--dry-run: every check, no change)
+    tools/release withdraw vX.Y.Z                       a candidate that failed: never offered, its number skipped
+    tools/release publish vX.Y.Z                        offer a verified tag to the mirror; to RELEASE_UPSTREAM (when set) it publishes a squashed export instead
+
+The logic is in tools/releasecut.py (the refusals of `cut`) and lib/release.py (semver, release.toml, tag checks). This file only reads the
+command line and the machine's facts. Environment: FREE_LLM_RELEASE_MIRROR (remote tags go to, default origin), RELEASE_UPSTREAM (the public remote for `publish`).
+The upstream never receives this repository's history: see docs/releasing.md, "The public export".
+"""
+import os
+import sys
+
+HERE = os.path.dirname(os.path.realpath(__file__))
+sys.path.insert(0, HERE)
+
+import releasecut  # noqa: E402
+
+if __name__ == "__main__":
+    sys.exit(releasecut.main(sys.argv[1:]))

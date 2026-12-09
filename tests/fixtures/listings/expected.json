@@ -1,0 +1,1989 @@
+{
+ "_note": "what the hand-written listing parsers of model-catalog (nim, openrouter, google, mistral, groq) and of the audit script that read the same listings made of the payloads beside this file, recorded 2026-11-10 before they were deleted: tests/registry-listing.py holds the registry's listing description to the same answer",
+ "audit": {
+  "google": [
+   "antigravity-preview-05-2026",
+   "antigravity-preview-09-2026",
+   "antigravity-preview-latest",
+   "deep-research-max-preview-04-2026",
+   "deep-research-preview-04-2026",
+   "deep-research-pro-preview-12-2025",
+   "gemini-2.5-computer-use-preview-10-2025",
+   "gemini-2.5-flash",
+   "gemini-2.5-flash-image",
+   "gemini-2.5-flash-lite",
+   "gemini-2.5-flash-preview-tts",
+   "gemini-2.5-pro",
+   "gemini-2.5-pro-preview-tts",
+   "gemini-3-flash-preview",
+   "gemini-3-pro-image",
+   "gemini-3-pro-image-preview",
+   "gemini-3.1-flash-image",
+   "gemini-3.1-flash-image-preview",
+   "gemini-3.1-flash-lite",
+   "gemini-3.1-flash-lite-image",
+   "gemini-3.1-flash-lite-preview",
+   "gemini-3.1-flash-tts-preview",
+   "gemini-3.1-pro-preview",
+   "gemini-3.1-pro-preview-customtools",
+   "gemini-3.5-flash",
+   "gemini-3.5-flash-lite",
+   "gemini-3.5-transcribe",
+   "gemini-3.6-flash",
+   "gemini-3.7-flash",
+   "gemini-3.8-flash",
+   "gemini-3.8-flash-lite-tts",
+   "gemini-3.8-flash-tts",
+   "gemini-4-argon",
+   "gemini-flash-latest",
+   "gemini-flash-lite-latest",
+   "gemini-nano-banana-2.1",
+   "gemini-omni-1.1-flash",
+   "gemini-omni-1.2-flash",
+   "gemini-omni-flash-preview",
+   "gemini-pro-latest",
+   "gemini-robotics-er-2-preview",
+   "gemma-4-26b-a4b-it",
+   "gemma-4-31b-it",
+   "lyria-3-clip-preview",
+   "lyria-3-pro-preview",
+   "lyria-3.5",
+   "nano-banana-pro-preview"
+  ],
+  "groq": [
+   "allam-2-7b",
+   "canopylabs/orpheus-arabic-saudi",
+   "canopylabs/orpheus-v1-english",
+   "meta-llama/llama-prompt-guard-2-22m",
+   "meta-llama/llama-prompt-guard-2-86m",
+   "openai/gpt-oss-120b",
+   "openai/gpt-oss-20b",
+   "openai/gpt-oss-safeguard-20b",
+   "qwen/qwen3.8-27b",
+   "whisper-large-v3",
+   "whisper-large-v3-turbo"
+  ],
+  "mistral": [
+   "codestral-2508",
+   "codestral-embed",
+   "codestral-embed-2505",
+   "codestral-latest",
+   "labs-leanstral-1-5",
+   "labs-leanstral-1-5-1",
+   "magistral-medium-latest",
+   "magistral-small-latest",
+   "ministral-14b-2512",
+   "ministral-14b-latest",
+   "ministral-3b-2512",
+   "ministral-3b-latest",
+   "ministral-8b-2512",
+   "ministral-8b-latest",
+   "mistral-code-fim-latest",
+   "mistral-code-latest",
+   "mistral-embed",
+   "mistral-embed-2312",
+   "mistral-large-4",
+   "mistral-large-4-0",
+   "mistral-medium",
+   "mistral-medium-2604",
+   "mistral-medium-3",
+   "mistral-medium-3-5",
+   "mistral-medium-3.5",
+   "mistral-medium-latest",
+   "mistral-moderation-2603",
+   "mistral-ocr-2512",
+   "mistral-ocr-3",
+   "mistral-ocr-3-0",
+   "mistral-ocr-4",
+   "mistral-ocr-4-1",
+   "mistral-ocr-latest",
+   "mistral-small-2603",
+   "mistral-small-latest",
+   "mistral-vibe-cli-fast",
+   "mistral-vibe-cli-latest",
+   "mistral-vibe-cli-with-tools",
+   "voxtral-mini-2602",
+   "voxtral-mini-latest",
+   "voxtral-mini-realtime-2602",
+   "voxtral-mini-realtime-latest",
+   "voxtral-mini-transcribe-3",
+   "voxtral-mini-transcribe-3-0",
+   "voxtral-mini-transcribe-realtime-2602",
+   "voxtral-mini-transcribe-realtime-3",
+   "voxtral-mini-transcribe-realtime-3-0",
+   "voxtral-small-2507",
+   "voxtral-small-latest",
+   "voxtral-small-transcribe-3"
+  ],
+  "nim": [
+   "01-ai/yi-large",
+   "adept/fuyu-8b",
+   "ai21labs/jamba-1.5-large-instruct",
+   "aisingapore/sea-lion-7b-instruct",
+   "bigcode/starcoder2-15b",
+   "databricks/dbrx-instruct",
+   "deepseek-ai/deepseek-coder-6.7b-instruct",
+   "deepseek-ai/deepseek-v4.1-flash",
+   "google/codegemma-1.1-7b",
+   "google/codegemma-7b",
+   "google/deplot",
+   "google/diffusiongemma-26b-a4b-it",
+   "google/gemma-2b",
+   "google/gemma-3-12b-it",
+   "google/gemma-3-4b-it",
+   "google/gemma-4-31b-it",
+   "google/recurrentgemma-2b",
+   "ibm/granite-3.0-3b-a800m-instruct",
+   "ibm/granite-3.0-8b-instruct",
+   "ibm/granite-34b-code-instruct",
+   "ibm/granite-8b-code-instruct",
+   "meta/codellama-70b",
+   "meta/llama-3.2-90b-vision-instruct",
+   "meta/llama-guard-4-12b",
+   "meta/llama2-70b",
+   "meta/muse-glimmer-30b",
+   "microsoft/kosmos-2",
+   "microsoft/phi-3-vision-128k-instruct",
+   "microsoft/phi-3.5-moe-instruct",
+   "minimaxai/minimax-m3.1-flash",
+   "mistralai/codestral-22b-instruct-v0.1",
+   "mistralai/mistral-7b-instruct-v0.3",
+   "mistralai/mistral-large",
+   "mistralai/mistral-large-2-instruct",
+   "mistralai/mistral-large-4-1t-a52b",
+   "mistralai/mixtral-8x22b-v0.1",
+   "moonshotai/kimi-k2.6",
+   "nv-mistralai/mistral-nemo-12b-instruct",
+   "nvidia/ai-synthetic-video-detector",
+   "nvidia/cosmos-reason2-8b",
+   "nvidia/embed-qa-4",
+   "nvidia/ising-calibration-1.5-31b",
+   "nvidia/llama-3.1-nemoguard-8b-content-safety",
+   "nvidia/llama-3.1-nemoguard-8b-topic-control",
+   "nvidia/llama-3.1-nemotron-51b-instruct",
+   "nvidia/llama-3.1-nemotron-70b-instruct",
+   "nvidia/llama-3.1-nemotron-safety-guard-8b-v3",
+   "nvidia/llama-3.1-nemotron-ultra-253b-v1",
+   "nvidia/llama-3.2-nemoretriever-1b-vlm-embed-v1",
+   "nvidia/llama-3.2-nv-embedqa-1b-v1"
+  ],
+  "openrouter": [
+   "aion-labs/aion-3.5",
+   "aion-labs/aion-3.5-mini",
+   "anthropic/claude-fable-5.2",
+   "anthropic/claude-fable-5.2:batch",
+   "anthropic/claude-haiku-5.5",
+   "anthropic/claude-haiku-5.5:batch",
+   "anthropic/claude-sonnet-5.5",
+   "anthropic/claude-sonnet-5.5:batch",
+   "cohere/command-a-plus",
+   "deepseek/deepseek-v4.1-flash-1017",
+   "deepseek/deepseek-v4.1-flash-1017:batch",
+   "elorian/glimpse",
+   "fireworks/ember-1",
+   "google/gemini-4-argon",
+   "google/gemini-4-argon:batch",
+   "google/gemini-nano-banana-2.1",
+   "google/gemini-omni-1.1-flash",
+   "google/gemini-omni-1.2-flash",
+   "inclusionai/ling-3.1-flash",
+   "liquid/lfm-2.5-24b-a2b",
+   "liquid/lfm-3-1.7b",
+   "liquid/lfm-3-1.7b:free",
+   "meta/muse-ember",
+   "meta/muse-spark-open",
+   "meta/muse-wonder",
+   "minimax/minimax-m3.1-flash",
+   "mistralai/mistral-large-4-0",
+   "moondream/moondream3-preview",
+   "moondream/moondream3.1-9b-a2b",
+   "moonshotai/kimi-k3.1-pro",
+   "nvidia/nemotron-3.5-super-vl",
+   "nvidia/nemotron-3.5-super-vl:free",
+   "openai/gpt-6-luna-pro",
+   "openai/gpt-6.1-sol",
+   "openai/gpt-6.1-sol-pro",
+   "openai/gpt-6.1-sol-pro:batch",
+   "openai/gpt-6.1-sol:batch",
+   "openai/gpt-6.1-terra",
+   "openai/gpt-6.1-terra-pro",
+   "openai/gpt-6.1-terra-pro:batch",
+   "openai/gpt-6.1-terra:batch",
+   "particle-ai/particle-1",
+   "perceptron/perceptron-mk1.5",
+   "prism-ml/ternary-bonsai-2-9b",
+   "qwen/qwen3.8-max-prime",
+   "recursive/flint-v1.0:free",
+   "reflection/beam-1.0-501b-a23b",
+   "ricursiveai/ripple-65b-preview",
+   "scaledown/extract",
+   "scaledown/summarize",
+   "stepfun/step-5-preview",
+   "tencent/hy4",
+   "thinkingmachines/inkling-2-small:free",
+   "unbiased/pareto-26.10",
+   "unbiased/pareto-26.9",
+   "upstage/solar-mini4",
+   "xingchen-agi/xing4.0-29b-a4b:free",
+   "z-ai/glm-5.3-flashx-legal",
+   "z-ai/glm-5.3-prime",
+   "~unbiased/pareto-latest"
+  ]
+ },
+ "catalog": {
+  "google": [
+   {
+    "context": 1048576,
+    "free": null,
+    "id": "gemini-2.5-flash",
+    "price_in": null,
+    "price_out": null,
+    "provider": "google"
+   },
+   {
+    "context": 1048576,
+    "free": null,
+    "id": "gemini-2.5-pro",
+    "price_in": null,
+    "price_out": null,
+    "provider": "google"
+   },
+   {
+    "context": 8192,
+    "free": null,
+    "id": "gemini-2.5-flash-preview-tts",
+    "price_in": null,
+    "price_out": null,
+    "provider": "google"
+   },
+   {
+    "context": 8192,
+    "free": null,
+    "id": "gemini-2.5-pro-preview-tts",
+    "price_in": null,
+    "price_out": null,
+    "provider": "google"
+   },
+   {
+    "context": 262144,
+    "free": null,
+    "id": "gemma-4-26b-a4b-it",
+    "price_in": null,
+    "price_out": null,
+    "provider": "google"
+   },
+   {
+    "context": 262144,
+    "free": null,
+    "id": "gemma-4-31b-it",
+    "price_in": null,
+    "price_out": null,
+    "provider": "google"
+   },
+   {
+    "context": 1048576,
+    "free": null,
+    "id": "gemini-flash-latest",
+    "price_in": null,
+    "price_out": null,
+    "provider": "google"
+   },
+   {
+    "context": 1048576,
+    "free": null,
+    "id": "gemini-flash-lite-latest",
+    "price_in": null,
+    "price_out": null,
+    "provider": "google"
+   },
+   {
+    "context": 1048576,
+    "free": null,
+    "id": "gemini-pro-latest",
+    "price_in": null,
+    "price_out": null,
+    "provider": "google"
+   },
+   {
+    "context": 1048576,
+    "free": null,
+    "id": "gemini-2.5-flash-lite",
+    "price_in": null,
+    "price_out": null,
+    "provider": "google"
+   },
+   {
+    "context": 32768,
+    "free": null,
+    "id": "gemini-2.5-flash-image",
+    "price_in": null,
+    "price_out": null,
+    "provider": "google"
+   },
+   {
+    "context": 1048576,
+    "free": null,
+    "id": "gemini-3-flash-preview",
+    "price_in": null,
+    "price_out": null,
+    "provider": "google"
+   },
+   {
+    "context": 1048576,
+    "free": null,
+    "id": "gemini-3.1-pro-preview",
+    "price_in": null,
+    "price_out": null,
+    "provider": "google"
+   },
+   {
+    "context": 1048576,
+    "free": null,
+    "id": "gemini-3.1-pro-preview-customtools",
+    "price_in": null,
+    "price_out": null,
+    "provider": "google"
+   },
+   {
+    "context": 1048576,
+    "free": null,
+    "id": "gemini-3.1-flash-lite-preview",
+    "price_in": null,
+    "price_out": null,
+    "provider": "google"
+   },
+   {
+    "context": 1048576,
+    "free": null,
+    "id": "gemini-3.1-flash-lite",
+    "price_in": null,
+    "price_out": null,
+    "provider": "google"
+   },
+   {
+    "context": 131072,
+    "free": null,
+    "id": "gemini-3-pro-image-preview",
+    "price_in": null,
+    "price_out": null,
+    "provider": "google"
+   },
+   {
+    "context": 131072,
+    "free": null,
+    "id": "gemini-3-pro-image",
+    "price_in": null,
+    "price_out": null,
+    "provider": "google"
+   },
+   {
+    "context": 131072,
+    "free": null,
+    "id": "nano-banana-pro-preview",
+    "price_in": null,
+    "price_out": null,
+    "provider": "google"
+   },
+   {
+    "context": 65536,
+    "free": null,
+    "id": "gemini-3.1-flash-image-preview",
+    "price_in": null,
+    "price_out": null,
+    "provider": "google"
+   },
+   {
+    "context": 65536,
+    "free": null,
+    "id": "gemini-3.1-flash-image",
+    "price_in": null,
+    "price_out": null,
+    "provider": "google"
+   },
+   {
+    "context": 65536,
+    "free": null,
+    "id": "gemini-3.1-flash-lite-image",
+    "price_in": null,
+    "price_out": null,
+    "provider": "google"
+   },
+   {
+    "context": 65536,
+    "free": null,
+    "id": "gemini-nano-banana-2.1",
+    "price_in": null,
+    "price_out": null,
+    "provider": "google"
+   },
+   {
+    "context": 1048576,
+    "free": null,
+    "id": "gemini-3.5-flash",
+    "price_in": null,
+    "price_out": null,
+    "provider": "google"
+   },
+   {
+    "context": 1048576,
+    "free": null,
+    "id": "gemini-3.5-flash-lite",
+    "price_in": null,
+    "price_out": null,
+    "provider": "google"
+   },
+   {
+    "context": 131072,
+    "free": null,
+    "id": "gemini-omni-flash-preview",
+    "price_in": null,
+    "price_out": null,
+    "provider": "google"
+   },
+   {
+    "context": 131072,
+    "free": null,
+    "id": "gemini-omni-1.1-flash",
+    "price_in": null,
+    "price_out": null,
+    "provider": "google"
+   },
+   {
+    "context": 131072,
+    "free": null,
+    "id": "gemini-omni-1.2-flash",
+    "price_in": null,
+    "price_out": null,
+    "provider": "google"
+   },
+   {
+    "context": 98304,
+    "free": null,
+    "id": "gemini-3.5-transcribe",
+    "price_in": null,
+    "price_out": null,
+    "provider": "google"
+   },
+   {
+    "context": 1048576,
+    "free": null,
+    "id": "gemini-3.6-flash",
+    "price_in": null,
+    "price_out": null,
+    "provider": "google"
+   },
+   {
+    "context": 1048576,
+    "free": null,
+    "id": "gemini-3.7-flash",
+    "price_in": null,
+    "price_out": null,
+    "provider": "google"
+   },
+   {
+    "context": 1048576,
+    "free": null,
+    "id": "gemini-3.8-flash",
+    "price_in": null,
+    "price_out": null,
+    "provider": "google"
+   },
+   {
+    "context": 1048576,
+    "free": null,
+    "id": "gemini-4-argon",
+    "price_in": null,
+    "price_out": null,
+    "provider": "google"
+   },
+   {
+    "context": 1048576,
+    "free": null,
+    "id": "lyria-3-clip-preview",
+    "price_in": null,
+    "price_out": null,
+    "provider": "google"
+   },
+   {
+    "context": 1048576,
+    "free": null,
+    "id": "lyria-3-pro-preview",
+    "price_in": null,
+    "price_out": null,
+    "provider": "google"
+   },
+   {
+    "context": 1048576,
+    "free": null,
+    "id": "lyria-3.5",
+    "price_in": null,
+    "price_out": null,
+    "provider": "google"
+   },
+   {
+    "context": 8192,
+    "free": null,
+    "id": "gemini-3.1-flash-tts-preview",
+    "price_in": null,
+    "price_out": null,
+    "provider": "google"
+   },
+   {
+    "context": 8192,
+    "free": null,
+    "id": "gemini-3.8-flash-tts",
+    "price_in": null,
+    "price_out": null,
+    "provider": "google"
+   },
+   {
+    "context": 8192,
+    "free": null,
+    "id": "gemini-3.8-flash-lite-tts",
+    "price_in": null,
+    "price_out": null,
+    "provider": "google"
+   },
+   {
+    "context": 131072,
+    "free": null,
+    "id": "gemini-robotics-er-2-preview",
+    "price_in": null,
+    "price_out": null,
+    "provider": "google"
+   },
+   {
+    "context": 131072,
+    "free": null,
+    "id": "gemini-2.5-computer-use-preview-10-2025",
+    "price_in": null,
+    "price_out": null,
+    "provider": "google"
+   },
+   {
+    "context": 1048576,
+    "free": null,
+    "id": "antigravity-preview-05-2026",
+    "price_in": null,
+    "price_out": null,
+    "provider": "google"
+   },
+   {
+    "context": 1048576,
+    "free": null,
+    "id": "antigravity-preview-09-2026",
+    "price_in": null,
+    "price_out": null,
+    "provider": "google"
+   },
+   {
+    "context": 1048576,
+    "free": null,
+    "id": "antigravity-preview-latest",
+    "price_in": null,
+    "price_out": null,
+    "provider": "google"
+   },
+   {
+    "context": 1048576,
+    "free": null,
+    "id": "deep-research-max-preview-04-2026",
+    "price_in": null,
+    "price_out": null,
+    "provider": "google"
+   },
+   {
+    "context": 1048576,
+    "free": null,
+    "id": "deep-research-preview-04-2026",
+    "price_in": null,
+    "price_out": null,
+    "provider": "google"
+   },
+   {
+    "context": 1048576,
+    "free": null,
+    "id": "deep-research-pro-preview-12-2025",
+    "price_in": null,
+    "price_out": null,
+    "provider": "google"
+   }
+  ],
+  "groq": [
+   {
+    "context": 131072,
+    "free": null,
+    "id": "openai/gpt-oss-120b",
+    "price_in": null,
+    "price_out": null,
+    "provider": "groq"
+   },
+   {
+    "context": 131072,
+    "free": null,
+    "id": "qwen/qwen3.8-27b",
+    "price_in": null,
+    "price_out": null,
+    "provider": "groq"
+   },
+   {
+    "context": 4000,
+    "free": null,
+    "id": "canopylabs/orpheus-arabic-saudi",
+    "price_in": null,
+    "price_out": null,
+    "provider": "groq"
+   },
+   {
+    "context": 448,
+    "free": null,
+    "id": "whisper-large-v3-turbo",
+    "price_in": null,
+    "price_out": null,
+    "provider": "groq"
+   },
+   {
+    "context": 448,
+    "free": null,
+    "id": "whisper-large-v3",
+    "price_in": null,
+    "price_out": null,
+    "provider": "groq"
+   },
+   {
+    "context": 512,
+    "free": null,
+    "id": "meta-llama/llama-prompt-guard-2-22m",
+    "price_in": null,
+    "price_out": null,
+    "provider": "groq"
+   },
+   {
+    "context": 4000,
+    "free": null,
+    "id": "canopylabs/orpheus-v1-english",
+    "price_in": null,
+    "price_out": null,
+    "provider": "groq"
+   },
+   {
+    "context": 512,
+    "free": null,
+    "id": "meta-llama/llama-prompt-guard-2-86m",
+    "price_in": null,
+    "price_out": null,
+    "provider": "groq"
+   },
+   {
+    "context": 131072,
+    "free": null,
+    "id": "openai/gpt-oss-20b",
+    "price_in": null,
+    "price_out": null,
+    "provider": "groq"
+   },
+   {
+    "context": 4096,
+    "free": null,
+    "id": "allam-2-7b",
+    "price_in": null,
+    "price_out": null,
+    "provider": "groq"
+   },
+   {
+    "context": 131072,
+    "free": null,
+    "id": "openai/gpt-oss-safeguard-20b",
+    "price_in": null,
+    "price_out": null,
+    "provider": "groq"
+   }
+  ],
+  "mistral": [
+   {
+    "context": 256000,
+    "free": null,
+    "id": "codestral-2508",
+    "price_in": null,
+    "price_out": null,
+    "provider": "mistral"
+   },
+   {
+    "context": 256000,
+    "free": null,
+    "id": "codestral-latest",
+    "price_in": null,
+    "price_out": null,
+    "provider": "mistral"
+   },
+   {
+    "context": 256000,
+    "free": null,
+    "id": "mistral-code-latest",
+    "price_in": null,
+    "price_out": null,
+    "provider": "mistral"
+   },
+   {
+    "context": 256000,
+    "free": null,
+    "id": "mistral-code-fim-latest",
+    "price_in": null,
+    "price_out": null,
+    "provider": "mistral"
+   },
+   {
+    "context": 262144,
+    "free": null,
+    "id": "labs-leanstral-1-5-1",
+    "price_in": null,
+    "price_out": null,
+    "provider": "mistral"
+   },
+   {
+    "context": 262144,
+    "free": null,
+    "id": "labs-leanstral-1-5",
+    "price_in": null,
+    "price_out": null,
+    "provider": "mistral"
+   },
+   {
+    "context": 262144,
+    "free": null,
+    "id": "ministral-14b-2512",
+    "price_in": null,
+    "price_out": null,
+    "provider": "mistral"
+   },
+   {
+    "context": 262144,
+    "free": null,
+    "id": "ministral-14b-latest",
+    "price_in": null,
+    "price_out": null,
+    "provider": "mistral"
+   },
+   {
+    "context": 131072,
+    "free": null,
+    "id": "ministral-3b-2512",
+    "price_in": null,
+    "price_out": null,
+    "provider": "mistral"
+   },
+   {
+    "context": 131072,
+    "free": null,
+    "id": "ministral-3b-latest",
+    "price_in": null,
+    "price_out": null,
+    "provider": "mistral"
+   },
+   {
+    "context": 262144,
+    "free": null,
+    "id": "ministral-8b-2512",
+    "price_in": null,
+    "price_out": null,
+    "provider": "mistral"
+   },
+   {
+    "context": 262144,
+    "free": null,
+    "id": "ministral-8b-latest",
+    "price_in": null,
+    "price_out": null,
+    "provider": "mistral"
+   },
+   {
+    "context": 1048576,
+    "free": null,
+    "id": "mistral-large-4",
+    "price_in": null,
+    "price_out": null,
+    "provider": "mistral"
+   },
+   {
+    "context": 1048576,
+    "free": null,
+    "id": "mistral-large-4-0",
+    "price_in": null,
+    "price_out": null,
+    "provider": "mistral"
+   },
+   {
+    "context": 262144,
+    "free": null,
+    "id": "mistral-medium-latest",
+    "price_in": null,
+    "price_out": null,
+    "provider": "mistral"
+   },
+   {
+    "context": 262144,
+    "free": null,
+    "id": "mistral-medium",
+    "price_in": null,
+    "price_out": null,
+    "provider": "mistral"
+   },
+   {
+    "context": 262144,
+    "free": null,
+    "id": "mistral-medium-3-5",
+    "price_in": null,
+    "price_out": null,
+    "provider": "mistral"
+   },
+   {
+    "context": 262144,
+    "free": null,
+    "id": "mistral-medium-3.5",
+    "price_in": null,
+    "price_out": null,
+    "provider": "mistral"
+   },
+   {
+    "context": 262144,
+    "free": null,
+    "id": "mistral-medium-3",
+    "price_in": null,
+    "price_out": null,
+    "provider": "mistral"
+   },
+   {
+    "context": 262144,
+    "free": null,
+    "id": "mistral-medium-2604",
+    "price_in": null,
+    "price_out": null,
+    "provider": "mistral"
+   },
+   {
+    "context": 262144,
+    "free": null,
+    "id": "mistral-vibe-cli-latest",
+    "price_in": null,
+    "price_out": null,
+    "provider": "mistral"
+   },
+   {
+    "context": 262144,
+    "free": null,
+    "id": "mistral-vibe-cli-with-tools",
+    "price_in": null,
+    "price_out": null,
+    "provider": "mistral"
+   },
+   {
+    "context": 262144,
+    "free": null,
+    "id": "magistral-medium-latest",
+    "price_in": null,
+    "price_out": null,
+    "provider": "mistral"
+   },
+   {
+    "context": 262144,
+    "free": null,
+    "id": "mistral-small-2603",
+    "price_in": null,
+    "price_out": null,
+    "provider": "mistral"
+   },
+   {
+    "context": 262144,
+    "free": null,
+    "id": "mistral-small-latest",
+    "price_in": null,
+    "price_out": null,
+    "provider": "mistral"
+   },
+   {
+    "context": 262144,
+    "free": null,
+    "id": "mistral-vibe-cli-fast",
+    "price_in": null,
+    "price_out": null,
+    "provider": "mistral"
+   },
+   {
+    "context": 262144,
+    "free": null,
+    "id": "magistral-small-latest",
+    "price_in": null,
+    "price_out": null,
+    "provider": "mistral"
+   },
+   {
+    "context": 32768,
+    "free": null,
+    "id": "voxtral-small-2507",
+    "price_in": null,
+    "price_out": null,
+    "provider": "mistral"
+   },
+   {
+    "context": 32768,
+    "free": null,
+    "id": "voxtral-small-latest",
+    "price_in": null,
+    "price_out": null,
+    "provider": "mistral"
+   },
+   {
+    "context": 8192,
+    "free": null,
+    "id": "codestral-embed",
+    "price_in": null,
+    "price_out": null,
+    "provider": "mistral"
+   },
+   {
+    "context": 8192,
+    "free": null,
+    "id": "codestral-embed-2505",
+    "price_in": null,
+    "price_out": null,
+    "provider": "mistral"
+   },
+   {
+    "context": 8192,
+    "free": null,
+    "id": "mistral-embed-2312",
+    "price_in": null,
+    "price_out": null,
+    "provider": "mistral"
+   },
+   {
+    "context": 8192,
+    "free": null,
+    "id": "mistral-embed",
+    "price_in": null,
+    "price_out": null,
+    "provider": "mistral"
+   },
+   {
+    "context": 131071,
+    "free": null,
+    "id": "mistral-moderation-2603",
+    "price_in": null,
+    "price_out": null,
+    "provider": "mistral"
+   },
+   {
+    "context": 16384,
+    "free": null,
+    "id": "mistral-ocr-2512",
+    "price_in": null,
+    "price_out": null,
+    "provider": "mistral"
+   },
+   {
+    "context": 16384,
+    "free": null,
+    "id": "mistral-ocr-3-0",
+    "price_in": null,
+    "price_out": null,
+    "provider": "mistral"
+   },
+   {
+    "context": 16384,
+    "free": null,
+    "id": "mistral-ocr-3",
+    "price_in": null,
+    "price_out": null,
+    "provider": "mistral"
+   },
+   {
+    "context": 16384,
+    "free": null,
+    "id": "mistral-ocr-latest",
+    "price_in": null,
+    "price_out": null,
+    "provider": "mistral"
+   },
+   {
+    "context": 16384,
+    "free": null,
+    "id": "mistral-ocr-4",
+    "price_in": null,
+    "price_out": null,
+    "provider": "mistral"
+   },
+   {
+    "context": 16384,
+    "free": null,
+    "id": "mistral-ocr-4-1",
+    "price_in": null,
+    "price_out": null,
+    "provider": "mistral"
+   },
+   {
+    "context": 16384,
+    "free": null,
+    "id": "voxtral-mini-2602",
+    "price_in": null,
+    "price_out": null,
+    "provider": "mistral"
+   },
+   {
+    "context": 16384,
+    "free": null,
+    "id": "voxtral-mini-latest",
+    "price_in": null,
+    "price_out": null,
+    "provider": "mistral"
+   },
+   {
+    "context": 65536,
+    "free": null,
+    "id": "voxtral-mini-transcribe-3",
+    "price_in": null,
+    "price_out": null,
+    "provider": "mistral"
+   },
+   {
+    "context": 65536,
+    "free": null,
+    "id": "voxtral-mini-transcribe-3-0",
+    "price_in": null,
+    "price_out": null,
+    "provider": "mistral"
+   },
+   {
+    "context": 32768,
+    "free": null,
+    "id": "voxtral-mini-transcribe-realtime-2602",
+    "price_in": null,
+    "price_out": null,
+    "provider": "mistral"
+   },
+   {
+    "context": 32768,
+    "free": null,
+    "id": "voxtral-mini-realtime-2602",
+    "price_in": null,
+    "price_out": null,
+    "provider": "mistral"
+   },
+   {
+    "context": 32768,
+    "free": null,
+    "id": "voxtral-mini-realtime-latest",
+    "price_in": null,
+    "price_out": null,
+    "provider": "mistral"
+   },
+   {
+    "context": 65536,
+    "free": null,
+    "id": "voxtral-mini-transcribe-realtime-3",
+    "price_in": null,
+    "price_out": null,
+    "provider": "mistral"
+   },
+   {
+    "context": 65536,
+    "free": null,
+    "id": "voxtral-mini-transcribe-realtime-3-0",
+    "price_in": null,
+    "price_out": null,
+    "provider": "mistral"
+   },
+   {
+    "context": 65536,
+    "free": null,
+    "id": "voxtral-small-transcribe-3",
+    "price_in": null,
+    "price_out": null,
+    "provider": "mistral"
+   }
+  ],
+  "nim": [
+   {
+    "context": 0,
+    "free": null,
+    "id": "01-ai/yi-large",
+    "price_in": null,
+    "price_out": null,
+    "provider": "nim"
+   },
+   {
+    "context": 0,
+    "free": null,
+    "id": "adept/fuyu-8b",
+    "price_in": null,
+    "price_out": null,
+    "provider": "nim"
+   },
+   {
+    "context": 0,
+    "free": null,
+    "id": "ai21labs/jamba-1.5-large-instruct",
+    "price_in": null,
+    "price_out": null,
+    "provider": "nim"
+   },
+   {
+    "context": 0,
+    "free": null,
+    "id": "aisingapore/sea-lion-7b-instruct",
+    "price_in": null,
+    "price_out": null,
+    "provider": "nim"
+   },
+   {
+    "context": 0,
+    "free": null,
+    "id": "bigcode/starcoder2-15b",
+    "price_in": null,
+    "price_out": null,
+    "provider": "nim"
+   },
+   {
+    "context": 0,
+    "free": null,
+    "id": "databricks/dbrx-instruct",
+    "price_in": null,
+    "price_out": null,
+    "provider": "nim"
+   },
+   {
+    "context": 0,
+    "free": null,
+    "id": "deepseek-ai/deepseek-coder-6.7b-instruct",
+    "price_in": null,
+    "price_out": null,
+    "provider": "nim"
+   },
+   {
+    "context": 0,
+    "free": null,
+    "id": "deepseek-ai/deepseek-v4.1-flash",
+    "price_in": null,
+    "price_out": null,
+    "provider": "nim"
+   },
+   {
+    "context": 0,
+    "free": null,
+    "id": "google/codegemma-1.1-7b",
+    "price_in": null,
+    "price_out": null,
+    "provider": "nim"
+   },
+   {
+    "context": 0,
+    "free": null,
+    "id": "google/codegemma-7b",
+    "price_in": null,
+    "price_out": null,
+    "provider": "nim"
+   },
+   {
+    "context": 0,
+    "free": null,
+    "id": "google/deplot",
+    "price_in": null,
+    "price_out": null,
+    "provider": "nim"
+   },
+   {
+    "context": 0,
+    "free": null,
+    "id": "google/diffusiongemma-26b-a4b-it",
+    "price_in": null,
+    "price_out": null,
+    "provider": "nim"
+   },
+   {
+    "context": 0,
+    "free": null,
+    "id": "google/gemma-2b",
+    "price_in": null,
+    "price_out": null,
+    "provider": "nim"
+   },
+   {
+    "context": 0,
+    "free": null,
+    "id": "google/gemma-3-12b-it",
+    "price_in": null,
+    "price_out": null,
+    "provider": "nim"
+   },
+   {
+    "context": 0,
+    "free": null,
+    "id": "google/gemma-3-4b-it",
+    "price_in": null,
+    "price_out": null,
+    "provider": "nim"
+   },
+   {
+    "context": 0,
+    "free": null,
+    "id": "google/gemma-4-31b-it",
+    "price_in": null,
+    "price_out": null,
+    "provider": "nim"
+   },
+   {
+    "context": 0,
+    "free": null,
+    "id": "google/recurrentgemma-2b",
+    "price_in": null,
+    "price_out": null,
+    "provider": "nim"
+   },
+   {
+    "context": 0,
+    "free": null,
+    "id": "ibm/granite-3.0-3b-a800m-instruct",
+    "price_in": null,
+    "price_out": null,
+    "provider": "nim"
+   },
+   {
+    "context": 0,
+    "free": null,
+    "id": "ibm/granite-3.0-8b-instruct",
+    "price_in": null,
+    "price_out": null,
+    "provider": "nim"
+   },
+   {
+    "context": 0,
+    "free": null,
+    "id": "ibm/granite-34b-code-instruct",
+    "price_in": null,
+    "price_out": null,
+    "provider": "nim"
+   },
+   {
+    "context": 0,
+    "free": null,
+    "id": "ibm/granite-8b-code-instruct",
+    "price_in": null,
+    "price_out": null,
+    "provider": "nim"
+   },
+   {
+    "context": 0,
+    "free": null,
+    "id": "meta/codellama-70b",
+    "price_in": null,
+    "price_out": null,
+    "provider": "nim"
+   },
+   {
+    "context": 0,
+    "free": null,
+    "id": "meta/llama-3.2-90b-vision-instruct",
+    "price_in": null,
+    "price_out": null,
+    "provider": "nim"
+   },
+   {
+    "context": 0,
+    "free": null,
+    "id": "meta/llama-guard-4-12b",
+    "price_in": null,
+    "price_out": null,
+    "provider": "nim"
+   },
+   {
+    "context": 0,
+    "free": null,
+    "id": "meta/llama2-70b",
+    "price_in": null,
+    "price_out": null,
+    "provider": "nim"
+   },
+   {
+    "context": 0,
+    "free": null,
+    "id": "meta/muse-glimmer-30b",
+    "price_in": null,
+    "price_out": null,
+    "provider": "nim"
+   },
+   {
+    "context": 0,
+    "free": null,
+    "id": "microsoft/kosmos-2",
+    "price_in": null,
+    "price_out": null,
+    "provider": "nim"
+   },
+   {
+    "context": 0,
+    "free": null,
+    "id": "microsoft/phi-3-vision-128k-instruct",
+    "price_in": null,
+    "price_out": null,
+    "provider": "nim"
+   },
+   {
+    "context": 0,
+    "free": null,
+    "id": "microsoft/phi-3.5-moe-instruct",
+    "price_in": null,
+    "price_out": null,
+    "provider": "nim"
+   },
+   {
+    "context": 0,
+    "free": null,
+    "id": "minimaxai/minimax-m3.1-flash",
+    "price_in": null,
+    "price_out": null,
+    "provider": "nim"
+   },
+   {
+    "context": 0,
+    "free": null,
+    "id": "mistralai/codestral-22b-instruct-v0.1",
+    "price_in": null,
+    "price_out": null,
+    "provider": "nim"
+   },
+   {
+    "context": 0,
+    "free": null,
+    "id": "mistralai/mistral-7b-instruct-v0.3",
+    "price_in": null,
+    "price_out": null,
+    "provider": "nim"
+   },
+   {
+    "context": 0,
+    "free": null,
+    "id": "mistralai/mistral-large",
+    "price_in": null,
+    "price_out": null,
+    "provider": "nim"
+   },
+   {
+    "context": 0,
+    "free": null,
+    "id": "mistralai/mistral-large-2-instruct",
+    "price_in": null,
+    "price_out": null,
+    "provider": "nim"
+   },
+   {
+    "context": 0,
+    "free": null,
+    "id": "mistralai/mistral-large-4-1t-a52b",
+    "price_in": null,
+    "price_out": null,
+    "provider": "nim"
+   },
+   {
+    "context": 0,
+    "free": null,
+    "id": "mistralai/mixtral-8x22b-v0.1",
+    "price_in": null,
+    "price_out": null,
+    "provider": "nim"
+   },
+   {
+    "context": 0,
+    "free": null,
+    "id": "moonshotai/kimi-k2.6",
+    "price_in": null,
+    "price_out": null,
+    "provider": "nim"
+   },
+   {
+    "context": 0,
+    "free": null,
+    "id": "nv-mistralai/mistral-nemo-12b-instruct",
+    "price_in": null,
+    "price_out": null,
+    "provider": "nim"
+   },
+   {
+    "context": 0,
+    "free": null,
+    "id": "nvidia/ai-synthetic-video-detector",
+    "price_in": null,
+    "price_out": null,
+    "provider": "nim"
+   },
+   {
+    "context": 0,
+    "free": null,
+    "id": "nvidia/cosmos-reason2-8b",
+    "price_in": null,
+    "price_out": null,
+    "provider": "nim"
+   },
+   {
+    "context": 0,
+    "free": null,
+    "id": "nvidia/embed-qa-4",
+    "price_in": null,
+    "price_out": null,
+    "provider": "nim"
+   },
+   {
+    "context": 0,
+    "free": null,
+    "id": "nvidia/ising-calibration-1.5-31b",
+    "price_in": null,
+    "price_out": null,
+    "provider": "nim"
+   },
+   {
+    "context": 0,
+    "free": null,
+    "id": "nvidia/llama-3.1-nemoguard-8b-content-safety",
+    "price_in": null,
+    "price_out": null,
+    "provider": "nim"
+   },
+   {
+    "context": 0,
+    "free": null,
+    "id": "nvidia/llama-3.1-nemoguard-8b-topic-control",
+    "price_in": null,
+    "price_out": null,
+    "provider": "nim"
+   },
+   {
+    "context": 0,
+    "free": null,
+    "id": "nvidia/llama-3.1-nemotron-51b-instruct",
+    "price_in": null,
+    "price_out": null,
+    "provider": "nim"
+   },
+   {
+    "context": 0,
+    "free": null,
+    "id": "nvidia/llama-3.1-nemotron-70b-instruct",
+    "price_in": null,
+    "price_out": null,
+    "provider": "nim"
+   },
+   {
+    "context": 0,
+    "free": null,
+    "id": "nvidia/llama-3.1-nemotron-safety-guard-8b-v3",
+    "price_in": null,
+    "price_out": null,
+    "provider": "nim"
+   },
+   {
+    "context": 0,
+    "free": null,
+    "id": "nvidia/llama-3.1-nemotron-ultra-253b-v1",
+    "price_in": null,
+    "price_out": null,
+    "provider": "nim"
+   },
+   {
+    "context": 0,
+    "free": null,
+    "id": "nvidia/llama-3.2-nemoretriever-1b-vlm-embed-v1",
+    "price_in": null,
+    "price_out": null,
+    "provider": "nim"
+   },
+   {
+    "context": 0,
+    "free": null,
+    "id": "nvidia/llama-3.2-nv-embedqa-1b-v1",
+    "price_in": null,
+    "price_out": null,
+    "provider": "nim"
+   }
+  ],
+  "openrouter": [
+   {
+    "context": 1048576,
+    "free": true,
+    "id": "thinkingmachines/inkling-2-small:free",
+    "price_in": 0.0,
+    "price_out": 0.0,
+    "provider": "openrouter"
+   },
+   {
+    "context": 1000000,
+    "free": false,
+    "id": "anthropic/claude-fable-5.2",
+    "price_in": 8.0,
+    "price_out": 40.0,
+    "provider": "openrouter"
+   },
+   {
+    "context": 1000000,
+    "free": false,
+    "id": "anthropic/claude-fable-5.2:batch",
+    "price_in": 4.0,
+    "price_out": 20.0,
+    "provider": "openrouter"
+   },
+   {
+    "context": 1048576,
+    "free": false,
+    "id": "meta/muse-ember",
+    "price_in": 0.1,
+    "price_out": 0.5,
+    "provider": "openrouter"
+   },
+   {
+    "context": 262144,
+    "free": false,
+    "id": "liquid/lfm-3-1.7b",
+    "price_in": 0.08,
+    "price_out": 0.2,
+    "provider": "openrouter"
+   },
+   {
+    "context": 262144,
+    "free": true,
+    "id": "liquid/lfm-3-1.7b:free",
+    "price_in": 0.0,
+    "price_out": 0.0,
+    "provider": "openrouter"
+   },
+   {
+    "context": 131072,
+    "free": false,
+    "id": "google/gemini-omni-1.2-flash",
+    "price_in": 1.5,
+    "price_out": 9.0,
+    "provider": "openrouter"
+   },
+   {
+    "context": 131072,
+    "free": false,
+    "id": "google/gemini-omni-1.1-flash",
+    "price_in": 1.5,
+    "price_out": 9.0,
+    "provider": "openrouter"
+   },
+   {
+    "context": 1048576,
+    "free": false,
+    "id": "ricursiveai/ripple-65b-preview",
+    "price_in": 0.2,
+    "price_out": 0.6,
+    "provider": "openrouter"
+   },
+   {
+    "context": 1048576,
+    "free": false,
+    "id": "tencent/hy4",
+    "price_in": 0.417,
+    "price_out": 1.2505,
+    "provider": "openrouter"
+   },
+   {
+    "context": 1048576,
+    "free": false,
+    "id": "z-ai/glm-5.3-flashx-legal",
+    "price_in": 0.37,
+    "price_out": 1.25,
+    "provider": "openrouter"
+   },
+   {
+    "context": 1048576,
+    "free": false,
+    "id": "particle-ai/particle-1",
+    "price_in": 0.05,
+    "price_out": 0.5,
+    "provider": "openrouter"
+   },
+   {
+    "context": 1050000,
+    "free": false,
+    "id": "openai/gpt-6.1-terra-pro",
+    "price_in": 1.0,
+    "price_out": 5.0,
+    "provider": "openrouter"
+   },
+   {
+    "context": 1050000,
+    "free": false,
+    "id": "openai/gpt-6.1-terra-pro:batch",
+    "price_in": 0.5,
+    "price_out": 2.5,
+    "provider": "openrouter"
+   },
+   {
+    "context": 1050000,
+    "free": false,
+    "id": "openai/gpt-6.1-terra",
+    "price_in": 1.0,
+    "price_out": 5.0,
+    "provider": "openrouter"
+   },
+   {
+    "context": 1050000,
+    "free": false,
+    "id": "openai/gpt-6.1-terra:batch",
+    "price_in": 0.5,
+    "price_out": 2.5,
+    "provider": "openrouter"
+   },
+   {
+    "context": 1048576,
+    "free": false,
+    "id": "moonshotai/kimi-k3.1-pro",
+    "price_in": 2.0,
+    "price_out": 10.0,
+    "provider": "openrouter"
+   },
+   {
+    "context": 262144,
+    "free": true,
+    "id": "recursive/flint-v1.0:free",
+    "price_in": 0.0,
+    "price_out": 0.0,
+    "provider": "openrouter"
+   },
+   {
+    "context": 1048576,
+    "free": false,
+    "id": "minimax/minimax-m3.1-flash",
+    "price_in": 0.15,
+    "price_out": 0.6,
+    "provider": "openrouter"
+   },
+   {
+    "context": 1048576,
+    "free": false,
+    "id": "deepseek/deepseek-v4.1-flash-1017",
+    "price_in": 0.006,
+    "price_out": 0.5,
+    "provider": "openrouter"
+   },
+   {
+    "context": 1048576,
+    "free": false,
+    "id": "deepseek/deepseek-v4.1-flash-1017:batch",
+    "price_in": 0.011,
+    "price_out": 0.2,
+    "provider": "openrouter"
+   },
+   {
+    "context": 262144,
+    "free": false,
+    "id": "elorian/glimpse",
+    "price_in": 0.6,
+    "price_out": 3.0,
+    "provider": "openrouter"
+   },
+   {
+    "context": 262144,
+    "free": true,
+    "id": "xingchen-agi/xing4.0-29b-a4b:free",
+    "price_in": 0.0,
+    "price_out": 0.0,
+    "provider": "openrouter"
+   },
+   {
+    "context": 1048576,
+    "free": false,
+    "id": "reflection/beam-1.0-501b-a23b",
+    "price_in": 0.3,
+    "price_out": 1.0,
+    "provider": "openrouter"
+   },
+   {
+    "context": 262144,
+    "free": false,
+    "id": "prism-ml/ternary-bonsai-2-9b",
+    "price_in": 0.08,
+    "price_out": 0.13,
+    "provider": "openrouter"
+   },
+   {
+    "context": 32000,
+    "free": false,
+    "id": "moondream/moondream3-preview",
+    "price_in": 0.3,
+    "price_out": 2.5,
+    "provider": "openrouter"
+   },
+   {
+    "context": 32000,
+    "free": false,
+    "id": "moondream/moondream3.1-9b-a2b",
+    "price_in": 0.3,
+    "price_out": 2.5,
+    "provider": "openrouter"
+   },
+   {
+    "context": 1048576,
+    "free": false,
+    "id": "meta/muse-spark-open",
+    "price_in": 1.25,
+    "price_out": 4.25,
+    "provider": "openrouter"
+   },
+   {
+    "context": 1048576,
+    "free": false,
+    "id": "nvidia/nemotron-3.5-super-vl",
+    "price_in": 0.15,
+    "price_out": 0.47,
+    "provider": "openrouter"
+   },
+   {
+    "context": 1000000,
+    "free": true,
+    "id": "nvidia/nemotron-3.5-super-vl:free",
+    "price_in": 0.0,
+    "price_out": 0.0,
+    "provider": "openrouter"
+   },
+   {
+    "context": 1048576,
+    "free": false,
+    "id": "unbiased/pareto-26.10",
+    "price_in": 0.8,
+    "price_out": 3.2,
+    "provider": "openrouter"
+   },
+   {
+    "context": 1048576,
+    "free": false,
+    "id": "~unbiased/pareto-latest",
+    "price_in": 0.8,
+    "price_out": 3.2,
+    "provider": "openrouter"
+   },
+   {
+    "context": 262144,
+    "free": false,
+    "id": "unbiased/pareto-26.9",
+    "price_in": 2.5,
+    "price_out": 7.5,
+    "provider": "openrouter"
+   },
+   {
+    "context": 128000,
+    "free": false,
+    "id": "liquid/lfm-2.5-24b-a2b",
+    "price_in": 0.05,
+    "price_out": 0.7,
+    "provider": "openrouter"
+   },
+   {
+    "context": 1048576,
+    "free": false,
+    "id": "google/gemini-4-argon",
+    "price_in": 2.0,
+    "price_out": 10.0,
+    "provider": "openrouter"
+   },
+   {
+    "context": 1048576,
+    "free": false,
+    "id": "google/gemini-4-argon:batch",
+    "price_in": 1.0,
+    "price_out": 5.0,
+    "provider": "openrouter"
+   },
+   {
+    "context": 1000000,
+    "free": false,
+    "id": "scaledown/summarize",
+    "price_in": 0.04,
+    "price_out": 0.0,
+    "provider": "openrouter"
+   },
+   {
+    "context": 1000000,
+    "free": false,
+    "id": "scaledown/extract",
+    "price_in": 0.04,
+    "price_out": 0.0,
+    "provider": "openrouter"
+   },
+   {
+    "context": 1048576,
+    "free": false,
+    "id": "meta/muse-wonder",
+    "price_in": 4.0,
+    "price_out": 20.0,
+    "provider": "openrouter"
+   },
+   {
+    "context": 1000000,
+    "free": false,
+    "id": "stepfun/step-5-preview",
+    "price_in": 1.0,
+    "price_out": 2.7,
+    "provider": "openrouter"
+   },
+   {
+    "context": 1000000,
+    "free": false,
+    "id": "anthropic/claude-haiku-5.5",
+    "price_in": 0.1,
+    "price_out": 0.5,
+    "provider": "openrouter"
+   },
+   {
+    "context": 1000000,
+    "free": false,
+    "id": "anthropic/claude-haiku-5.5:batch",
+    "price_in": 0.05,
+    "price_out": 0.25,
+    "provider": "openrouter"
+   },
+   {
+    "context": 65536,
+    "free": false,
+    "id": "google/gemini-nano-banana-2.1",
+    "price_in": 1.5,
+    "price_out": 7.5,
+    "provider": "openrouter"
+   },
+   {
+    "context": 1048576,
+    "free": false,
+    "id": "mistralai/mistral-large-4-0",
+    "price_in": 0.7,
+    "price_out": 2.1,
+    "provider": "openrouter"
+   },
+   {
+    "context": 1000000,
+    "free": false,
+    "id": "inclusionai/ling-3.1-flash",
+    "price_in": 0.045,
+    "price_out": 0.135,
+    "provider": "openrouter"
+   },
+   {
+    "context": 1050000,
+    "free": false,
+    "id": "openai/gpt-6.1-sol-pro",
+    "price_in": 2.0,
+    "price_out": 10.0,
+    "provider": "openrouter"
+   },
+   {
+    "context": 1050000,
+    "free": false,
+    "id": "openai/gpt-6.1-sol-pro:batch",
+    "price_in": 1.0,
+    "price_out": 5.0,
+    "provider": "openrouter"
+   },
+   {
+    "context": 1050000,
+    "free": false,
+    "id": "openai/gpt-6.1-sol",
+    "price_in": 2.0,
+    "price_out": 10.0,
+    "provider": "openrouter"
+   },
+   {
+    "context": 1050000,
+    "free": false,
+    "id": "openai/gpt-6.1-sol:batch",
+    "price_in": 1.0,
+    "price_out": 5.0,
+    "provider": "openrouter"
+   },
+   {
+    "context": 1000000,
+    "free": false,
+    "id": "anthropic/claude-sonnet-5.5",
+    "price_in": 2.0,
+    "price_out": 10.0,
+    "provider": "openrouter"
+   },
+   {
+    "context": 1000000,
+    "free": false,
+    "id": "anthropic/claude-sonnet-5.5:batch",
+    "price_in": 1.0,
+    "price_out": 5.0,
+    "provider": "openrouter"
+   },
+   {
+    "context": 36864,
+    "free": false,
+    "id": "perceptron/perceptron-mk1.5",
+    "price_in": 0.15,
+    "price_out": 1.5,
+    "provider": "openrouter"
+   },
+   {
+    "context": 1048576,
+    "free": false,
+    "id": "fireworks/ember-1",
+    "price_in": 3.0,
+    "price_out": 15.0,
+    "provider": "openrouter"
+   },
+   {
+    "context": 1000000,
+    "free": false,
+    "id": "z-ai/glm-5.3-prime",
+    "price_in": 2.8,
+    "price_out": 8.8,
+    "provider": "openrouter"
+   },
+   {
+    "context": 1000000,
+    "free": false,
+    "id": "qwen/qwen3.8-max-prime",
+    "price_in": 4.0,
+    "price_out": 12.0,
+    "provider": "openrouter"
+   },
+   {
+    "context": 262144,
+    "free": false,
+    "id": "aion-labs/aion-3.5-mini",
+    "price_in": 0.7,
+    "price_out": 1.4,
+    "provider": "openrouter"
+   },
+   {
+    "context": 262144,
+    "free": false,
+    "id": "aion-labs/aion-3.5",
+    "price_in": 3.0,
+    "price_out": 6.0,
+    "provider": "openrouter"
+   },
+   {
+    "context": 524288,
+    "free": false,
+    "id": "upstage/solar-mini4",
+    "price_in": 0.05,
+    "price_out": 0.2,
+    "provider": "openrouter"
+   },
+   {
+    "context": 192000,
+    "free": false,
+    "id": "cohere/command-a-plus",
+    "price_in": 0.3,
+    "price_out": 1.5,
+    "provider": "openrouter"
+   },
+   {
+    "context": 1050000,
+    "free": false,
+    "id": "openai/gpt-6-luna-pro",
+    "price_in": 0.1,
+    "price_out": 0.5,
+    "provider": "openrouter"
+   }
+  ]
+ }
+}

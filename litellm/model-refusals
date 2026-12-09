@@ -1,0 +1,569 @@
+#!/usr/bin/env python3
+"""Every 10 minutes: take out the routes that refuse our real requests, and put them back when they stop.
+
+Why this exists. On 2026-09-07 the subscription lane stepped off at its purse ceiling, the chains fell back to
+`openrouter/google/gemma-4-26b-a4b-it:free`, and that route refused **18 of 19 calls** with 429 while carrying
+~50k of context. Two dispatched rooms died on it. Nothing on the gateway noticed, and for a measurable reason:
+
+* `model-daily-cap` counts a **daily allowance**. This route was not over any allowance - it simply cannot
+  serve a request of our size, at any hour.
+* `model-repair` probes every tier with a **200-token** question. A route that answers a short question and
+  refuses a 50k one passes that probe, so the tier looks healthy while every agent step on it is lost.
+* `model-reliability` measures per **provider** over seven days, and had no timer at all.
+
+So the gap was not knowledge - the evidence is in every spend-log line - it was that nobody read it. This
+reads it: per served model, over a short window, how many calls failed and how big the failed requests were.
+A route that refuses most of what we send it is not a fallback, it is a delay with a cost.
+
+Lifting is automatic and is the point of the design: the entry says *why* and is removed as soon as one
+padded probe of that same route answers again, so a provider having a bad hour is not banned for a week. The
+probe is padded to `PROBE_TOKENS` on purpose - a short probe is exactly what missed this in the first place.
+
+`--dry-run` prints what it would do and changes nothing.
+"""
+import argparse
+import datetime
+import io
+import atexit
+import json
+import os
+import re
+import subprocess
+import sys
+import time
+import urllib.error
+import urllib.request
+
+# One identity for every outbound request in this process. `urllib` otherwise announces
+# `Python-urllib/3.x`, which a CDN in front of a provider's API answers with 403 - Cerebras did, with a key
+# that works. Installed as the default opener so helper functions get it too.
+def _install_user_agent():
+    opener = urllib.request.build_opener()
+    opener.addheaders = [("User-Agent", "free-llm/1.0 (+https://github.com/free-llm; model routing gateway)")]
+    urllib.request.install_opener(opener)
+
+
+_install_user_agent()
+
+# The owner's rule, part 2: this tool's own lift probe is padded to PROBE_TOKENS
+# (25k) on purpose - exactly the size class the motivating measurement found dominating the orchestrator's
+# no-alias spend. Weigh it against the served route's provider allowance before asking, the same as
+# `model-guard` and `model-context-bench`.
+sys.path.insert(0, "/usr/local/lib/free-llm")
+for _base in (os.path.dirname(os.path.abspath(__file__)), "/etc/litellm"):   # the gateway's modules sit beside a checkout's tools, in /etc/litellm on a host
+    if os.path.isfile(os.path.join(_base, "provider_map.py")):
+        sys.path.insert(0, _base)
+        break
+import budget_gate                                                # noqa: E402
+import provider_map                                              # noqa: E402
+import gateway_store                                              # noqa: E402  (the only writer of config.yaml and providers.yaml)
+import filestore as fs                                              # noqa: E402  (gateway_store has put it on the path: the one door every file is written through)
+# The consumer's notice hook (`lib/notify.py`): the gateway tells nobody by itself, it runs the hook FREE_LLM_NOTIFY names.
+for _lib in (os.environ.get("FREE_LLM_LIB"), os.path.join(os.path.dirname(os.path.abspath(__file__)), "lib"),
+             "/usr/local/lib/free-llm"):
+    if _lib and os.path.isfile(os.path.join(_lib, "notify.py")):
+        sys.path.append(_lib)
+        break
+import notify as hook                                              # noqa: E402
+
+CONFIG = "/etc/litellm/config.yaml"
+POLICY = "/etc/litellm/providers.yaml"
+STATE = "/var/lib/model-refusals/state.json"
+LOCK = "/run/model-refusals.lock"
+PROXY = "http://127.0.0.1:4000"
+
+# The window is short on purpose: a route that has been refusing for the last two hours is refusing now.
+WINDOW_HOURS = 1
+MIN_CALLS = 6
+MIN_RATIO = 0.6
+# Below this, a failure says little about size — a handful of tiny calls can fail for a dozen reasons.
+BIG_REQUEST = 15000
+# Which tiers lose the route. `fast` and `bulk` keep it: their requests are small and a 429 there costs
+# nothing anyone is waiting for. `review-static` and `arbiter` (the review lanes
+# that must converge) carry requests the same size as the agent tiers and need the same protection - measured
+# the gap the day they were added: `arbiter`'s own `smart_first` reorder put `deepseek-ai/deepseek-v4.1-
+# flash` at its head only hours after this file had already denied that exact route on every tier below
+# for refusing 10 of 13 calls, because `arbiter` was not on this list yet - a live probe then hung 200s
+# with no answer.
+TIERS = ["code", "review", "reasoning", "plan", "plan-paid", "review-static", "arbiter", "strong"]
+MARK = "# auto: refuses our requests"
+# How long a denied route sits before it is offered a way back.
+LIFT_HOURS = 6
+# The padded probe. Roughly the size of one agent step, because that is the thing being tested.
+PROBE_TOKENS = 25000
+PROBE_PATIENCE = 60
+
+# The third column counts **refusals**; the fourth counts rate limits. They are separated because a 429 is
+# the provider's meter, not the model's answer: on 2026-09-08 this sweep read 90 of 127 rate-limited calls as
+# refusals and denied `nemotron-ultra`, the only head that was working, for five tiers at once.
+# Rows with no model are the proxy refusing a key before any model was chosen (`Invalid proxy server token`, a revoked
+# room key): nothing to learn about a model from them, and they printed as "(no model recorded)" every pass.
+# The comment lives here rather than in the string: `rows()` flattens the query to a single line, so a `--`
+# comment inside it swallows `GROUP BY`, `HAVING` and `ORDER BY`.
+#
+# Three classes of failure, told apart in `failure_class` (measured on glm-5.3: auto-denied for
+# "refusing" while its failures were timeouts, p50 195 s - a slow model is not a refusing one):
+#   refusal   - the model said no (4xx content / auth / unsupported): the only class that can deny a route;
+#   throttled - a 429: the provider's meter;
+#   slow      - a timeout, 408 or 504: the route answered too late. It is written to SLOW_FILE for the planner's latency
+#               penalty (`model-plan` `tail_of`), never to the deny block; a single-shot lane may still use the route.
+SQL = """
+SELECT model,
+       count(*),
+       coalesce(round(avg(prompt_tokens)), 0)
+FROM "LiteLLM_SpendLogs"
+WHERE "startTime" > (now() AT TIME ZONE 'UTC') - interval '%d hours'
+  AND coalesce(model, '') <> ''
+GROUP BY 1
+HAVING count(*) >= %d
+ORDER BY 2 DESC;
+"""
+SQL_FAILED = """
+SELECT model, coalesce(prompt_tokens, 0), replace(left(coalesce(cast(metadata as text), ''), 4000), '|', ' ')
+FROM "LiteLLM_SpendLogs"
+WHERE "startTime" > (now() AT TIME ZONE 'UTC') - interval '%d hours'
+  AND coalesce(model, '') <> ''
+  AND status <> 'success';
+"""
+SLOW_FILE = gateway_store.store_path("slow-routes")
+SLOW_TEXT = re.compile(r"(^|[^0-9])(408|504)([^0-9]|$)|time[ -]?out|timed out|deadline exceeded|gateway time", re.I)
+THROTTLE_TEXT = re.compile(r"(^|[^0-9])429([^0-9]|$)|ratelimit|rate[ _-]limit", re.I)
+
+
+def failure_class(text):
+    """`throttled` (429), `slow` (timeout, 408, 504) or `refusal` (every other failure) for one failed call's error text."""
+    text = str(text or "")
+    if THROTTLE_TEXT.search(text):
+        return "throttled"
+    if SLOW_TEXT.search(text):
+        return "slow"
+    return "refusal"
+
+
+def tally(totals, failed):
+    """(served, calls, refused, throttled, avg refused prompt, avg prompt, slow) per model from the spend log's two
+    queries: `totals` [(model, calls, avg prompt)] and `failed` [(model, prompt tokens, error text)]."""
+    per = {}
+    for model, tokens, text in failed:
+        row = per.setdefault(model, {"refusal": [], "throttled": 0, "slow": 0})
+        kind = failure_class(text)
+        if kind == "refusal":
+            row["refusal"].append(tokens)
+        else:
+            row[kind] += 1
+    out = []
+    for model, calls, size in totals:
+        row = per.get(model) or {"refusal": [], "throttled": 0, "slow": 0}
+        sizes = row["refusal"]
+        out.append((model, calls, len(sizes), row["throttled"], int(sum(sizes) / len(sizes)) if sizes else 0, size,
+                    row["slow"]))
+    return out
+
+
+def slow_routes(measured):
+    """{served: {calls, slow}} for the routes whose calls mostly came back late: what the planner reads as a slow tail."""
+    return {served: {"calls": calls, "slow": slow, "at": int(time.time())}
+            for served, calls, _refused, _throttled, _fs, _size, slow in measured
+            if calls >= MIN_CALLS and slow / float(calls or 1) >= MIN_RATIO}
+
+
+# Lines a human would act on. Anything else a guard prints belongs to the journal.
+NOTIFY_MARKS = ("[!!]", "=== ", "denied ", "lifted ", "paused ", "restor", "still dead", "rested ", "removed ")
+_NOTABLE = []
+
+
+def _tell_a_human():
+    """One message per run, at exit, describing what changed - or silence."""
+    if not _NOTABLE or "--dry-run" in sys.argv:
+        return
+    body = "%s on %s:\n%s" % (os.path.basename(sys.argv[0]), os.uname().nodename,
+                                "\n".join(_NOTABLE[:8]))
+    hook.notify(body, "model-refusals")
+
+
+atexit.register(_tell_a_human)
+
+
+def say(text):
+    print(text)
+    sys.stdout.flush()
+    if any(mark in str(text) for mark in NOTIFY_MARKS):
+        _NOTABLE.append(str(text).strip())
+
+
+def _psql(query):
+    """The rows of one query as lists of fields, or None when the spend log could not be read."""
+    result = subprocess.run(
+        ["su", "-", "postgres", "-c",
+         "psql -d litellm -P pager=off -A -F'|' -t -c \"%s\"" % query.replace('"', '\\"').replace("\n", " ")],
+        capture_output=True, text=True, timeout=120)
+    if result.returncode:
+        say("  [!!] the spend log could not be read: %s" % (result.stderr or "").strip()[:200])
+        return None
+    return [[p.strip() for p in line.split("|")] for line in (result.stdout or "").splitlines()]
+
+
+def rows():
+    """(served model, calls, refused, throttled, avg refused prompt, avg prompt, slow) from the spend log.
+
+    `refused` is the model saying no; `throttled` is the provider saying not now; `slow` is the route answering
+    too late (`failure_class`). Only the first is grounds for taking a model out of the pool.
+    """
+    totals = _psql(SQL % (WINDOW_HOURS, MIN_CALLS))
+    failed = _psql(SQL_FAILED % WINDOW_HOURS) if totals is not None else None
+    if totals is None or failed is None:
+        return []
+    return tally([(p[0], int(p[1]), int(float(p[2]))) for p in totals if len(p) == 3 and p[1].isdigit()],
+                 [(p[0], int(float(p[1] or 0)), p[2]) for p in failed if len(p) == 3])
+
+
+def write_slow(late, dry_run):
+    """The slow routes in one step; the file is the planner's input, so a route that is no longer slow leaves it."""
+    if dry_run:
+        return
+    try:
+        gateway_store.write_json(SLOW_FILE, {"routes": late, "written": int(time.time())})
+    except OSError as error:
+        say("  [!!] %s was not written: %s" % (SLOW_FILE, str(error)[:120]))
+
+
+CATALOGUE = gateway_store.store_path("model-catalog")
+# LiteLLM's routing prefixes. They are not part of a catalogue id, so they have to come off before the key
+# can match anything - and the planner matches a deny key as a **substring of the model id**
+# (`model-plan::denied`: `if pattern not in item["id"]`).
+
+
+def catalogue_ids():
+    data = gateway_store.read_json(CATALOGUE, {})                 # without it nothing is written
+    models = data.get("models") or {}
+    return [item.get("id") or "" for group in models.values() if isinstance(group, list)
+            for item in group if isinstance(item, dict)]
+
+
+def deny_key(served, ids):
+    """The key that will actually match this model in the planner, or '' when nothing matches.
+
+    A key that matches no catalogue id is worse than no key at all: it looks like a decision in the policy
+    and changes nothing. That happened by hand on 2026-09-07 - a route alias (`gemma-or`) was written into
+    `deny`, the planner matches ids, and the entry never applied to anything.
+    """
+    candidates = [served]
+    for prefix in provider_map.route_prefixes():
+        if served.startswith(prefix):
+            candidates.append(served[len(prefix):])
+    for candidate in candidates:
+        if candidate and any(candidate in model_id for model_id in ids):
+            return candidate
+    return ""
+
+
+def alias_for(served):
+    """A route alias that leads to exactly this deployment, for the padded probe.
+
+    A tier alias (`code`, `reasoning`, …) is deliberately not used: it would test the whole chain and answer
+    from the next model in it, which says nothing about the one being re-tested.
+    """
+    try:
+        tiers = set(re.findall(r"^  ([a-z][a-z0-9-]*):", io.open(POLICY, encoding="utf-8").read(), re.M))
+    except Exception:                                             # noqa: BLE001
+        tiers = set()
+    name, found = "", []
+    for line in io.open(CONFIG, encoding="utf-8").read().splitlines():
+        stripped = line.strip()
+        match = re.match(r"- model_name:\s*(\S+)", stripped)
+        if match:
+            name = match.group(1)
+            continue
+        if name and stripped.startswith("model:") and stripped.split(":", 1)[1].strip() == served:
+            found.append(name)
+    plain = [alias for alias in found if alias not in tiers]
+    return (plain or found or [""])[0]
+
+
+def state():
+    return gateway_store.read_json(STATE, {})                      # a missing file is a fresh start
+
+
+def save(data):
+    gateway_store.write_json(STATE, data)
+
+
+def deny_block(route, calls, failed, size):
+    return ("  %s:\n"
+            "    %s\n"
+            "    # %d of %d calls in the last %d h failed, the failed ones averaging %dk tokens of prompt.\n"
+            "    # Removed automatically as soon as a padded probe of this route answers again.\n"
+            # Quoted: the reason contains `: ` and a bare scalar with that in it is not valid YAML -
+            # it broke the whole policy file on 2026-09-07.
+            "    reason: \"%s (%s), %d/%d failed at ~%dk tokens\"\n"
+            "    tiers: [%s]\n"
+            % (route, MARK, failed, calls, WINDOW_HOURS, size // 1000,
+               MARK[2:], datetime.date.today().isoformat(), failed, calls, size // 1000, ", ".join(TIERS)))
+
+
+def deny_section(text):
+    start = text.find("\ndeny:\n")
+    if start < 0:
+        return ""
+    body = text[start + len("\ndeny:\n"):]
+    end = re.search(r"^[a-z_]+:", body, re.M)
+    return body[:end.start()] if end else body
+
+
+def already_denied(text, route):
+    """Is this key in the deny block already - by us or by hand?
+
+    Both cases mean "do not write it again": a second entry with the same key is a duplicate YAML key, where
+    the winner depends on the parser, and overwriting a hand-written entry would throw away a decision
+    somebody made on purpose.
+    """
+    for match in re.finditer(r"^  (\S+):\n((?:    .*\n)+)", deny_section(text), re.M):
+        if match.group(1) == route:
+            return True
+    return False
+
+
+def ensure_block_deny(text):
+    """Turn a fresh install's flow-style `deny: {}` into the block-style `deny:` this file splices after.
+
+    `deny: {}` (or `deny: null` / `deny: ~`) is the same empty mapping as a bare `deny:` to every reader
+    in this gateway - they all do `.get("deny") or {}`. But the literal `\ndeny:\n` this tool anchors on only
+    exists in the block form, and a fresh install (free-llm's own example policy) ships flow-style -
+    normalise it first so the anchor check below actually fires on real emptiness, not on formatting.
+    """
+    for empty in ("\ndeny: {}\n", "\ndeny: null\n", "\ndeny: ~\n"):
+        if empty in text:
+            return text.replace(empty, "\ndeny:\n", 1)
+    return text
+
+
+def add_deny(route, calls, failed, size, dry_run):
+    text = ensure_block_deny(io.open(POLICY, encoding="utf-8").read())
+    if already_denied(text, route):
+        return False
+    if "\ndeny:\n" not in text:
+        say("  [!!] the policy has no deny block")
+        return False
+    if dry_run:
+        say("  would deny %s (%d/%d failed, ~%dk tokens)" % (route, failed, calls, size // 1000))
+        return True
+
+    def splice(current):
+        """The policy as it is now, read again under the plan lock, so a write made since the probes is kept."""
+        current = ensure_block_deny(current)
+        if already_denied(current, route) or "\ndeny:\n" not in current:
+            return None
+        return current.replace("\ndeny:\n", "\ndeny:\n" + deny_block(route, calls, failed, size), 1)
+    refusal = gateway_store.update_policy(splice, "refusals", path=POLICY)
+    if refusal:
+        say("  [!!] the deny was not written: %s" % refusal)
+        return False
+    say("  denied %s for %s: %d of %d calls failed, ~%dk tokens each"
+        % (route, "/".join(TIERS), failed, calls, size // 1000))
+    return True
+
+
+def drop_deny(route, dry_run):
+    """Remove our own entry for this route. A hand-written entry has no marker and is left alone."""
+    pattern = re.compile(r"^  %s:\n((?:    .*\n)+)" % re.escape(route), re.M)
+
+    def without(text):
+        match = pattern.search(text)
+        return text[:match.start()] + text[match.end():] if match and MARK in match.group(1) else None
+    if without(io.open(POLICY, encoding="utf-8").read()) is None:
+        return False
+    if dry_run:
+        say("  would lift the deny on %s" % route)
+        return True
+    refusal = gateway_store.update_policy(without, "refusals-lift", path=POLICY)
+    if refusal:
+        say("  [!!] the deny was not lifted: %s" % refusal)
+        return False
+    say("  lifted the deny on %s — it answers a padded probe again" % route)
+    return True
+
+
+def filler():
+    """A body of roughly PROBE_TOKENS tokens. Four characters per token is close enough for a size test."""
+    line = ("The repository under review contains a Laravel application, a Vue 2 front end and a shared "
+            "component layer; this paragraph exists only to give the request a realistic size.\n")
+    return line * max(1, (PROBE_TOKENS * 4) // len(line))
+
+
+def probe(route, key):
+    """Does this route answer a request the size of an agent step?"""
+    body = json.dumps({
+        "model": route,
+        "messages": [{"role": "user", "content": filler() + "\nAnswer with the single word: ready."}],
+        "max_tokens": 16,
+    }).encode()
+    request = urllib.request.Request(PROXY + "/chat/completions", data=body, headers={
+        "Content-Type": "application/json", "Authorization": "Bearer " + key})
+    try:
+        with urllib.request.urlopen(request, timeout=PROBE_PATIENCE) as response:
+            json.load(response)
+        return True, "answered"
+    except urllib.error.HTTPError as error:
+        return False, ("HTTP %s: %s" % (error.code, (error.read() or b"")[:120].decode("utf-8", "replace")))
+    except Exception as error:                                    # noqa: BLE001 - the failure is the answer
+        return False, str(error)[:120]
+
+
+def replan(dry_run):
+    if dry_run:
+        say("  would re-plan and restart the proxy")
+        return
+    result = gateway_store.request_plan(timeout=1800, reload_urgent=True)       # a refusing route: no waiting
+    for line in (result.stdout or "").splitlines():
+        if "Wrote" in line or "restart" in line:
+            say("  " + line.strip())
+
+
+def answered_recently(served, hours):
+    """Has this model answered anything in the last `hours`? Evidence, and it costs no requests.
+
+    The lift path was unreachable by construction: a deny removes the deployment, so `alias_for` finds no
+    route, so the probe never runs, so the deny is immortal. Three entries have been out for 22-25 hours
+    with that message printed 144 times a day. The log answers the same question for free.
+    """
+    url = env_value("DATABASE_URL") if "env_value" in globals() else ""
+    if not url:
+        try:
+            for line in io.open("/etc/litellm/.env", encoding="utf-8"):
+                if line.startswith("DATABASE_URL="):
+                    url = line.split("=", 1)[1].strip().strip('"')
+        except OSError:
+            return False
+    match = re.match(r".*://([^:]+):([^@]+)@([^:/]+):?(\d*)/(\S+)", url or "")
+    if not match:
+        return False
+    user, password, host, port, database = match.groups()
+    bare = str(served or "").split("/")[-1]
+    if not bare:
+        return False
+    query = ("select count(*) from \"LiteLLM_SpendLogs\" where status = 'success' "
+             "and model like '%%%s%%' "
+             "and coalesce(metadata->>'user_api_key_alias','') <> 'litellm-internal-health-check' "
+             "and \"startTime\" >= (now() at time zone 'UTC') - interval '%d hours';" % (bare, int(hours)))
+    result = subprocess.run(["psql", "-h", host, "-p", port or "5432", "-U", user, "-d", database,
+                             "-tAc", query], capture_output=True, text=True,
+                            env={"PGPASSWORD": password, "PATH": "/usr/bin:/bin"})
+    try:
+        return int((result.stdout or "0").strip() or 0) > 0
+    except ValueError:
+        return False
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument("--dry-run", action="store_true", help="only show, change nothing")
+    parser.add_argument("--window", type=int, default=WINDOW_HOURS, help="hours of log to read")
+    args = parser.parse_args()
+
+    lock = fs.try_lock(LOCK)
+    if lock is None:
+        say("another pass is running — nothing to do")
+        return 0
+
+    key = ""
+    for line in io.open("/etc/litellm/.env", encoding="utf-8"):
+        if line.startswith("LITELLM_MASTER_KEY="):
+            key = line.split("=", 1)[1].strip().strip('"')
+    if not key:
+        say("  [!!] no LITELLM_MASTER_KEY in /etc/litellm/.env")
+        return 1
+
+    data = state()
+    denied = data.setdefault("denied", {})
+    changed = False
+
+    ids = catalogue_ids()
+    if not ids:
+        say("  [!!] the model catalogue could not be read — a deny key could not be validated, stopping")
+        return 1
+
+    say("== routes that refused, last %d h (at least %d calls, %d%% failed)"
+        % (args.window, MIN_CALLS, int(MIN_RATIO * 100)))
+    measured = rows()
+    late = slow_routes(measured)
+    for served, row in sorted(late.items()):
+        say("  %-58s %d/%d came back late (timeout/408/504) - a slow route, not a refusing one: a latency penalty, never a deny"
+            % (served[:58], row["slow"], row["calls"]))
+    if measured or not late:
+        write_slow(late, args.dry_run)
+    # During an outage every route looks broken. If nothing in the window failed for any reason other than
+    # throttling, there is nothing to learn about any model - and one pass through a dead quota would
+    # otherwise deny the catalogue a model at a time.
+    if measured and not any(row[2] for row in measured) and any(row[3] for row in measured):
+        say("  every failure in this window is a rate limit - the allowance is spent, nothing to judge")
+        measured = []
+
+    for served, calls, failed, throttled, failed_size, size, _slow in measured:
+        ratio = failed / float(calls or 1)
+        if throttled and not failed:
+            say("  %-58s %d/%d throttled (429) - the provider's meter, not an answer: reported, not denied"
+                % (served[:58] or "(no model recorded)", throttled, calls))
+            continue
+        if ratio < MIN_RATIO:
+            continue
+        # Not `key`: that name holds the master key, and rebinding it here sent an empty `Bearer` on
+        # every lift probe - 401 every time, so no deny has ever been lifted, and 85 malformed-key rows a
+        # day were charged to providers.
+        deny_name = deny_key(served, ids)
+        say("  %-58s %d/%d failed, ~%dk tokens per failed call%s"
+            % (served[:58] or "(no model recorded)", failed, calls, (failed_size or size) // 1000,
+               "" if deny_name else "  (no catalogue id matches — left alone)"))
+        if not deny_name:
+            continue
+        if (failed_size or size) < BIG_REQUEST:
+            say("      requests too small to blame the size — reported, not denied")
+            continue
+        if add_deny(deny_name, calls, failed, failed_size or size, args.dry_run):
+            denied[deny_name] = {"since": time.time(), "served": served, "failed": failed, "calls": calls}
+            changed = True
+
+    for entry in sorted(list(denied)):
+        age = (time.time() - denied[entry].get("since", 0)) / 3600.0
+        if age < LIFT_HOURS:
+            continue
+        # Evidence first: if the model has answered anything since the deny, it is working and the entry
+        # goes - no route needed, no request spent. That is the only path that can ever fire, because a
+        # denied model has no deployment to probe.
+        if answered_recently(denied[entry].get("served") or "", LIFT_HOURS):
+            say("== %s has answered inside the last %d h - the deny goes" % (entry, LIFT_HOURS))
+            if drop_deny(entry, args.dry_run):
+                denied.pop(entry, None)
+                changed = True
+            continue
+        route = alias_for(denied[entry].get("served") or "")
+        if not route:
+            say("== %s has been out for %.1f h, but no route leads to it any more — the entry stays"
+                % (entry, age))
+            continue
+        served_model = denied[entry].get("served") or ""
+        decision = budget_gate.gate([(entry, served_model, 1, PROBE_TOKENS)], say=say)
+        allowed, why = decision.get(entry, (True, ""))
+        if not allowed:
+            say("== %s: not asking this pass - %s" % (entry, why))
+            continue
+
+        say("== %s has been out for %.1f h — asking %s a full-size question" % (entry, age, route))
+        answers, detail = probe(route, key)
+        say("  %s" % detail)
+        if answers and drop_deny(entry, args.dry_run):
+            denied.pop(entry, None)
+            changed = True
+        elif not answers:
+            denied[entry]["since"] = time.time()
+
+    if changed:
+        replan(args.dry_run)
+        if not args.dry_run:
+            save(data)
+    else:
+        say("nothing to change")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

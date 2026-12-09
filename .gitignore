@@ -1,0 +1,81 @@
+# Key material, in every shape it has actually arrived in.
+#
+# This is not a precaution written from imagination: an ssh private key once sat unnoticed for five weeks and a
+# file of provider keys for nineteen days inside a directory with version history. A `.gitignore` is the cheap
+# half of the fix; a scan of what is **staged**, before the commit, is the other half - a git history cannot
+# be un-leaked.
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.crt
+*.p12
+id_rsa*
+id_ed25519*
+*_rsa
+*_ed25519
+*.pub
+keys.md
+authorized_keys
+
+# What the gateway writes at runtime, and what a person leaves behind while fixing it. These files are the
+# *output* of the tools here - the policy as the watchdogs edited it, the measurements, the spend - and they
+# describe one host's providers, allowances and traffic. They belong in /etc/litellm on that host.
+config.yaml
+providers.yaml
+usage.json
+guard.json
+health.json
+bench.json
+bench-big.json
+probe.json
+reliability.json
+providers-state.json
+quality-index.json
+requests/
+*.bak
+*.bak-*
+*.orig
+*~
+*.b64
+*.tmp
+
+# Rebuildable or huge.
+node_modules/
+__pycache__/
+*.pyc
+*.pyo
+.venv/
+venv/
+dist/
+build/
+coverage/
+*.log
+
+# Editors and desktops.
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
+*.swp
+
+# Agent runtime config (machine-specific)
+.claude/
+.codex/
+
+# a packed fl-orchestrate (npm run pack)
+agent-tools/opencode/fl-orchestrate/*.tgz
+.playwright-mcp/
+
+# Local working notes (task records) stay out of the history. Still read by tests/private-refs.sh and tools/release.
+/docs/TASKS/
+
+# Tool caches.
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+
+# Optional local scan patterns (docs/releasing.md); read by tests/private-refs.sh and tools/release.
+/.private-patterns

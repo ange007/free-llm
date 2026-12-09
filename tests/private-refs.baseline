@@ -1,0 +1,2 @@
+# The count of each pattern of tests/private-refs.sh in each file: a ratchet, so a count may fall and not rise.
+# Regenerate with: bash tests/private-refs.sh --update    (name file count)

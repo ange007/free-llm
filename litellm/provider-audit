@@ -1,0 +1,244 @@
+#!/usr/bin/env python3
+"""Is every provider in the registry actually configured right? Ask, rather than assume.
+
+Twenty entries were written from documentation, and documentation is where wrong base URLs come from. This
+checks each one against reality, cheaply and without spending a token:
+
+* **the endpoint exists** - a `GET {api_base}/models` that answers *anything*, including `401`, proves the
+  host and the path. A DNS failure or a connection refusal means the entry is wrong, not that the key is
+  missing.
+* **the key variable is set** - the name in the registry must appear in `.env` when the provider is installed. (The planner
+  reads the same registry, `provider_map.env_of`, so there is no second name to compare it with.)
+* **the prefix is one LiteLLM knows** - a route with an unknown prefix fails at the first call with a
+  message about the model name, which is the least helpful error in the system.
+* **free means free** - a provider marked `free: true` must be in the policy's `free_providers`, and one
+  marked `free: false` must be under `paid`. Otherwise a paid model is routed as if it cost nothing, which
+  is the one mistake here that costs money.
+
+Reports; changes nothing. When the registry cannot be read, or holds no providers, it stops with one line and a non-zero
+exit: an empty answer would read as "nothing wrong".
+"""
+import io
+import json
+import os
+import sys
+import urllib.error
+import urllib.request
+
+# One identity for every outbound request in this process. `urllib` otherwise announces
+# `Python-urllib/3.x`, which a CDN in front of a provider's API answers with 403 - Cerebras did, with a key
+# that works. Installed as the default opener so helper functions get it too.
+def _install_user_agent():
+    opener = urllib.request.build_opener()
+    opener.addheaders = [("User-Agent", "free-llm/1.0 (+https://github.com/free-llm; model routing gateway)")]
+    urllib.request.install_opener(opener)
+
+
+_install_user_agent()
+
+REGISTRY = os.environ.get("PROVIDER_REGISTRY", "/etc/litellm/providers-registry.json")
+ENV_FILE = "/etc/litellm/.env"
+POLICY = "/etc/litellm/providers.yaml"
+for _base in (os.path.dirname(os.path.abspath(__file__)), "/etc/litellm"):
+    if os.path.isfile(os.path.join(_base, "lane_policy.py")):
+        sys.path.insert(0, _base)
+        break
+import lane_policy                                                # noqa: E402  (`paid:` may be implied by `lanes:`)
+import provider_map                                              # noqa: E402  (the one reader of the provider registry, the host overlay included)
+PATIENCE = 20
+
+# This was a set literal, and its own comment dated it - "LiteLLM's own prefixes, as of
+# 1.79 … LiteLLM adds providers constantly". The gateway is long past 1.79 (the installed tree carries
+# ~135 provider modules against the 29 names that were listed here), and a frozen snapshot cannot tell
+# "LiteLLM has no such provider" from "LiteLLM gained one since" - so the check had quietly stopped being
+# able to answer its own question. It now asks the installed package.
+#
+# Kept separate on purpose, because the distinction used to live only in a comment: these two are OURS,
+# not LiteLLM's. The subscription lanes are configured through `api_base` and behave like an
+# OpenAI-compatible endpoint with a purse in front of it, so `config.yaml` routes them as `openai/` and
+# only the registry calls them this.
+LOCAL_PREFIXES = {"opencode_go/", "opencode_zen/"}
+
+# Where our id for a vendor differs from LiteLLM's name for it. Only pairs confirmed against the installed
+# package and the model map belong here; an unlisted id simply produces no advice, which is the safe
+# default. `openai_codex` is the one that cost something: its registry row pointed `openai/` at
+# `https://chatgpt.com/backend-api/codex`, copied from a third party's catalogue, while LiteLLM had a
+# native `chatgpt` provider with its own device-code authenticator and 14 priced models all along.
+NATIVE_ALIAS = {
+    "openai_codex": "chatgpt",
+    "kimi": "moonshot",
+    "kimi_code": "moonshot",
+    "qwencloud": "dashscope",
+    "qwencloud_coding": "dashscope",
+    "lmstudio": "lm_studio",
+    "featherless": "featherless_ai",
+    "vercel": "vercel_ai_gateway",
+    "ollama_cloud": "ollama",
+}
+
+# The 1.79 snapshot, kept as a fallback for one case only: LiteLLM not importable from wherever this runs.
+FROZEN_PREFIXES = {
+    "openai/", "openrouter/", "nvidia_nim/", "gemini/", "vertex_ai/", "mistral/", "groq/", "ollama/",
+    "ollama_chat/", "anthropic/", "bedrock/", "azure/", "cohere/", "together_ai/", "deepinfra/",
+    "cerebras/", "sambanova/", "cloudflare/", "nebius/", "novita/", "fireworks_ai/", "deepseek/",
+    "xai/", "huggingface/", "watsonx/", "voyage/", "perplexity/", "codestral/", "text-completion-openai/",
+}
+
+
+def litellm_providers():
+    """Every provider name the INSTALLED LiteLLM knows, or None if it cannot be asked.
+
+    None is not an empty set: an audit that cannot reach its authority has to say so rather than report
+    every prefix as unknown, which would be a page of false findings, or as known, which would be worse.
+    """
+    try:
+        import litellm                                          # noqa: PLC0415 - deliberately late
+    except Exception:                                           # noqa: BLE001
+        return None
+    names = getattr(litellm, "provider_list", None)
+    if not names:
+        try:
+            from litellm.types.utils import LlmProviders        # noqa: PLC0415
+            names = [item.value for item in LlmProviders]
+        except Exception:                                       # noqa: BLE001
+            return None
+    out = set()
+    for name in names:
+        name = getattr(name, "value", name)
+        if isinstance(name, str) and name:
+            out.add(name)
+    return out or None
+
+
+_PROVIDERS = litellm_providers()
+if _PROVIDERS is None:
+    KNOWN_PREFIXES = set(FROZEN_PREFIXES) | LOCAL_PREFIXES
+else:
+    KNOWN_PREFIXES = {name + "/" for name in _PROVIDERS} | LOCAL_PREFIXES
+
+
+def say(text):
+    print(text)
+    sys.stdout.flush()
+
+
+def env_names():
+    out = set()
+    try:
+        for line in io.open(ENV_FILE, encoding="utf-8"):
+            if "=" in line and not line.strip().startswith("#"):
+                out.add(line.split("=", 1)[0].strip())
+    except OSError:
+        pass
+    return out
+
+
+def policy_free_and_paid():
+    try:
+        import yaml
+        data = lane_policy.normalise(yaml.safe_load(io.open(POLICY, encoding="utf-8").read()) or {})
+    except Exception:                                             # noqa: BLE001
+        return set(), set()
+    free = set(data.get("free_providers") or ())
+    # `on` must be truthy: this block is `{name: bool}`, not a set, and every other reader in the gateway
+    # (provider-state:122, model-usage-json:192, provider-discover:244, model-plan:1477/1629/1918/1964/2554)
+    # filters on the value. Discarding it here meant nine of ten providers whose `paid:` entry is `false`
+    # were still counted as paid, so `basket not in paid_list` almost never fired - measured on the
+    # 2026-09-15 policy, where 9/10 keys under `paid:` are `false`.
+    paid = lane_policy.paid_accounts(data)
+    return free, paid
+
+
+def reachable(base):
+    """Does the endpoint exist? Any HTTP answer counts - 401 is a yes."""
+    if not base:
+        return None, "no api_base"
+    url = base.rstrip("/") + "/models"
+    try:
+        # Identify like a client: a CDN refuses `Python-urllib/3.x` with a 403 that means nothing.
+        probe = urllib.request.Request(url, headers={"User-Agent": "free-llm/1.0 (+https://github.com/free-llm) python-urllib"})
+        with urllib.request.urlopen(probe, timeout=PATIENCE) as response:
+            return True, "HTTP %s without a key" % response.status
+    except urllib.error.HTTPError as error:
+        return True, "HTTP %s (the host and path exist)" % error.code
+    except Exception as error:                                    # noqa: BLE001
+        return False, str(error)[:70]
+
+
+def main():
+    try:
+        data = provider_map.read_registry(REGISTRY)
+    except (OSError, ValueError) as error:
+        sys.exit("provider-audit: cannot read the registry %s (%s)" % (REGISTRY, str(error)[:80]))
+    providers = data.get("providers") or []
+    if not providers:
+        sys.exit("provider-audit: the registry %s lists no providers - nothing was checked" % REGISTRY)
+    classes = data.get("classes") or {}
+    present = env_names()
+    free_list, paid_list = policy_free_and_paid()
+
+    problems = 0
+    say("== %d providers, %d classes" % (len(providers), len(classes)))
+    if _PROVIDERS is None:
+        # Not a finding about any provider - a statement about this run. Said once, at the top, so nothing
+        # below is read as measured against the installed package when it was not.
+        say("   LiteLLM could not be imported here: prefixes checked against the frozen 1.79 list, "
+            "and the native-implementation check is skipped")
+    else:
+        say("   prefixes checked against the installed LiteLLM: %d providers" % len(_PROVIDERS))
+    for item in sorted(providers, key=lambda row: (row.get("class") or "", row["id"])):
+        notes = []
+        kind = classes.get(item.get("class") or "", {})
+
+        if not item.get("class"):
+            notes.append("no class")
+        prefix = item.get("prefix") or ""
+        if prefix and prefix in LOCAL_PREFIXES:
+            # Ours by construction. Reported as what it is: `config.yaml` routes these as `openai/` with an
+            # `api_base`, and only the registry uses this name. Saying "unknown prefix" here taught readers
+            # to ignore the check.
+            notes.append("prefix `%s` is ours, not LiteLLM's - the route is generic `openai/` + api_base"
+                         % prefix)
+        elif prefix and prefix not in KNOWN_PREFIXES:
+            notes.append("prefix `%s` is not one LiteLLM is known to have" % prefix)
+
+        # The opposite mistake and the one this gateway actually makes: riding the generic
+        # OpenAI-compatible route while the installed LiteLLM carries that vendor's own implementation,
+        # which is where request and response transformation, tool-call encoding, token accounting and
+        # sometimes the authentication live. A question, not a fault - the native provider can be narrower
+        # than the vendor's OpenAI-shaped endpoint, so this is for whoever holds the key to decide.
+        if prefix == "openai/" and _PROVIDERS:
+            native = item["id"] if item["id"] in _PROVIDERS else NATIVE_ALIAS.get(item["id"])
+            if native and native in _PROVIDERS:
+                notes.append("routed as generic `openai/`, but LiteLLM carries `%s/` natively" % native)
+
+        needs_key = kind.get("needs_key") and item.get("secret") is not False
+        env = (item.get("env") or [None])[0]
+        if needs_key and not env:
+            notes.append("needs a key and names no variable")
+        if needs_key and env and item.get("installed") and env not in present:
+            notes.append("marked installed but %s is not in .env" % env)
+
+        basket = item.get("allowance") or item["id"]
+        if item.get("free") and basket not in free_list:
+            notes.append("marked free but `%s` is not in free_providers" % basket)
+        if not item.get("free") and basket not in paid_list:
+            notes.append("marked paid but `%s` is not under `paid` - it would route as if free" % basket)
+
+        ok, how = reachable(item.get("api_base")) if item.get("class") != "native" else (None, "native")
+        if ok is False:
+            notes.append("the endpoint did not answer: %s" % how)
+
+        mark = "ok " if not notes else "!! "
+        say("  %s%-14s %-18s %-34s %s" % (mark, item["id"], item.get("class") or "-",
+                                          (item.get("api_base") or "-")[:34], how or ""))
+        for note in notes:
+            say("       - %s" % note)
+        problems += len(notes)
+
+    say("== %d thing%s to fix" % (problems, "" if problems == 1 else "s"))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

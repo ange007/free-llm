@@ -1,0 +1,10 @@
+[Unit]
+Description=Daily check of the models at 09:20
+
+[Timer]
+OnCalendar=*-*-* 09:20:00
+RandomizedDelaySec=600
+Persistent=true
+
+[Install]
+WantedBy=timers.target

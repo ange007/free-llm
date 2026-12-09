@@ -1,0 +1,8 @@
+[Unit]
+Description=Collect the model evidence the planner ranks on (no proposal, no install)
+After=network-online.target litellm.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/model-autoroute --refresh
+TimeoutStartSec=3600

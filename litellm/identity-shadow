@@ -1,0 +1,571 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""Shadow of `lib/identity.py`: the new one-place answers next to every old reader's, on this gateway's live data. READ-ONLY: it writes nothing but
+stdout (and `--json PATH`, under /tmp), changes no store, restarts and reloads nothing. It reads the config, the merged registry, the catalogue, the
+router's `/model/info` (skipped when unreachable), `--days` days of the spend log (aggregated in SQL, never raw rows) and the keys of the bench, probe,
+outcomes, latency and cache-share stores. Six sections: 1 provider (every old "which provider" next to `of_params` / `of_spend` / `of_key` / `of_route`),
+2 price class (`price_class` against each reader of it callable without side effects), 3 last-chance membership (the old `names_of_params` rule, kept here frozen, against
+`names_of(of_params())` through the guard's own `violations`), 4 chip keys (a front end's `modelident` key against `model_key().product`), 5 spend by
+attribution (calls and dollars per `Who.by`; the biggest rows nothing proves), 6 registry hash (the gateway's, and, when `IDENTITY_SHADOW_REGISTRY_COPY` names a copy of the merged registry kept elsewhere, that copy's).
+
+    identity-shadow [--section N]... [--days 7] [--cap 40] [--json /tmp/shadow.json]
+
+Nothing printed is a key, a token or a full endpoint: an endpoint is its host and a path with id-like segments masked. A rule that needs state this tool
+cannot build read-only is said as "skipped: needs X", never faked.
+"""
+import argparse
+import ast
+import collections
+import io
+import json
+import os
+import re
+import subprocess
+import sys
+import time
+import types
+import urllib.request
+from urllib.parse import urlsplit
+
+import yaml
+
+sys.dont_write_bytecode = True                  # read-only means no .pyc beside the modules it imports either
+HERE = os.path.dirname(os.path.abspath(__file__))
+for _base in ("/etc/litellm", "/usr/local/lib/free-llm", os.path.join(HERE, "..", "lib"), HERE):      # the last one added is searched first
+    if os.path.isdir(_base):
+        sys.path.insert(0, os.path.abspath(_base))
+import env                                                         # noqa: E402  (a host setting: environment, then hooks.env)
+import identity                                                    # noqa: E402  (beside this tool, else the installed lib)
+import provider_map                                                # noqa: E402
+import gateway_store                                               # noqa: E402  (store_path only: its reader moves a corrupt file aside, this tool never does)
+import last_chance                                                 # noqa: E402
+
+CONFIG = os.environ.get("LITELLM_CONFIG", "/etc/litellm/config.yaml")
+POLICY = os.environ.get("LITELLM_POLICY", "/etc/litellm/providers.yaml")
+ENV_FILE, PROXY = "/etc/litellm/.env", os.environ.get("LITELLM_PROXY", "http://127.0.0.1:4000")
+
+
+def registry_copy_path():
+    """The "registry copy": a copy of the merged registry kept somewhere else (a front end's, a backup's), which section 6 compares with the
+    gateway's own. `IDENTITY_SHADOW_REGISTRY_COPY` (environment or hooks.env) names the file; "" when it names none, and the copy is skipped."""
+    named = env.setting("IDENTITY_SHADOW_REGISTRY_COPY", "")
+    if named:
+        return named
+    # compat: `LITELLM_MIRROR` named the directory of the older copy (the store door names the file in it); removed before the public release
+    mirror = os.environ.get("LITELLM_MIRROR", "")
+    return gateway_store.store_path("providers-registry-merged", directory=mirror) if mirror else ""
+
+
+STALE_AFTER = 86400                        # a carried copy written longer ago than this is said to be stale
+CAP = 40                                   # lines of one list
+KIND_BELIEVED = 90 * 86400.0               # quota_state.KIND_BELIEVED: a learned kind older than this is not believed
+SKIPS = []
+SPEND_SQL = ("SELECT coalesce(api_base,''), coalesce(" + identity.PROVIDER_FIELD + ",''), coalesce(model,''), coalesce(model_id,''), count(*), "
+             "coalesce(sum(spend),0) FROM \"LiteLLM_SpendLogs\" WHERE \"startTime\" >= (now() AT TIME ZONE 'UTC') - interval '%d days' "
+             "AND coalesce(metadata->>'user_api_key_alias','') <> 'litellm-internal-health-check' GROUP BY 1, 2, 3, 4;")
+_ID = re.compile(r"^(?:[0-9a-f]{8,}|[0-9a-f]{8}-[0-9a-f-]{27}|\d{5,}|(?=[A-Za-z0-9_-]*\d)[A-Za-z0-9_-]{20,})$", re.I)
+_DATE = re.compile(r"-(?:\d{8}|\d{4}-\d{2}-\d{2}|\d{2}-\d{4}|\d{4})$")      # modelident._DATE: a snapshot
+
+
+# ---------------------------------------------------------------------------------------------- reading (nothing is written)
+def read(name, load=json.load):
+    """A store (by name) or a file as a dict; `{}` when it is missing or unreadable. Never moves a corrupt file aside."""
+    try:
+        with io.open(gateway_store.store_path(name, CONFIG) if name in gateway_store.STORES else name, encoding="utf-8") as handle:
+            data = load(handle)
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError, yaml.YAMLError):
+        return {}
+
+
+def router_deployments():
+    """`(deployments or None, why not)` from the router's `/model/info`. The master key is read from the env file the way `model-guard` does and goes
+    into one header: it is never printed."""
+    try:
+        key = next((l.split("=", 1)[1].strip().strip('"') for l in io.open(ENV_FILE, encoding="utf-8") if l.startswith("LITELLM_MASTER_KEY=")), "")
+    except OSError:
+        key = ""
+    try:
+        if not key:
+            return None, "no master key readable"
+        with urllib.request.urlopen(urllib.request.Request(PROXY + "/model/info", headers={"Authorization": "Bearer " + key}), timeout=15) as handle:
+            return [d for d in json.load(handle).get("data") or [] if isinstance(d, dict)], ""
+    except Exception as error:                                      # noqa: BLE001 - only the kind of failure is said, never the request
+        return None, "the router does not answer (%s)" % type(error).__name__
+
+
+def spend_rows(days):
+    """`(rows, why not)`: the spend log of the last `days` days aggregated by (api_base, provider, model, model_id), asked the way `model-usage-json` asks."""
+    sql = (SPEND_SQL % int(days)).replace('"', '\\"')
+    try:
+        done = subprocess.run(["su", "-", "postgres", "-c", "psql -d litellm -P pager=off -A -F'|' -t -c \"%s\"" % sql], capture_output=True, text=True, timeout=300)
+    except (OSError, subprocess.SubprocessError) as error:
+        return None, "psql did not run (%s)" % type(error).__name__
+    if done.returncode:
+        return None, "psql failed: %s" % (done.stderr or "").strip()[:100]
+    parts = [line.split("|") for line in done.stdout.splitlines()]
+    return [{"api_base": p[0], "provider": p[1], identity.PROVIDER_FIELD: p[1], "model": p[2], "model_id": p[3], "calls": int(p[4]), "spend": float(p[5] or 0)}
+            for p in parts if len(p) == 6 and p[4].isdigit()], ""
+
+
+def helpers():
+    """The modules a price rule needs, each optional: a missing one skips its rules and says so."""
+    found = types.SimpleNamespace(quota=None, measured=None, free_tier=None)
+    for field, module in (("quota", "modelplan.quota"), ("measured", "measured_rating"), ("free_tier", "free_tier")):
+        try:
+            setattr(found, field, __import__(module, fromlist=["x"]))
+        except Exception as error:                                  # noqa: BLE001
+            SKIPS.append("rules of %s: skipped: needs the %s module (%s)" % (field, module, type(error).__name__))
+    return found
+
+
+# ---------------------------------------------------------------------------------------------- printing
+def mask_url(url):
+    """An endpoint as host and path, an account id or any id-like path segment masked, no credentials, no query. `os.environ/X` stays."""
+    text = str(url or "")
+    if not text or text.startswith("os.environ/"):
+        return text
+    try:
+        parts = urlsplit(text if "://" in text else "https://" + text)
+        port = parts.port
+    except ValueError:
+        return "<unparsable>"
+    return (parts.hostname or "?") + (":%d" % port if port else "") + "/".join("<id>" if _ID.match(seg) else seg for seg in parts.path.split("/"))
+
+
+def labelled(deployments):
+    """`[(litellm_params, None, "model @ masked endpoint")]` of written or router deployments."""
+    return [(p, None, "%s @ %s" % (p.get("model"), mask_url(p.get("api_base")) or "-")) for p in ((e.get("litellm_params") or {}) for e in deployments)]
+
+
+def catalogue_rows(catalogue):
+    return [(basket, row) for basket, rows in sorted((catalogue.get("models") or {}).items()) if isinstance(rows, list) for row in rows if isinstance(row, dict)]
+
+
+class Kinds(object):
+    """Rows grouped by the kind of difference: a count, the weight of calls and dollars, and two examples."""
+
+    def __init__(self):
+        self.rows = collections.OrderedDict()
+
+    def add(self, kind, example, calls=1, spend=0.0):
+        row = self.rows.setdefault(kind, {"n": 0, "calls": 0, "spend": 0.0, "examples": []})
+        row["n"], row["calls"], row["spend"] = row["n"] + 1, row["calls"] + calls, row["spend"] + spend
+        if len(row["examples"]) < 2 and example not in row["examples"]:
+            row["examples"].append(example)
+
+    def total(self):
+        return sum(row["n"] for row in self.rows.values())
+
+    def lines(self, money=False):
+        out = []
+        for kind, row in sorted(self.rows.items(), key=lambda item: -item[1]["n"]):
+            out.append("  %5d  %s%s" % (row["n"], kind, "   (%d calls, $%.4f)" % (row["calls"], row["spend"]) if money else ""))
+            out.extend("           e.g. " + example for example in row["examples"])
+        return out[:CAP] + (["  ... %d more lines" % (len(out) - CAP)] if len(out) > CAP else [])
+
+    def data(self):
+        return {kind: {k: v for k, v in row.items() if k != "examples"} for kind, row in self.rows.items()}
+
+
+# ---------------------------------------------------------------------------------------------- 1. which provider
+def ident(name):
+    """The registry id a name stands for (`?name` for a name no entry owns), None for no answer."""
+    text = str(name or "").strip()
+    entry = provider_map.entry_of(text) if text else None
+    return entry["id"] if entry else ("?" + text if text else None)
+
+
+def old_names_of_params(params):
+    """`provider_map.names_of_params` as it was before C5d, frozen: the exact `api_base`'s account names, plus the spellings of a non-generic route head. It is
+    what the new `names_of(of_params(...))` is compared with, so the comparison stays one between two rules after `provider_map` itself moved to the new one."""
+    params = params or {}
+    bases = {}
+    for row in provider_map.load().entries:                 # the old exact table: a base as written, dropped when two entries share it
+        if str(row.get("api_base") or "").strip():
+            bases.setdefault(str(row["api_base"]).rstrip("/"), []).append(row)
+    rows = bases.get(str(params.get("api_base") or "").strip().rstrip("/")) or []
+    entry = rows[0] if len(rows) == 1 else None
+    found = provider_map.account_names(entry.get("allowance") or entry["id"]) if entry else set()
+    head = str(params.get("model") or "").split("/", 1)[0]
+    if head and not provider_map.is_generic(head):
+        found |= provider_map.names_of(head)
+    return {name for name in found if name}
+
+
+def usage_service_of(row):
+    """`model-usage-json`'s `service_of` as it reads a spend row until C6: the endpoint's basket, else the provider field's, else - for the generic `openai` - the
+    owner of the bare prefix, else the provider field as written."""
+    found = provider_map.basket_of(row["api_base"]) or provider_map.basket_of(row["provider"])
+    owner = provider_map.load().registry.owner
+    if not found and provider_map.is_generic(row["provider"]) and owner is not None:
+        found = owner.allowance
+    return found or row["provider"]
+
+
+def old_provider(params, row=None):
+    """`{old function: registry id}` for a deployment's `litellm_params`; a spend row adds `model-usage-json`'s `service_of`."""
+    pm = provider_map
+    out = {"entry_of_params": (pm.entry_of_params(params) or {}).get("id"), "basket_of_params": ident(pm.basket_of_params(params)),
+           "store_basket_of_params": ident(pm.store_basket_of_params(params)), "deployment_basket": ident(pm.deployment_basket(params))}
+    if row is not None:                      # `model-usage-json`'s `service_of` (below)
+        out["service_of"] = ident(usage_service_of(row))
+    return out
+
+
+def difference(old, new):
+    first, second = "nothing" if old is None else "raw name" if old.startswith("?") else "entry", "nothing" if new is None else "entry"
+    return "%s -> %s" % (first, "a different entry" if first == second == "entry" else second)
+
+
+def compare_provider(reg, params, row=None, deployments=None):
+    """`(who, [(kind, detail)])`: the new answer and every old reader that disagrees with it (by registry id, then by the names it spells)."""
+    who = identity.of_spend(reg, row, deployments) if row is not None else identity.of_params(reg, params)
+    new = who.entry["id"] if who.entry is not None else None
+    out = [("%s: %s [new by %s]" % (fn, difference(old, new), who.by), "old=%s new=%s" % (old, new)) for fn, old in old_provider(params, row).items() if old != new]
+    old_names, new_names = {n for n in old_names_of_params(params) if provider_map.entry_of(n)}, identity.names_of(who)      # an unknown head is no provider
+    if old_names != new_names:
+        words, short = {w for e in who.candidates for w in e.words}, lambda names: ",".join(sorted(names))[:60] or "-"
+        out.append(("names_of_params: %s [new by %s]" % ("new adds only a prefix word" if old_names <= new_names and new_names - old_names <= words else "the names differ", who.by),
+                    "only old {%s} only new {%s}" % (short(old_names - new_names), short(new_names - old_names))))
+    return who, out
+
+
+def spend_params(row):
+    """A spend row as the `litellm_params` a deployment reader is given: its `model` is the route as written, the provider put in front when it lacks it."""
+    model = row["model"]
+    return {"api_base": row["api_base"] or None, "model": model if not row["provider"] or model.startswith(row["provider"] + "/") else "%s/%s" % (row["provider"], model)}
+
+
+def alias_row(row):
+    """A spend row naming no provider, no endpoint and no route: a lane alias a call died on (`strong`, `lead-fb6`). Nothing can name its provider."""
+    return not row["provider"] and not row["api_base"] and "/" not in row["model"]
+
+
+def provider_report(reg, subjects):
+    """`(lines, data)`: for each kind of subject (`name`, `[(params, row or None, label)]`, deployments) the rows where an old answer differs."""
+    lines, data = [], {}
+    for name, rows, deployments in subjects:
+        kinds, by, aliases = Kinds(), collections.Counter(), [r for _p, r, _l in rows if r and alias_row(r)]
+        for params, row, label in rows:
+            if row and alias_row(row):
+                continue
+            who, diffs = compare_provider(reg, params, row, deployments)
+            by[who.by] += 1
+            for kind, detail in diffs:
+                kinds.add(kind, "%s | %s" % (label, detail), row["calls"] if row else 1, row["spend"] if row else 0.0)
+        lines.append("%s: %d rows, %d differences in %d kinds; new answers by %s%s" % (name, len(rows) - len(aliases), kinds.total(), len(kinds.rows),
+                     ", ".join("%s=%d" % (k, v) for k, v in sorted(by.items(), key=lambda i: str(i[0]))),
+                     "; %d lane-alias rows (%d calls) left out" % (len(aliases), sum(r["calls"] for r in aliases)) if aliases else ""))
+        lines.extend(kinds.lines(money=name.startswith("spend")))
+        data[name] = {"rows": len(rows), "by": {str(k): v for k, v in by.items()}, "kinds": kinds.data()}
+    return lines, data
+
+
+def store_report(reg, keyed, routed, deployments):
+    """Store keys: `basket|model` keys read by `of_key`; route-keyed stores (a `provider/model` string) read by `of_route` against the config."""
+    kinds = Kinds()
+    for store, keys in keyed.items():
+        for key in keys:
+            who = identity.of_key(reg, key)
+            if who.entry is None or identity.store_name(who) != key.partition("|")[0]:
+                kinds.add("%s: the basket %s" % (store, "names no entry" if who.entry is None else "is not the store name (%s)" % identity.store_name(who)), key)
+    lines, data = ["basket|model store keys: %d keys in %d stores, %d differ" % (sum(len(k) for k in keyed.values()), len(keyed), kinds.total())] + kinds.lines(), {"store keys": kinds.data()}
+    for store, keys in routed.items():
+        count, examples = collections.Counter(), {}
+        for route in keys:
+            who = identity.of_route(reg, route, deployments)
+            tag = "named head" if route.partition("/")[0] not in reg.generic else "generic head, one provider in the config" if who.sure else \
+                  "generic head, %d providers in the config" % len(who.candidates) if len(who.candidates) > 1 else "generic head, no provider in the config"
+            count[tag] += 1
+            examples.setdefault(tag, route)
+        lines.append("route-keyed %s: %d keys: %s" % (store, len(keys), "; ".join("%s=%d" % (t, n) for t, n in sorted(count.items()))))
+        lines.extend("      e.g. %s: %s" % (t, e) for t, e in sorted(examples.items()) if t.startswith("generic head,") and "one provider" not in t)
+        data["route keys " + store] = dict(count)
+    return lines, data
+
+
+# ---------------------------------------------------------------------------------------------- 2. price class
+def fresh_kinds(now):
+    """`{"KEY|model": "free"|"paid"}`: the learned kinds younger than KIND_BELIEVED, from the quota state file (read here, not through its loader)."""
+    rows = read("quota-state").get("kinds") or {}
+    return {slot: row["kind"] for slot, row in rows.items() if isinstance(row, dict) and row.get("kind") in ("free", "paid") and now - float(row.get("at") or 0) < KIND_BELIEVED}
+
+
+def settle(ctx, row, free_accounts):
+    """The row as the planner hands it to `row_is_free` / `free_class` (preview.py :183-204): the free tier, an included row as prepaid, else the settled price."""
+    row, prov = dict(row), str(row.get("provider") or "")
+    if ctx.quota is None:
+        return row
+    if not row.get("free") and ctx.quota.free_tier_of(prov, row.get("id")) is not None:
+        row["free"], row["_free_tier"] = True, True
+    if row.get("included") and not row.get("free"):
+        row["free"], row["_prepaid"] = True, True
+    elif row.get("free") is None:
+        row["free"] = ctx.quota.settled_free(row, prov, free_accounts)
+    return row
+
+
+# Each reader of "is it free" since the switch (2026-11-10) asks `identity.price_class`; a rule is held against the part of the answer it reads:
+# `free` the class is free, `costs` `identity.costs_nothing` (free, or included at nothing: the lanes' free key, a spent window's scope),
+# `included` included and not rated at nothing (the purse's own models), `marker` the vendor's marker.
+def old_row_rules(ctx, row, entry, free_accounts):
+    """`{rule: (yes/no, against)}` for a catalogue row."""
+    prov, mid = str(row.get("provider") or ""), str(row.get("id") or "")
+    settled = settle(ctx, row, free_accounts)
+    rules = {"last_chance.row_is_free (settled row)": (last_chance.row_is_free(settled), "free")}
+    if ctx.quota:
+        rules.update({"quota.free_class (settled row)": (ctx.quota.free_class(settled), "costs"),
+                      "quota.settled_free": (ctx.quota.settled_free(row, prov, free_accounts), "costs")})
+    pair = (row.get("price_in"), row.get("price_out")) if row.get("price_in") is not None and row.get("price_out") is not None else None
+    if ctx.measured and ctx.quota:
+        klass, source = ctx.measured.listing_class(prov, {"id": mid, "pricing": pair}, row, free_accounts, ctx.quota.free_tier_of(prov, mid) is not None)
+        rules["measured_rating.listing_class (costs)"] = (klass == identity.FREE or source == identity.ZERO_RATED, "costs")
+        rules["measured_rating.included_of"] = (ctx.measured.included_of({"_included": ctx.measured.draws_on_the_purse(klass, source),
+                                                                           "free": klass == identity.FREE or source == identity.ZERO_RATED}), "included")
+    return rules
+
+
+def old_deployment_rules(entry):
+    """`{rule: (yes/no, against)}` for a written deployment. `quota_gate` is not imported (it publishes holds at import): its spent-hold inputs are
+    `provider_map.entry_price_class`, the function it calls."""
+    klass, source = provider_map.entry_price_class(entry)
+    return {"last_chance.entry_is_free": (last_chance.entry_is_free(entry), "free"),
+            "quota_gate.holds_row free row": (provider_map.costs_nothing(klass, source), "costs"),
+            "quota_gate.holds_row marker": (source == "marker", "marker")}
+
+
+def disagrees(rule, old, cls, source):
+    """Does a reader's yes/no contradict the class? Each is held against the part of the answer it reads (see above)."""
+    old, against = bool(old[0]), old[1]
+    if against == "included":
+        return (cls == identity.INCLUDED and source != identity.ZERO_RATED) != old
+    if against == "costs":
+        return identity.costs_nothing(cls, source) != old
+    if against == "marker":
+        return (source == "marker") != old
+    return (cls == identity.FREE) != old
+
+
+def price_report(reg, ctx, catalogue, deployments, pol, now):
+    """`(lines, data)`: every catalogue row and written deployment, each old rule next to `identity.price_class`; a rule that contradicts the class is a difference."""
+    free_accounts, kinds, states = set(pol.get("free_providers") or []), fresh_kinds(now), read("providers-state").get("providers") or {}
+    tally, found, classes = collections.defaultdict(lambda: [0, 0]), Kinds(), collections.Counter()
+    if ctx.quota and kinds:
+        ctx.quota._state.QUOTA_KINDS["rows"] = {s: {"kind": k, "at": now} for s, k in kinds.items()}      # settled_free reads these, not the file
+
+    def opened(entry):
+        names = identity.names_of(identity.Who(entry, "named", (entry,))) if entry else set()
+        row = next((r for k, r in states.items() if isinstance(r, dict) and (k in names or r.get("basket") in names)), {})
+        return bool(ctx.free_tier and ctx.free_tier.account_open(row))
+
+    def judge(subject, label, who, row, subject_id, rules):
+        cls, source = identity.price_class(subject_id, who, row, kinds, free_accounts, opened(who.entry))
+        classes[(subject, cls)] += 1
+        for rule, old in rules.items():
+            tally[rule][0] += 1
+            if disagrees(rule, old, cls, source):
+                tally[rule][1] += 1
+                found.add("%s: old %s, new %s (%s)" % (rule, "yes" if old[0] else "no", cls, source), label)
+    for basket, row in catalogue_rows(catalogue):
+        who = identity.of_row(reg, row)
+        judge("catalogue", "%s|%s" % (basket, row.get("id")), who, row, row.get("id"), old_row_rules(ctx, row, who.entry, free_accounts))
+    for entry in deployments:
+        params = entry.get("litellm_params") or {}
+        judge("deployment", "%s @ %s" % (params.get("model"), mask_url(params.get("api_base")) or "-"), identity.of_params(reg, params),
+              {"litellm_params": params, "model_info": entry.get("model_info") or {}}, params.get("model"), old_deployment_rules(entry))
+    lines = ["new classes: " + ", ".join("%s %s=%d" % (s, c, n) for (s, c), n in sorted(classes.items()))]
+    lines += ["%-42s compared %5d, differ %5d" % (rule, n, d) for rule, (n, d) in sorted(tally.items())] + found.lines() + SKIPS
+    lines += ["skipped: three older readers of the price class live in a front end's own code and cannot be run from here"]
+    return lines, {"tally": {r: list(v) for r, v in tally.items()}, "kinds": found.data(), "classes": {"%s %s" % k: v for k, v in classes.items()}}
+
+
+# ---------------------------------------------------------------------------------------------- 3. last-chance membership
+def membership_report(reg, cfg, pol):
+    """Old `last_chance.violations` (names from `old_names_of_params`, the rule `provider_map.names_of_params` had before C5d) against the same function fed `identity.names_of(of_params(...))`, on the live
+    marked list and again with each provider of the config marked alone (so an empty list still tests the answer)."""
+    def new_names(params):
+        return identity.names_of(identity.of_params(reg, params))
+
+    def run(policy):
+        return set(last_chance.violations(cfg, policy, old_names_of_params)), set(last_chance.violations(cfg, policy, new_names))
+    marked, (live_old, live_new) = last_chance.baskets(pol), run(pol)
+    lines = ["live list %s: old violations %d, new %d, only old %d, only new %d" % (marked or "(none marked)", len(live_old), len(live_new), len(live_old - live_new), len(live_new - live_old))]
+    params = [e.get("litellm_params") or {} for e in cfg.get("model_list") or []]
+    baskets = sorted({provider_map.basket_of(n) or n for p in params for n in old_names_of_params(p) | new_names(p)})
+    differ, seen = [], [0, 0]
+    for basket in baskets:
+        old, new = run({"last_chance": {basket: 1}})
+        seen = [seen[0] + len(old), seen[1] + len(new)]
+        if old != new:
+            differ.append((basket, old, new))
+    lines.append("each provider marked alone: %d tested (%d old / %d new violations in all), %d differ" % (len(baskets), seen[0], seen[1], len(differ)))
+    lines += ["  %-18s old %3d new %3d  only old %s  only new %s" % (b, len(o), len(n), sorted(o - n)[:3], sorted(n - o)[:3]) for b, o, n in differ[:CAP - 2]]
+    lines += ["  ... %d more providers" % (len(differ) - CAP + 2)] if len(differ) > CAP - 2 else []
+    return lines, {"live": {"marked": marked, "old": len(live_old), "new": len(live_new)}, "tested": len(baskets), "differ": {b: [len(o), len(n)] for b, o, n in differ}}
+
+
+# ---------------------------------------------------------------------------------------------- 4. chip keys
+def variant_suffixes(registry):
+    """`QUANT_VARIANT_SUFFIXES` read from the planner's settings source (what a front end copies), else the registry's `rating_variant` words."""
+    for base in sys.path:
+        path = os.path.join(base, "modelplan", "settings.py")
+        try:
+            for node in ast.parse(io.open(path, encoding="utf-8").read()).body if os.path.isfile(path) else ():
+                if isinstance(node, ast.Assign) and any(getattr(t, "id", "") == "QUANT_VARIANT_SUFFIXES" for t in node.targets):
+                    return tuple(ast.literal_eval(node.value))
+        except (OSError, SyntaxError, ValueError):
+            pass
+    return tuple((registry.get("model_words") or {}).get("rating_variant") or ())
+
+
+def chip_key(mid, suffixes):
+    """`modelident.identity(...)["k"]` of an unkeyed row: the id without path, `:tag`, `-free` and a snapshot date, flat, with a precision tail off."""
+    name = str(mid or "").lower().strip().lstrip("~").rsplit("/", 1)[-1].split(":", 1)[0]
+    while True:
+        shorter = _DATE.sub("", re.sub(r"-free$", "", name))
+        if shorter == name or not shorter:
+            break
+        name = shorter
+    flat = re.sub(r"[^a-z0-9]", "", name)
+    return (re.sub(r"(?:%s)+$" % "|".join(sorted(suffixes, key=len, reverse=True)), "", flat) if suffixes else flat) or flat
+
+
+def merge_cause(reg, products):
+    """Why the front end's key calls these products one model: a snapshot, the vendor directory, a `:tag`, a `-free` twin, or another suffix."""
+    tails = {p.rsplit("/", 1)[-1] for p in products}
+    if len({identity.model_key(p, None, reg).line for p in products}) == 1:
+        return "a snapshot of one line"
+    if len(tails) == 1:
+        return "the vendor directory"
+    if len({t.partition(":")[0] for t in tails}) == 1:
+        return "a :tag (tier or batch)"
+    return "a -free twin" if len({re.sub(r"-free$", "", t.partition(":")[0]) for t in tails}) == 1 else "another suffix (precision or size)"
+
+
+def chip_report(reg, catalogue, suffixes):
+    """Per provider: distinct models by the front end's key against `model_key().product`; the products the old key merges, by cause."""
+    lines, data, causes, examples, by_basket = ["%-22s %6s %6s %7s" % ("provider", "old", "new", "merged")], {}, collections.Counter(), {}, collections.defaultdict(list)
+    for basket, row in catalogue_rows(catalogue):
+        by_basket[basket].append(row)
+    for basket, rows in sorted(by_basket.items()):
+        old, new = collections.defaultdict(set), collections.defaultdict(set)
+        for row in rows:
+            product, key = identity.model_key(row.get("id"), identity.of_row(reg, row), reg).product, chip_key(row.get("id"), suffixes)
+            old[key].add(product)
+            new[product].add(key)
+        merged = [(k, p) for k, p in sorted(old.items()) if len(p) > 1]
+        for key, products in merged:
+            cause = merge_cause(reg, products)
+            causes[cause] += 1
+            examples.setdefault(cause, "%s: %s <- %s" % (basket, key, ", ".join(sorted(products)[:3])))
+        data[basket] = {"old": len(old), "new": len(new), "merged": len(merged), "split by old": sum(1 for k in new.values() if len(k) > 1)}
+        lines.append("%-22s %6d %6d %7d" % (basket, len(old), len(new), len(merged)))
+    lines.append("%-22s %6d %6d %7d" % ("total", sum(d["old"] for d in data.values()), sum(d["new"] for d in data.values()), sum(causes.values())))
+    for cause, count in causes.most_common():
+        lines += ["  %5d old keys hide several products through %s" % (count, cause), "           e.g. " + examples[cause]]
+    lines.append("products the old key splits in two: %d" % sum(d["split by old"] for d in data.values()))
+    return lines, dict(data, causes=dict(causes))
+
+
+# ---------------------------------------------------------------------------------------------- 5. spend by attribution
+def attribution(reg, rows, deployments):
+    """`(lines, data)`: calls and dollars per `Who.by`, and the 20 biggest rows nothing proves (host, host_owner, None). Lane-alias rows (`alias_row`) are
+    counted under None but summed in one line, not listed."""
+    totals = collections.OrderedDict((b, [0, 0.0, 0]) for b in ("endpoint", "env_template", "prefix", "named", "config", "host", "host_owner", None))
+    worst, aliases = collections.defaultdict(list), []
+    for row in rows:
+        who = identity.of_spend(reg, row, deployments)
+        slot = totals.setdefault(who.by, [0, 0.0, 0])
+        slot[0], slot[1], slot[2] = slot[0] + row["calls"], slot[1] + row["spend"], slot[2] + 1
+        if who.by in ("host", "host_owner", None):
+            (aliases if alias_row(row) else worst[who.by]).append((row, who))
+    lines = ["%-14s %15s %12s %6s" % ("by", "calls", "dollars", "rows")] + ["%-14s %15d %12.4f %6d" % (b, c, d, n) for b, (c, d, n) in totals.items()]
+    lines.append("%-14s %15d %12.4f %6d" % ("total", sum(t[0] for t in totals.values()), sum(t[1] for t in totals.values()), sum(t[2] for t in totals.values())))
+    for by in ("host", "host_owner", None):
+        lines.append("top %d rows attributed to %s (of %d), by dollars then calls:" % (min(20, len(worst[by])), by, len(worst[by])))
+        for row, who in sorted(worst[by], key=lambda item: (-item[0]["spend"], -item[0]["calls"]))[:20]:
+            lines.append("  $%-9.4f %6d calls  %-14s %-34s %s%s" % (row["spend"], row["calls"], row["provider"] or "-", row["model"][:34],
+                         mask_url(row["api_base"]) or "(no api_base)", "  -> %s" % who.entry["id"] if who.entry is not None else ""))
+    lines.append("not listed under None: %d lane-alias rows, %d calls, $%.4f (no provider, no endpoint, no route: a call that died on its alias)"
+                 % (len(aliases), sum(r["calls"] for r, _w in aliases), sum(r["spend"] for r, _w in aliases)))
+    return lines, dict({str(b): {"calls": c, "dollars": round(d, 6), "rows": n} for b, (c, d, n) in totals.items()}, alias_rows=len(aliases))
+
+
+# ---------------------------------------------------------------------------------------------- 6. registry hash
+def hash_report(shipped, overlay, merged_old, carried, where=None, missing="carried copy: not yet published", now=None):
+    """The gateway's merged registry hash; `identity.merge_registry` of the files against `provider_map.read_registry`; the registry copy kept elsewhere (`where`: the
+    gateway's own file is not that copy) with its hash and its age (`_written`)."""
+    gateway, merged = identity.registry_hash(merged_old), identity.registry_hash(identity.merge_registry(shipped, overlay))
+    lines = ["gateway merged registry (provider_map.read_registry): %s, %d providers, overlay %s" % (gateway, len(merged_old.get("providers") or []), "present" if overlay else "none"),
+             "identity.merge_registry of the same two files:        %s  (%s)" % (merged, "equal" if merged == gateway else "DIFFERENT")]
+    if carried:
+        age = (now if now is not None else time.time()) - float(carried.get("_written") or 0)
+        lines.append("carried copy written %s%s" % ("%.1f h ago" % (age / 3600.0) if carried.get("_written") else "(no `_written` stamp)", "  STALE (older than a day: the gateway's publisher has stopped)" if carried.get("_written") and age > STALE_AFTER else ""))
+        lines.append("carried copy %s: stated hash %s, recomputed %s, gateway %s" % (where or registry_copy_path(), carried.get("_hash"), identity.registry_hash(carried),
+                     "equal" if carried.get("_hash") == identity.registry_hash(carried) == gateway else "DIFFERENT"))
+    return lines + ([] if carried else [missing]), {"gateway": gateway, "merge_equal": merged == gateway, "carried": bool(carried)}
+
+
+# ---------------------------------------------------------------------------------------------- the run
+def main(argv=None):
+    global CAP
+    parser = argparse.ArgumentParser(description="Compare every old provider / price-class / last-chance answer with lib/identity on live data (read-only).")
+    parser.add_argument("--section", type=int, action="append", choices=range(1, 7), help="print only this section (repeatable)")
+    parser.add_argument("--days", type=int, default=7, help="days of spend log (default 7)")
+    parser.add_argument("--cap", type=int, default=CAP, help="lines of one list (default %d)" % CAP)
+    parser.add_argument("--json", metavar="PATH", help="also write the numbers as JSON; the file must be under /tmp")
+    parser.add_argument("--registry-copy", "--carried", dest="carried", metavar="PATH", help="a copy of the merged registry kept elsewhere (default: $IDENTITY_SHADOW_REGISTRY_COPY, when set; without one section 6 skips the copy); a gateway host has no such file and section 6 says how to name one")
+    args = parser.parse_args(argv)
+    if args.json and not os.path.abspath(args.json).startswith("/tmp/"):
+        parser.error("--json PATH must be under /tmp")
+    CAP, want, now = args.cap, set(args.section or range(1, 7)), time.time()
+    registry = provider_map.read_registry()
+    reg, cfg, pol, catalogue = identity.Registry(registry), read(CONFIG, yaml.safe_load), read(POLICY, yaml.safe_load), read("model-catalog")
+    config_rows = [e for e in cfg.get("model_list") or [] if isinstance(e, dict)]
+    router, why = router_deployments() if want & {1, 5} else (None, "not needed")
+    spend, spend_why = spend_rows(args.days) if want & {1, 5} else (None, "not needed")
+    deployments = router or config_rows                                    # the router's rows carry the `model_id` a spend row joins to
+    out, data = [], {}
+
+    def section(number, title, built):
+        if number in want:
+            out.append("\n=== %d. %s ===" % (number, title))
+            lines, data[title] = built()
+            out.extend(lines)
+
+    def providers():
+        lines, found = provider_report(reg, [
+            ("config deployments", labelled(config_rows), config_rows),
+            ("router deployments" + ("" if router else " (skipped: %s)" % why), labelled(router or []), deployments),
+            ("spend rows" + ("" if spend is not None else " (skipped: %s)" % spend_why),
+             [(spend_params(r), r, "%s/%s @ %s" % (r["provider"] or "-", r["model"], mask_url(r["api_base"]) or "-")) for r in spend or []], deployments)])
+        keyed = {n: [k for k in (lambda d: d["models"] if isinstance(d.get("models"), dict) else d)(read(n)) if "|" in k] for n in ("bench-big", "bench", "probe")}
+        keyed["measured-rating"] = [k for k in read("measured-rating").get("models") or {} if "|" in k]
+        routed = {"outcomes": list((read("model-outcomes").get("since") or {}).get("models") or {}),
+                  "latency": list(((read("reliability").get("_latency") or {}).get("deployments")) or {}),
+                  "cache share": [m["model"] for m in (read("usage").get("cache_share") or {}).get("models") or [] if isinstance(m, dict) and m.get("model")]}
+        more, found["stores"] = store_report(reg, keyed, routed, deployments)
+        return lines + ["--- stores"] + more, found
+
+    def hashes():
+        where = args.carried or registry_copy_path()
+        here = bool(where) and os.path.isfile(where)
+        return hash_report(read(provider_map.registry_path()), read(provider_map.overlay_path()) or None, registry, read(where) if here else {}, where,
+                           "carried copy: not yet published" if where else
+                           "carried copy: not configured - skipped (set IDENTITY_SHADOW_REGISTRY_COPY, or pass --registry-copy PATH, to compare a copy of the merged registry kept elsewhere)")
+    section(1, "provider", providers)
+    section(2, "price_class", lambda: price_report(reg, helpers(), catalogue, config_rows, pol, now))
+    section(3, "last-chance membership", lambda: membership_report(reg, cfg, pol))
+    section(4, "chip keys", lambda: chip_report(reg, catalogue, variant_suffixes(registry)))
+    section(5, "spend by attribution (%d days)" % args.days, lambda: attribution(reg, spend, deployments) if spend is not None else (["skipped: %s" % spend_why], {}))
+    section(6, "registry hash", hashes)
+    print("\n".join(out).lstrip("\n"))
+    if args.json:
+        with io.open(args.json, "w", encoding="utf-8") as handle:
+            json.dump(data, handle, indent=1, sort_keys=True, default=str)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

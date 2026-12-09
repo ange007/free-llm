@@ -1,0 +1,97 @@
+{
+  "brief": "debug",
+  "recordedAt": "2026-11-20T00:00:00.000Z",
+  "_note": "Synthetic: shaped from the plugin's run-record schema to exercise the offline expectations. Replace it with a live recording: node eval/run.js --live --only <id> --save-records eval/recorded",
+  "run": {
+    "runId": "fl-debug",
+    "mode": "write",
+    "paidDispatches": 0,
+    "costUsd": 0,
+    "diagnostics": [],
+    "state": "done",
+    "taskInfo": {
+      "kind": "debug",
+      "writes": true,
+      "difficulty": "normal",
+      "classifiedBy": "model",
+      "confidence": "high",
+      "reason": "r",
+      "needsInput": false
+    },
+    "childSessions": 6,
+    "stages": [
+      {
+        "id": "diagnosis",
+        "role": "debugger",
+        "status": "passed",
+        "band": "free",
+        "lane": "plan-free",
+        "result": {
+          "stageId": "diagnosis",
+          "status": "pass",
+          "summary": "debugger done"
+        }
+      },
+      {
+        "id": "fix",
+        "role": "implementer",
+        "status": "passed",
+        "band": "free",
+        "lane": "code-free",
+        "result": {
+          "stageId": "fix",
+          "status": "pass",
+          "summary": "implemented",
+          "changedPaths": [
+            "util.js",
+            "util.test.js"
+          ]
+        },
+        "verifiedChangedPaths": [
+          "util.js",
+          "util.test.js"
+        ]
+      },
+      {
+        "id": "verification",
+        "role": "tester",
+        "status": "passed",
+        "band": "free",
+        "lane": "review-free",
+        "result": {
+          "stageId": "verification",
+          "status": "pass",
+          "summary": "checked",
+          "tests": [
+            {
+              "command": "npm test",
+              "exitCode": 0,
+              "status": "passed"
+            }
+          ]
+        },
+        "testLogs": [
+          {
+            "command": "npm test",
+            "exit": 0,
+            "tail": "# pass 4",
+            "ref": "artifact"
+          }
+        ]
+      },
+      {
+        "id": "review",
+        "role": "reviewer",
+        "status": "passed",
+        "band": "free",
+        "lane": "plan-free",
+        "result": {
+          "stageId": "review",
+          "status": "pass",
+          "summary": "reviewer done"
+        }
+      }
+    ],
+    "task": "average([]) in util.js returns NaN. Find the cause and fix it so an empty list gives 0; add a regression test."
+  }
+}

@@ -1,0 +1,7 @@
+[Unit]
+Description=Remove aliases whose provider says the model is gone
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/model-prune
+Nice=10

@@ -1,0 +1,34 @@
+# file  count of os.environ.get(NAME, default) / os.getenv(NAME, default): readers that let an empty value win. May fall, never rise
+# (tests/settings-empty-value.py --update after a count falls). A new setting is read with env.environ(NAME, default) or env.setting.
+litellm/chain_deadline.py 3
+litellm/copilot-signin 4
+litellm/copilot_quota.py 1
+litellm/gateway_store.py 4
+litellm/identity-shadow 3
+litellm/key_health.py 2
+litellm/lane_wait.py 5
+litellm/last-chance-scrub 3
+litellm/last_chance_gate.py 1
+litellm/lead_gate.py 1
+litellm/litellm-engine-watch 7
+litellm/litellm-local-fixes 1
+litellm/litellm-memory-watch 5
+litellm/litellm-reload 9
+litellm/litellm-unpin 3
+litellm/live_timeout.py 2
+litellm/measured_rating.py 2
+litellm/model-autoroute 1
+litellm/model-catalog 1
+litellm/model-guard 2
+litellm/model-plan-launcher 1
+litellm/model-prune 3
+litellm/model-setup 2
+litellm/model-watch 4
+litellm/pool_limits.py 3
+litellm/provider-apply 3
+litellm/provider-audit 1
+litellm/provider-discover 1
+litellm/provider-state 1
+litellm/provider-upstream 3
+litellm/quota-replan 4
+litellm/quota_gate.py 5

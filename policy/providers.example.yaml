@@ -1,0 +1,199 @@
+# providers.example.yaml — the policy to start from.
+#
+# Copy to /etc/litellm/providers.yaml and edit. Every number here is a decision, and the comments say what
+# each one buys; the two lists at the bottom are the ones that cost money if they are wrong.
+#
+# What is deliberately empty:
+#   deny        one deployment's measurements. Yours will differ; `model-refusals` and `model-guard` fill this in
+#               by themselves, with a reason and a date on every entry.
+#   pin_head    holding a model at the head of a tier by hand. Useful, temporary, and personal.
+#
+# What is deliberately not empty: `agent_unfit`. Those two entries are the most expensive lesson in this
+# repository — a model can answer every probe perfectly and still be unable to do the work.
+enabled:
+- google
+- mistral
+- nim
+- ollama
+- groq
+- openrouter
+
+# The lanes. `min_quality` is the floor a model must clear to LEAD the tier; `want` decides
+# what the sorting optimises for. These are the numbers to touch first.
+tiers:
+  plan:
+    want: quality
+    min_quality: 60
+  # code / review / reasoning carry no `min_quality` or `rating_category`: model-plan derives the floor each run as a quantile of the pool
+  # that passes the hard checks (`floor_quantile:` is the knob, 0.25 for code and 0.5 for the others; `min_quality:` pins it by hand).
+  # `review` is ranked by its `overall` rating alone and its head and first links are not the model that heads `strong` where another model of the same
+  # rating band can lead (the role fields `weights` and `apart_from`; `roles: {review: {weights: null, apart_from: []}}` turns both off).
+  # Every external lane (code, review, reasoning, plan, strong, fast, bulk) also gets a derived `<lane>-free` lane for an external agent's key, planned from the
+  # same tier as its base lane and holding only rows of price class `free`; `roles: {code-free: {disabled: true}}` switches one off.
+  # `paid_variants: [code, review]` (top level, absent by default) opts into `<lane>-paid` lanes that hold only non-free rows. See docs/tiers.md.
+  # `plan` and `review` ask a head for what the lane is really asked for (`needs_calls_per_day: demand`), let a model with a smaller daily allowance lead (`short_quota: head`) and wait up to 300 s
+  # for it (`head_p95_max`); `code`, `strong` and `reasoning` keep the room work lanes' bars. `roles: {review: {head_p95_max: null, needs_calls_per_day: room, short_quota: none}}` gives them back.
+  code:
+    want: quality
+  review:
+    want: quality
+  reasoning:
+    want: balance
+  fast:
+    want: speed
+    request_tokens: 6000
+    min_quality: 30
+  # Opt-in lane for image input: only models whose catalogue row states `image` stand in it. Uncomment to get it (not if the config already holds a hand-written `vision` group: see docs/tiers.md).
+  # vision:
+  #   want: quality
+  plan-paid:
+    want: quality
+    rating_category: agentic
+    min_quality: 80
+  bulk:
+    want: throughput
+    request_tokens: 6000
+    min_quality: 35
+chain_depth: 6
+quality_relief: 10
+prefer_rating_above: 60
+# How far a route's measured p95 may run over a lane's head bound and still count as inside it (0.2 = 20%; 0 = the strict bound). Only for a route
+# with 100+ timed calls; no timeout moves.
+bound_tolerance: 0.2
+local_floor: qwen3:8b
+midchain_unsafe:
+- google
+min_context: 25000
+min_steps_per_minute: 3
+min_tool_rate: 1.0
+min_tool_rate_tail: 0.6
+require_tool_calls:
+- code
+- review
+- reasoning
+- plan
+smart_first_tiers:
+- code
+- plan
+- review
+- reasoning
+# The most one room step may carry (the condenser's window) - an UPPER BOUND. The planner sizes a step from what the spend log
+# measured (quota-watch writes step-size.json: the p90 of the room lanes' prompt tokens, 46k / 53k on 2026-10-06) and 55000 until it
+# has; this only caps that figure. `step_context_pin: true` makes it the figure as it stands. `max_step_cost` still prices a step here.
+step_context_tokens: 100000
+max_step_cost: 0.004
+unknown_capacity_grace: 20
+volume_reserve:
+  tiers:
+  - code
+  - review
+  - reasoning
+  min_capacity: 5000
+primary_share: 0.6
+paid_fallback_only:
+- code
+- reasoning
+- review
+paid_tiers:
+- plan
+- review
+- plan-paid
+provider_rpm:
+  nim: 40
+  groq: 30
+provider_tpm:
+  groq: 6000
+provider_request_cap:
+  groq: 6000
+  llm7: 150
+model_rpm:
+  gemini-3.6-flash: 10
+  gemini-3.7-flash: 10
+model_tpm:
+  gemini-3.5-flash-lite: 250000
+  gemini-3.1-flash-lite: 250000
+  gemini-3.7-flash: 250000
+  gemini-3.6-flash: 250000
+  gemini: 250000
+  gemma: 15000
+model_capacity:
+  kimi-k3: 16
+  qwen3.8-max: 27
+  gpt-5.6-luna: 341
+  grok-4.5: 20
+  kimi-k2.7-code: 225
+  kimi-k2.6: 191
+  mimo-v2.5-pro: 543
+  minimax-m2.7: 566
+  qwen3.7-plus: 720
+  deepseek-v4-flash: 5271
+  gemma: 14400
+  gemini-3.5-flash-lite: 1000
+  gemini-3.5-flash: 20
+  gemini-3.6-flash: 20
+  gemini-3.1-flash-lite: 1000
+  gemini: 20
+model_request_cap:
+  gemma: 6000
+capacity:
+  google: 14400
+  mistral: 2000
+  nim: 57600
+  groq: 1000
+  openrouter: 1000
+  ollama: 1000000
+
+# The most an account may charge in a UTC day (list price, from the spend log). Reached, the account is held out of every lane until
+# 00:00 UTC. No entry, no ceiling. Written from the panel (`usd_day`) by provider-apply; a hand-written one is read the same way.
+# paid_daily_usd:
+#   openrouter: 0.50
+
+# Providers whose models may take the free-model relief when nothing paid is allowed.
+free_providers:
+- google
+- mistral
+- nim
+- ollama
+- openrouter
+- cerebras
+- chutes
+- cloudflare
+- groq
+- llm7
+- lmstudio
+probe_watch_below: 2000
+
+# Measured, not guessed: each entry says what happened and when. A model here answers
+# fine and cannot carry a hundred-step task, so it is never recommended to an agent.
+agent_unfit:
+  codestral: gives up on a task within minutes (2026-09-07, three rooms)
+  nemotron-3-nano-omni: answers with non-text tokens (2026-09-04, 2026-09-07)
+
+# Everything here costs money and starts switched off. A paid provider that is ABSENT from this
+# map is treated as free capacity - that is the one mistake in this file that arrives as an
+# invoice.
+paid:
+  deepinfra: false
+  featherless: false
+  nebius: false
+  novita: false
+  opencode-go: false
+  openrouter: false
+  siliconflow: false
+  together: false
+  wandb: false
+
+# Filled in by the watchdogs, with a reason and a date. Empty is the right starting point.
+# A rule is matched by SUBSTRING against every name a route goes by, so a bare string holds the model at EVERY provider:
+#     glm-5.3-flash: the free window closed         # the subscription's copy, nim's and Cloudflare's alike - rarely what was meant
+# Write the provider (and, when it is only some lanes, the tiers) the rule was made for:
+#     glm-5.3-flash:
+#       reason: "the free window closed on 2026-08-24"
+#       providers: [opencode-zen]                     # the basket names of the catalogue
+#       tiers: [code, review]                         # optional: absent = every lane
+# `model-plan --check` names every rule that has no `providers:` and holds the copies of more than one provider.
+deny: {}
+
+# `tier: model` holds a head by hand, optionally with `until:`. A pin only works if the
+# model also clears the tier's `min_quality` - that caught us for a month.
+pin_head: {}

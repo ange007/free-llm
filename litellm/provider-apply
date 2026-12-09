@@ -1,0 +1,1461 @@
+#!/usr/bin/env python3
+"""Add or change a provider from a request a front end left in the spool directory. The gateway pulls; nothing pushes.
+
+Adding a provider is four files on this host - a key in `.env`, a basket in the catalogue, three limits in
+`providers.yaml`, sometimes a prefix in `model-plan` - which is why it has always been an ssh job. This is the
+gateway end of a front end that writes requests into the spool, and the direction is deliberate:
+
+    front end                                gateway (this host)
+      writes requests/<id>.json      ->        this tool, on a timer
+      (the key encrypted to our public key)    validates, applies, writes <id>.result.json
+      reads the result               <-        and deletes the request
+
+* **the gateway is never reachable from outside.** No new port, no ssh from the front end, no credentials on
+  its side. The worst a forged request can do is fail validation.
+* **the key never travels in clear text.** A spool is often a synced or shared directory; a key written there in the open
+  is a key in somebody's cloud. The front end encrypts it to `provider-request.pub`, whose private half never leaves
+  this host.
+* **nothing is applied blind.** `--check` runs `model-plan --apply` first and writes what would change into
+  the result, so a person approves a real diff rather than a hope. An `apply` request without a prior
+  `checked` token is refused.
+
+This tool reads the registry and never writes it. A provider the shipped registry does not list is added by hand to the host's
+overlay, `providers-registry.local.json` beside the registry (an object like the shipped entries, in `{"providers": [...]}`;
+see `provider_map.overlay_path`): it is read together with the shipped file by every tool, and an install does not touch it.
+
+    provider-apply              one pass over the request directory
+    provider-apply --dry-run    read and validate, change nothing
+    provider-apply --keygen     create the keypair once, print the public half
+"""
+import argparse
+import datetime
+import io
+import urllib.error
+import urllib.request
+import json
+import os
+import re
+import shlex
+import subprocess
+import sys
+import time
+
+for _base in (os.path.dirname(os.path.abspath(__file__)), "/usr/local/lib/free-llm", "/etc/litellm"):
+    if os.path.isfile(os.path.join(_base, "lane_policy.py")):
+        sys.path.insert(0, _base)
+        break
+for _base in (os.path.dirname(os.path.abspath(__file__)), os.environ.get("FREE_LLM_LIB") or "/usr/local/lib/free-llm"):   # beside this tool, else $FREE_LLM_LIB
+    if os.path.isfile(os.path.join(_base, "envfile.py")):
+        sys.path.insert(0, _base)
+        break
+import envfile                                                    # noqa: E402  (the one reader and writer of `.env`)
+for _base in (os.path.dirname(os.path.abspath(__file__)), os.environ.get("FREE_LLM_LIB") or "/usr/local/lib/free-llm"):
+    if os.path.isfile(os.path.join(_base, "env.py")):
+        sys.path.insert(0, _base)
+        break
+import env                                                        # noqa: E402  (a host setting: environment, then hooks.env, then the default)
+import lane_policy                                                # noqa: E402  (the one reader and text writer of `lanes:`)
+import provider_map                                               # noqa: E402  (every name an account is filed under)
+import gateway_store                                              # noqa: E402  (the only writer of config.yaml and providers.yaml)
+import filestore as fs                                              # noqa: E402  (gateway_store has put it on the path: the one door every file is written through)
+
+# The spool: a directory a front end writes requests into and this tool empties. The gateway is not reachable from
+# outside and does not reach out; whatever carries the requests in (a sync job, a mounted share, a hand copy) puts them here.
+# `PROVIDER_APPLY_SPOOL` (environment or hooks.env) moves it.
+# compat: the older name `PROVIDER_INBOX` is still read when the new one is unset, removed before the public release.
+INBOX = env.setting("PROVIDER_APPLY_SPOOL") or env.setting("PROVIDER_INBOX", "/var/lib/provider-requests")
+REQUESTS = INBOX
+REGISTRY = os.environ.get("PROVIDER_REGISTRY", "/etc/litellm/providers-registry.json")
+ENV_FILE = "/etc/litellm/.env"
+POLICY = os.environ.get("LITELLM_POLICY", "/etc/litellm/providers.yaml")
+CATALOG = gateway_store.store_path("model-catalog")
+KEY_PRIVATE = "/etc/litellm/provider-request.key"
+KEY_PUBLIC = "/etc/litellm/provider-request.pub"
+MARK = "# via the panel"
+MAX_AGE_HOURS = 24
+
+
+def say(text):
+    print(text)
+    sys.stdout.flush()
+
+
+def keygen():
+    """One RSA keypair. The private half stays here at 0600; the public half is meant to be copied."""
+    if os.path.exists(KEY_PRIVATE):
+        say("  the keypair already exists")
+    else:
+        subprocess.run(["openssl", "genpkey", "-algorithm", "RSA", "-pkeyopt", "rsa_keygen_bits:3072",
+                        "-out", KEY_PRIVATE], check=True, capture_output=True, timeout=300)
+        os.chmod(KEY_PRIVATE, 0o600)
+        say("  private key written to %s (0600)" % KEY_PRIVATE)
+    subprocess.run(["openssl", "pkey", "-in", KEY_PRIVATE, "-pubout", "-out", KEY_PUBLIC],
+                   check=True, capture_output=True, timeout=120)
+    os.chmod(KEY_PUBLIC, 0o644)
+    say("  public key: %s" % KEY_PUBLIC)
+    say("  the carrier copies this to the front end; nothing here reaches out")
+
+
+def decrypt(blob):
+    """A base64 blob the browser encrypted to our public key, back into a string.
+
+    RSA-OAEP with SHA-256, and nothing else. That is what the page produces - WebCrypto implements no
+    other RSA encryption scheme - and it is the only padding accepted here.
+
+    PKCS#1 v1.5 was what a front end produced when it did the encrypting (`openssl pkeyutl
+    -encrypt` with no `-pkeyopt`). It was accepted here for the length of that change and is now
+    refused, which is a real refusal and not a formality: with the v1.5 arm in place a blob encrypted
+    to somebody else's key of the same size came back with returncode 0 and garbage, and only the UTF-8
+    decode objected. OAEP fails the integrity check instead.
+
+    Returns (value, padding). The second element can only be "oaep-sha256"; it is kept so a result still
+    says what it opened rather than leaving a reader to assume it.
+    """
+    import base64
+    raw = base64.b64decode(blob)
+
+    def opened(*options):
+        return subprocess.run(["openssl", "pkeyutl", "-decrypt", "-inkey", KEY_PRIVATE] + list(options),
+                              input=raw, capture_output=True, timeout=120)
+
+    result = opened("-pkeyopt", "rsa_padding_mode:oaep", "-pkeyopt", "rsa_oaep_md:sha256")
+    if not result.returncode:
+        return result.stdout.decode().strip(), "oaep-sha256"
+    raise ValueError((result.stderr or b"").decode()[:120])
+
+
+def registry():
+    data = provider_map.read_registry(REGISTRY)
+    return ({item["id"]: item for item in data.get("providers") or []}, data.get("caps") or {})
+
+
+def env_set(name, value):
+    """Write one variable, keeping the rest of the file exactly as it was."""
+    env_set_many({name: value})
+
+
+def env_set_many(values):
+    """Write several variables in one pass: one backup of the file as it was, one write.
+
+    A provider with two settings (Cloudflare: token and account id) used to need two `env_set` calls, and
+    the second call's backup was the file after the first - so the original was gone.
+    """
+    # `envfile` is the one writer: the file keeps its owner and mode (never wider than 0600), and the copy of the
+    # file as it was is made 0600 before a byte goes in. `shlex.quote` is what it writes, because this file is
+    # sourced by root: an unescaped quote in a key closes the string and everything after it is shell (the audit
+    # demonstrated `abcdefgh"<newline>LITELLM_MASTER_KEY=...` writing a second variable; a `;` would have run a command).
+    error = envfile.set_values(ENV_FILE, values, backup=".bak-provider", backup_once=False)
+    if error:
+        raise OSError(error)
+
+
+def env_get(name):
+    """The value of one variable in the env file, unquoted - or "". Callers never print it."""
+    return envfile.get(ENV_FILE, name)
+
+
+def env_has(name):
+    return bool(env_get(name))
+
+
+def scrub(text):
+    """The text with every value in the env file (8 characters or more) replaced by ***.
+
+    Applied to anything a provider said before it goes into a result file, because an error body can echo
+    the request - and the result file leaves through the spool.
+    """
+    text = str(text)
+    try:
+        for line in io.open(ENV_FILE, encoding="utf-8"):
+            if "=" in line and not line.lstrip().startswith("#"):
+                try:
+                    parts = shlex.split(line.split("=", 1)[1].strip())
+                except ValueError:
+                    continue
+                if parts and len(parts[0]) >= 8:
+                    text = text.replace(parts[0], "***")
+    except OSError:
+        pass
+    return text
+
+
+def policy_write(text, slug, drop_comments=0):
+    """The one door every policy write here goes through: `gateway_store.write_policy`, which parses it, refuses a text with
+    fewer comments than the file holds (a dump of the whole policy erased every comment in it, and the
+    comments are the record of why a number is what it is) and replaces it atomically. A caller that really is removing
+    commented lines says how many in `drop_comments`. Returns "" when written, else a sentence saying why not."""
+    return gateway_store.write_policy(text, slug, path=POLICY, keep_comments=True, drop_comments=drop_comments)
+
+
+CAP_KEYS = ("provider_rpm", "provider_tpm", "provider_request_cap", "capacity", "usd_day")
+# The money ceiling is the one limit that is a dollar amount (a float), is kept under another name, and can be taken away (None):
+# `quota-watch` measures it against the spend log and the quota gate holds the account once it is spent (lane_policy.money_ceilings).
+CAP_BLOCK = {"usd_day": "paid_daily_usd"}
+MONEY_NOTE = "held out of every lane until its provider's day ends (00:00 UTC unless its registry entry names a zone) once its calls today reach it (list price, the spend log)"
+
+
+def caps_write(provider, values, caps_spec):
+    """The per-provider limits, into the policy, with the date and where they came from.
+
+    `provider` here must be **the allowance basket, not the registry id**: the policy keys these maps by
+    basket (`nim`, `openrouter`, `google`), and writing `nvidia_nim` beside `nim` left the operator's
+    number unread and a stray key behind. The caller passes `item["allowance"] or provider`.
+    """
+    text = io.open(POLICY, encoding="utf-8").read()
+    changed = []
+    for key in CAP_KEYS:
+        if key not in values:
+            continue
+        money = key == "usd_day"
+        name = CAP_BLOCK.get(key, key)
+        block = re.search(r"^%s:\n((?:  .*\n|\n)*)" % re.escape(name), text, re.M)
+        if money and values[key] is None:                      # the owner took the ceiling away
+            if block and re.search(r"^  %s:" % re.escape(provider), block.group(1), re.M):
+                body = re.sub(r"^  %s:.*\n?" % re.escape(provider), "", block.group(1), count=1, flags=re.M)
+                text = text.replace(block.group(0), "%s:\n%s" % (name, body), 1)
+            changed.append("usd_day removed: no money ceiling on %s" % provider)
+            continue
+        want = float(values[key]) if money else int(values[key])
+        spec = (caps_spec.get(key) or {})
+        low, high = (float(spec.get("min", 0.01)), float(spec.get("max", 100))) if money else \
+            (int(spec.get("min", 1)), int(spec.get("max", 10 ** 9)))
+        if not low <= want <= high:
+            raise ValueError("%s=%g is outside %g..%g" % (key, want, low, high))
+        shown = "%g" % want if money else "%d" % want
+        entry = "  %s: %s   %s %s\n" % (provider, shown, MARK, datetime.date.today().isoformat())
+        if not block:
+            text = text.rstrip("\n") + "\n\n%s:\n%s" % (name, entry)
+        else:
+            body = block.group(1)
+            if re.search(r"^  %s:" % re.escape(provider), body, re.M):
+                body_new = re.sub(r"^  %s:.*$" % re.escape(provider), entry.rstrip("\n"), body,
+                                  count=1, flags=re.M)
+            else:
+                body_new = body.rstrip("\n") + "\n" + entry
+            text = text.replace(block.group(0), "%s:\n%s" % (name, body_new), 1)
+        changed.append("usd_day=%s (%s)" % (shown, MONEY_NOTE) if money else "%s=%d" % (key, want))
+    if changed:
+        # Parse before saving, and keep the comments while you are there. The pin writer skipped the
+        # parse and left the policy unreadable for an hour; `record_provenance` skipped the comments
+        # and erased the file's whole memory. Both checks are `policy_write`'s now, for every writer.
+        refused = policy_write(text, "provider")
+        if refused:
+            raise ValueError(refused)
+    return changed
+
+
+def set_paid(provider, item, on):
+    """Switch a provider's paid requests on or off. (The day's money ceiling is `usd_day`, written by `caps_write` whatever this says.)
+
+    `paid: {basket: false}` is not the same as absent: absent means the planner treats it as free capacity,
+    which is the one mistake in this file that arrives as an invoice. So the entry always exists, and this
+    only flips it - deliberately, from a switch a person had to tick.
+    """
+    basket = item.get("allowance") or provider
+    text = io.open(POLICY, encoding="utf-8").read()
+    lines, out, inside, done = text.splitlines(True), [], False, False
+    for line in lines:
+        bare = line.rstrip("\n")
+        if bare and not bare.startswith((" ", "#")) and bare.endswith(":"):
+            inside = bare == "paid:"
+        if inside and re.match(r"^  %s:\s" % re.escape(basket), bare):
+            out.append("  %s: %s   %s %s\n" % (basket, "true" if on else "false", MARK,
+                                                datetime.date.today().isoformat()))
+            done = True
+            continue
+        out.append(line)
+    text = "".join(out)
+    if not done:
+        block = re.search(r"^paid:\n((?:  .*\n|\n)*)", text, re.M)
+        entry = "  %s: %s   %s %s\n" % (basket, "true" if on else "false", MARK,
+                                         datetime.date.today().isoformat())
+        text = (text.replace(block.group(0), block.group(0).rstrip("\n") + "\n" + entry, 1)
+                if block else text.rstrip("\n") + "\n\npaid:\n" + entry)
+
+    notes = ["paid requests %s for %s" % ("ON" if on else "off", basket)]
+
+    refused = policy_write(text, "paid")
+    if refused:
+        return refused
+    return "; ".join(notes)
+
+
+def set_last_chance(provider, item, on, order):
+    """Mark a provider as a last-chance one (or clear the mark), with its place in the queue.
+
+The policy holds
+    `last_chance: {basket: order}`; `model-plan` builds the lane `last-chance` from it, in that order, and
+    keeps the provider out of every other lane. An entry that is switched off stays as `false`, the way
+    `paid:` does, so the file remembers it was there. With no number the provider goes to the back of the
+    queue. Returns a sentence for the result line, which is what the front end shows after the save.
+    """
+    basket = item.get("allowance") or provider
+    text = io.open(POLICY, encoding="utf-8").read()
+    try:
+        import yaml as _yaml
+        current = (_yaml.safe_load(text) or {}).get("last_chance") or {}
+    except Exception:                                             # noqa: BLE001
+        current = {}
+    taken = {b: v for b, v in current.items() if isinstance(v, int) and not isinstance(v, bool) and v > 0}
+    if on and order is None:
+        order = (max(taken.values()) + 1) if taken else 1
+    value = str(int(order)) if on else "false"
+    entry = "  %s: %s   %s %s\n" % (basket, value, MARK, datetime.date.today().isoformat())
+    block = re.search(r"^last_chance:\n((?:  .*\n|\n)*)", text, re.M)
+    if block:
+        body = block.group(1)
+        if re.search(r"^  %s:" % re.escape(basket), body, re.M):
+            body = re.sub(r"^  %s:.*$" % re.escape(basket), entry.rstrip("\n"), body, count=1, flags=re.M)
+        else:
+            body = body.rstrip("\n") + "\n" + entry
+        text = text.replace(block.group(0), "last_chance:\n" + body, 1)
+    else:
+        text = (text.rstrip("\n") + "\n\n"
+                "# Providers whose money is spent only by the worker ladder's last rung: the lane `last-chance`,\n"
+                "# tried in this order (1 first), and the provider appears in no other lane. Written from the\n"
+                "# panel next to the switch that made it necessary.\n"
+                "last_chance:\n" + entry)
+    refused = policy_write(text, "last-chance")
+    if refused:
+        return refused
+    if not on:
+        return "last chance: OFF for %s" % basket
+    same = sorted(b for b, v in taken.items() if v == int(order) and b != basket)
+    return ("last chance: ON for %s, place %d in the queue%s"
+            % (basket, int(order), (" (same place as %s: ties go by name)" % ", ".join(same)) if same else ""))
+
+
+def set_lead(provider, item, on, order):
+    """Mark a provider as the presiding service (lead) for single-shot planning, splitting and review, or
+    clear the mark, with its place among the lead providers.
+
+The policy holds `lead: {basket: order}`,
+    written exactly the way `last_chance:` is; `model-plan` builds the lane `lead` from it - the marked
+    providers first, in this order, then the strongest free models. Marking lead does not touch the last-chance
+    mark and the reverse: a provider is both only when the owner sets both, and the sentence says so. An entry
+    that is switched off stays as `false`, so the file remembers it was there. Returns the sentence the front end
+    shows after the save.
+    """
+    basket = item.get("allowance") or provider
+    text = io.open(POLICY, encoding="utf-8").read()
+    try:
+        import yaml as _yaml
+        loaded = _yaml.safe_load(text) or {}
+        current = loaded.get("lead") or {}
+        both = basket in (loaded.get("last_chance") or {}) and (loaded.get("last_chance") or {}).get(basket) not in (
+            False, None, 0)
+        paid = bool(lane_policy.paid_switches(loaded).get(basket))
+    except Exception:                                             # noqa: BLE001
+        current, both, paid = {}, False, False
+    taken = {b: v for b, v in current.items() if isinstance(v, int) and not isinstance(v, bool) and v > 0}
+    if not on and basket not in current:
+        # Every Save on a card sends the switch (false is a value); a provider that was never marked gets no
+        # `lead: {x: false}` line out of an ordinary save.
+        return "lead: off for %s (it was not marked)" % basket
+    if on and order is None:
+        order = (max(taken.values()) + 1) if taken else 1
+    value = str(int(order)) if on else "false"
+    entry = "  %s: %s   %s %s\n" % (basket, value, MARK, datetime.date.today().isoformat())
+    block = re.search(r"^lead:\n((?:  .*\n|\n)*)", text, re.M)
+    if block:
+        body = block.group(1)
+        if re.search(r"^  %s:" % re.escape(basket), body, re.M):
+            body = re.sub(r"^  %s:.*$" % re.escape(basket), entry.rstrip("\n"), body, count=1, flags=re.M)
+        else:
+            body = body.rstrip("\n") + "\n" + entry
+        text = text.replace(block.group(0), "lead:\n" + body, 1)
+    else:
+        text = (text.rstrip("\n") + "\n\n"
+                "# Providers that preside over single-shot planning, splitting and review: the lane `lead`,\n"
+                "# tried in this order (1 first), then the strongest free models. Rooms that write code never\n"
+                "# get it. Written from the panel next to the switch that made it necessary.\n"
+                "lead:\n" + entry)
+    refused = policy_write(text, "lead")
+    if refused:
+        return refused
+    if not on:
+        return "lead: OFF for %s" % basket
+    same = sorted(b for b, v in taken.items() if v == int(order) and b != basket)
+    note = "lead: ON for %s, place %d" % (basket, int(order))
+    if same:
+        note += " (same place as %s: ties go by name)" % ", ".join(same)
+    if both:
+        note += "; WARNING: %s is also last chance - its money is spent by the last rung AND by the lead lane" % basket
+    elif not paid:
+        note += "; the paid switch is off, so only its free models are offered until it is on"
+    return note
+
+
+def plan_check():
+    """What the planner would do, without writing anything."""
+    result = subprocess.run(["bash", "-c", "set -a; . /etc/litellm/.env; set +a; model-plan --apply"],
+                            capture_output=True, text=True, timeout=1800)
+    lines = [line.rstrip() for line in (result.stdout or "").splitlines()
+             if line.strip() and not line.startswith("   ")]
+    return lines[-40:], result.returncode
+
+
+def catalogue_refresh():
+    result = subprocess.run(["bash", "-c", "set -a; . /etc/litellm/.env; set +a; model-catalog"],
+                            capture_output=True, text=True, timeout=1800)
+    tail = [line for line in (result.stdout or "").splitlines() if line.strip()][-6:]
+    return tail, result.returncode
+
+
+def list_items(text, key):
+    """(names, indent, insert_at) for a YAML block list under `key`, as written - not as assumed.
+
+    `insert_at` is the index of the newline a new item goes **before**: the newline after the last item, or
+    the one right after the key when the list is empty. Getting that wrong appended the new name to the end
+    of the previous one - `- llm7- sambanova` - which then parsed as a single item and defeated the
+    idempotence check as well.
+
+    The indentation is whatever the file uses. This policy writes `enabled:` items at column zero while the
+    previous version of this code looked for two spaces, read an empty list, and produced an invalid
+    document every time a front end tried to enable anything.
+    """
+    head = re.search(r"^%s:[ \t]*$" % re.escape(key), text, re.M)
+    if not head:
+        return None, "", -1
+    names, indent, insert_at = [], None, head.end()
+    cursor = head.end() + 1
+    for line in text[cursor:].split("\n"):
+        line_end = cursor + len(line)
+        cursor = line_end + 1
+        if not line.strip():
+            continue                                              # a blank line inside a list is allowed
+        item = re.match(r"^([ \t]*)-[ \t]+(\S+)", line)
+        if not item:
+            break                                                 # the next key: the list ended above
+        if indent is None:
+            indent = item.group(1)
+        names.append(item.group(2).rstrip(","))
+        insert_at = line_end
+    return names, ("" if indent is None else indent), insert_at
+
+
+def add_to_list(text, key, value, comment):
+    """Append `value` to the block or flow list under `key`. Returns (text, note); note is None if present.
+
+    Both forms exist in the wild: `enabled: [a, b]` on one line, and a block list with a comment per line
+    explaining why each provider is there. The block form is documentation, so it is appended to rather
+    than rewritten.
+    """
+    flow = re.search(r"^%s:\s*\[([^\]]*)\]" % re.escape(key), text, re.M)
+    if flow:
+        have = [name.strip() for name in flow.group(1).split(",") if name.strip()]
+        if value in have:
+            return text, None
+        return (text[:flow.start()] + "%s: [%s]" % (key, ", ".join(have + [value]))
+                + text[flow.end():]), "%s += %s" % (key, value)
+
+    names, indent, insert_at = list_items(text, key)
+    if names is None:
+        return text, "could not find `%s` in the policy - add %s by hand" % (key, value)
+    if value in names:
+        return text, None
+    line = "%s- %-16s # %s" % (indent, value, comment)
+    return text[:insert_at] + "\n" + line + text[insert_at:], "%s += %s" % (key, value)
+
+def enable(provider, item):
+    """Put a provider into `enabled`, or its key, models and ratings are all decoration.
+
+    `enabled` is a plain list in the policy and nothing used to add to it, so a provider added through a request
+    was configured, discovered, rated - and never a candidate. Enabling is not routing: the quality floor,
+    the capacity rules and `agent_unfit` still decide what happens next.
+    """
+    basket = item.get("allowance") or provider
+    text = io.open(POLICY, encoding="utf-8").read()
+    fresh, note = add_to_list(text, "enabled", basket,
+                              "added from the panel on %s" % datetime.date.today().isoformat())
+    if note is None:
+        return None                                               # already enabled: nothing to say
+    if not note.startswith("enabled +="):
+        return note                                               # could not find the list; say so
+    refused = policy_write(fresh, "enable")
+    if refused:
+        return "enabling %s: %s" % (basket, refused)
+    return "enabled %s" % basket
+
+
+def policy_doc():
+    """The policy parsed, with the old views `lanes:` implies laid over it; {} when it cannot be read."""
+    try:
+        import yaml
+        return lane_policy.normalise(yaml.safe_load(io.open(POLICY, encoding="utf-8").read()) or {})
+    except Exception:                                             # noqa: BLE001
+        return {}
+
+
+def set_lanes(provider, item, values, owner, order):
+    """Set where a provider's free and priced models may be used (`lanes:` of the policy, see lane_policy.py).
+
+`values` is `{free: v, paid: v}` (either may be missing), each one of
+    `all | strong_last | last | off`. `owner`: a person chose it, so the class is recorded as the owner's and no recommendation ever
+    replaces it; an «apply the recommendation» tap sends owner False. `order` is the place among the strong-lane / last-chance
+    providers. Only this provider's lines are rewritten."""
+    basket = item.get("allowance") or provider
+    text = io.open(POLICY, encoding="utf-8").read()
+    update = {kind: values[kind] for kind in lane_policy.KINDS if kind in values}
+    if order is not None:
+        update["order"] = order
+    if owner and any(kind in update for kind in lane_policy.KINDS):
+        update["owner_set"] = {kind: True for kind in lane_policy.KINDS if kind in update}
+    refused = policy_write(lane_policy.set_entry_text(text, basket, update), "lanes")
+    if refused:
+        return refused
+    now = lane_policy.explicit(policy_doc(), basket) or {}
+    return "lanes for %s: free %s, paid %s%s" % (basket, now.get("free"), now.get("paid"), "" if owner else " (a recommendation)")
+
+
+def recommend_lanes(provider, item):
+    """On activation, give a provider the lane setting `recommend_lanes` recommends for it, in every class nobody chose.
+
+    The recommendation is the gateway's one recommender (`lane_policy.recommend_for`: the provider's catalogue rows, its allowance,
+    whether it is a subscription or a free account - the same value `provider-state` publishes), and
+    `lane_policy.settle` keeps every class the owner set (`owner_set`). Only a policy that already holds `lanes:` is written to: a
+    policy still on the old blocks has no place for it. Returns a sentence, or None when nothing changed."""
+    basket = item.get("allowance") or provider
+    pol = policy_doc()
+    if not lane_policy.lanes_of(pol):
+        return None
+    values, changed = lane_policy.settle(lane_policy.explicit(pol, basket),
+                                         lane_policy.recommend_for(basket, pol, lane_policy.fact_stores(CATALOG)))
+    if not changed:
+        return None
+    text = io.open(POLICY, encoding="utf-8").read()
+    refused = policy_write(lane_policy.set_entry_text(text, basket, {kind: values[kind] for kind in changed}), "lanes-recommended")
+    return refused or "recommended lanes for %s: %s" % (basket, ", ".join("%s %s" % (kind, values[kind]) for kind in changed))
+
+
+def register(provider, item):
+    """Teach the policy whether this provider costs money, before anything can route to it."""
+    basket = item.get("allowance") or provider
+    try:
+        import yaml
+        text = io.open(POLICY, encoding="utf-8").read()
+        policy = yaml.safe_load(text) or {}
+    except Exception as error:                                    # noqa: BLE001
+        return "the policy could not be read: %s" % str(error)[:80]
+    if lane_policy.lanes_of(policy) and not item.get("free"):
+        return None             # a policy on `lanes:` has no `paid:` block to teach: the priced class is `off` until recommended or set
+
+    if item.get("free"):
+        if basket in (policy.get("free_providers") or []):
+            return None
+        text, note = add_to_list(text, "free_providers", basket,
+                                 "free tier, added from the panel on %s"
+                                 % datetime.date.today().isoformat())
+        if note is None:
+            return None
+        if not note.startswith("free_providers +="):
+            # The key is missing entirely: start it, rather than refusing to register a free provider.
+            text = text.rstrip("\n") + "\n\nfree_providers:\n- %s\n" % basket
+            note = "free_providers += %s" % basket
+    else:
+        if basket in (policy.get("paid") or {}):
+            return None
+        block = re.search(r"^paid:\n((?:  .*\n|\n)*)", text, re.M)
+        # Off. Known to cost money and not enabled by adding it - that decision is separate and deliberate.
+        entry = "  %s: false\n" % basket
+        text = (text.replace(block.group(0), block.group(0).rstrip("\n") + "\n" + entry, 1)
+                if block else text.rstrip("\n") + "\n\npaid:\n" + entry)
+        note = "paid += %s (off)" % basket
+
+    # Through the one door, which also gives this write the parse check it never had - it was the
+    # only writer in this file that could leave the policy unreadable for every other tool.
+    refused = policy_write(text, "register")
+    if refused:
+        return refused
+    return note
+
+
+def discover(provider):
+    """Ask the provider what it serves and merge it into its basket (`--merge`: blanks filled, models added, a row already there and its
+    measurements kept). Returns a line for the result file. A `--write` here replaced the basket: on a host whose catalogue held 11 rows of a
+    free-tier provider, a listing that priced 8 of them (measured 2026-09-22) left the 3 others, and every lane was planned from those."""
+    result = subprocess.run(["bash", "-c",
+                             # Spelled out: the shell here inherits a service PATH without /usr/local/bin, and a bare name
+                             # answered "command not found" - so discovery never ran for a provider added
+                             # from the panel.
+                             "set -a; . /etc/litellm/.env; set +a; "
+                             "/usr/local/bin/provider-discover %s --merge"
+                             % provider.replace("'", "")],
+                            capture_output=True, text=True, timeout=600)
+    lines = [line.strip() for line in (result.stdout or "").splitlines() if line.strip()]
+    return lines[0] if lines else ((result.stderr or "").strip()[:100] or "discovery said nothing")
+
+
+def env_unset(name):
+    """Remove a variable from the gateway's env file, keeping a copy of the file first."""
+    if name not in envfile.read(ENV_FILE):
+        return False
+    return not envfile.set_values(ENV_FILE, {name: None}, backup=".bak-unset", backup_once=False)
+
+
+def env_names_of(item):
+    """Every .env name a registry entry owns: every name of every account (`key_slots.credential_set`: its keys, its other settings and the
+    variables it derives, each with `_2` .. `_9`) and the variables it derives."""
+    names = list(item.get("env") or [])
+    for slot in range(1, len(key_names(item)) + 1):
+        names += [name for name in account_names(item, slot).values() if name not in names]
+    return names + [name for name in item.get("env_derived") or {} if name not in names]
+
+
+# ---- several accounts. A provider may hold several accounts, each its whole credential set (`key_slots`: every `env` name of the entry and
+# every name it derives, with `_2` .. `_9` after it for the second .. ninth). A front end sends a new account as `add_account` - `secrets`
+# (ciphertext, like `secrets`) and `plain` (like `plain`), named as the first account's settings are - and it lands in the first slot
+# that holds nothing, refused unless it carries every `env` setting (an older front end's `add_key` is an account of the key alone).
+# `remove_key` with `slot` (1 = the first) takes one account out and moves the later ones down, so the slots stay contiguous and the first
+# is always set while any is. The config gets a row per account at once (`gateway_store.key_twins` through `update_config`) and the proxy
+# restarts for the `.env` it reads (`litellm-reload`).
+def _key_slots():
+    try:
+        import key_slots
+    except ImportError:                                           # pragma: no cover - the gateway has the library
+        return None
+    return key_slots
+
+
+def key_names(item):
+    """`key_slots.key_names` of the entry: every name its key may be held under, the first first (account `n` is named by the `n`th);
+    () with a library older than several keys."""
+    library = _key_slots()
+    return library.key_names(item) if library is not None else ()
+
+
+def account_names(item, slot):
+    """`{first account's name: account slot's name}` (`key_slots.credential_set`); {} for a provider with no key."""
+    library = _key_slots()
+    return library.credential_set(item, slot) if library is not None else {}
+
+
+def key_slots_held(item):
+    """`[(slot, key name)]` of the accounts of this provider `.env` holds anything of, in slot order. Names only."""
+    return [(slot, name) for slot, name in enumerate(key_names(item), 1) if any(env_has(held) for held in account_names(item, slot).values())]
+
+
+def accounts_held(item):
+    """The slots of the accounts `.env` holds whole (`key_slots.keys_held`: every `env` setting set), in slot order; none while the first is not."""
+    library = _key_slots()
+    if library is None:
+        return []
+    present = {name for name, value in envfile.read(ENV_FILE).items() if str(value or "").strip()}
+    held = set(library.keys_held(item, present))
+    return [slot for slot, name in enumerate(key_names(item), 1) if name in held]
+
+
+def refresh_key_rows(why):
+    """One write of the config with a row per key `.env` now holds, then a reload (the proxy must restart for its `.env` anyway). Returns a line."""
+    try:
+        changed = gateway_store.update_config(lambda cfg: gateway_store.key_twins(cfg, gateway_store.env_present(CONFIG)), why, path=CONFIG,
+                                              reload="debounced")
+        if not changed:
+            gateway_store.reload_gateway(why)
+        return "the config now has a row per key%s; the gateway restarts for its keys" % ("" if changed else " (no row changed)")
+    except gateway_store.Refused as refusal:
+        return "the config was left as it is (%s); `model-plan --apply --write` will do it" % "; ".join(refusal.args[0])
+    except Exception as error:                                    # noqa: BLE001
+        return "the config could not be changed (%s); `model-plan --apply --write` will do it" % str(error)[:60]
+
+
+def remove_key(item, slot):
+    """`(changes, refusal)`: the `.env` changes that take the account in `slot` out (every name of its credential set) and move the later
+    accounts down one slot, whole, or a sentence saying why not (no such account; the provider's only one - that is `remove`)."""
+    names = key_names(item)
+    held = [place for place, _name in key_slots_held(item)]
+    if not names or not isinstance(slot, int) or isinstance(slot, bool) or slot not in held:
+        return None, "this provider holds no account in slot %s" % str(slot)[:8]
+    if len(held) < 2:
+        return None, "this is the provider's only account - remove the provider instead"
+    kept = [place for place in held if place != slot]
+    changes = {}
+    for target in range(1, len(names) + 1):
+        source = account_names(item, kept[target - 1]) if target <= len(kept) else {}
+        for first, name in account_names(item, target).items():
+            changes[name] = (env_get(source[first]) or None) if source else None
+    return {name: value for name, value in changes.items() if (value or None) != (env_get(name) or None)}, ""
+
+
+def env_kept_by(known, provider, name):
+    """The other registry providers that still list `name`, else [].
+
+    Taking a provider out must not unset a variable a sibling reads (2026-10-07: `opencode` and `opencode_zen` both
+    read OPENCODE_API_KEY; removing Zen deleted Go's key from 35 live deployments). Any other provider counts, enabled
+    or not: a provider switched off today is switched on tomorrow, and a key that is gone fails silently there.
+    """
+    return sorted(other for other, entry in known.items()
+                  if other != provider and name in env_names_of(entry))
+
+
+def policy_forget(basket):
+    """Take a basket out of `enabled`, `free_providers` and `paid`. Returns what it changed, in words.
+
+    By line. The `yaml.safe_dump()` this used to end with rewrote all 431 lines of the policy in order to
+    delete three of them, and took every comment in the file with it.
+    """
+    try:
+        text = io.open(POLICY, encoding="utf-8").read()
+    except OSError as error:                                      # noqa: BLE001
+        return ["the policy could not be read: %s" % str(error)[:80]]
+    # every name the account is filed under: a policy in the period between a rename and `allowance-rename` can hold the old one beside the new
+    try:
+        every = {basket} | provider_map.account_names(basket)
+    except provider_map.RegistryError:
+        every = {basket}
+    named = "(?:%s)" % "|".join(re.escape(name) for name in sorted(every))
+    out, section, did, commented, children = [], "", [], 0, False
+    for line in text.splitlines(True):
+        bare = line.rstrip("\n")
+        if bare and not bare.startswith((" ", "#", "-")) and ":" in bare:
+            section = bare.split(":", 1)[0]
+        if children and bare.startswith("    "):
+            if re.search(r"\S\s+#", bare):
+                commented += 1
+            continue                                              # the dropped `lanes:` entry's own lines
+        children = False
+        note = ""
+        if section == "lanes" and re.match(r"^  %s:\s*(?:#.*)?$" % named, bare):
+            note, children = "dropped from lanes", True
+        if section in ("enabled", "free_providers") and re.match(
+                r"^-\s+%s\s*(?:#.*)?$" % named, bare):
+            note = "dropped from %s" % section
+        elif section == "paid" and re.match(r"^  %s:\s" % named, bare):
+            note = "dropped from paid"
+        elif section == "last_chance" and re.match(r"^  %s:\s" % named, bare):
+            note = "dropped from last_chance"
+        elif section == "lead" and re.match(r"^  %s:\s" % named, bare):
+            note = "dropped from lead"
+        if not note:
+            out.append(line)
+            continue
+        if note not in did:
+            did.append(note)
+        if re.search(r"\S\s+#", bare):
+            commented += 1                # this line's own trailing note goes with the line, and says so
+    if not did:
+        return ["`%s` was not in the policy" % basket]
+    refused = policy_write("".join(out), "forget", drop_comments=commented)
+    if refused:
+        return [refused]
+    return did
+
+
+def reachable_now(url):
+    """One GET at the endpoint's model list, so a saved URL is not a promise."""
+    for path in ("/models", "/api/tags", ""):
+        try:
+            request = urllib.request.Request(url.rstrip("/") + path)
+            with urllib.request.urlopen(request, timeout=10) as response:
+                return True, "HTTP %s at %s" % (response.status, path or "/")
+        except Exception as error:                                # noqa: BLE001
+            last = str(error)[:70]
+    return False, last
+
+
+def record_provenance(basket, why):
+    """Who changed this provider, when, and why - written as its own lines under `provenance:`.
+
+    A provider that appears in the routing without a trace is one nobody
+    can ask about later.
+
+    This used to load the policy and `yaml.safe_dump()` it back, which is how a routine request erased
+    all 65 comments in the file, the two 2026-09-07 floor notes among them. It now replaces
+    its own block and steps over everything else, the way `model-guard`'s `set_floor()` does.
+    """
+    entry = ("  %s:\n"
+             "    when: '%s'\n"
+             "    by: provider-apply\n"
+             "    why: %s\n"
+             % (basket, time.strftime("%Y-%m-%d %H:%M"), json.dumps(why[:200], ensure_ascii=False)))
+    try:
+        text = io.open(POLICY, encoding="utf-8").read()
+    except OSError as error:                                      # noqa: BLE001
+        return "provenance not written: %s" % str(error)[:60]
+    out, inside, skipping, replaced = [], False, False, False
+    for line in text.splitlines(True):
+        bare = line.rstrip("\n")
+        if bare and not bare.startswith((" ", "#", "-")) and ":" in bare:
+            if skipping:                                          # the old block ran to the end of the key
+                out.append(entry)
+                skipping, replaced = False, True
+            inside = bare.split(":", 1)[0] == "provenance"
+            out.append(line)
+            continue
+        if skipping:
+            if bare.startswith("    "):
+                continue                                          # still the old block's body
+            out.append(entry)
+            skipping, replaced = False, True
+        if inside and re.match(r"^  %s:\s*$" % re.escape(basket), bare):
+            skipping = True
+            continue
+        out.append(line)
+    if skipping:
+        out.append(entry)
+        replaced = True
+    fresh = "".join(out)
+    if not replaced:
+        head = re.search(r"^provenance:\n", fresh, re.M)
+        fresh = (fresh[:head.end()] + entry + fresh[head.end():] if head
+                 else fresh.rstrip("\n") + "\n\nprovenance:\n" + entry)
+    refused = policy_write(fresh, "provenance")
+    if refused:
+        return "provenance not written: %s" % refused
+    return "recorded who/when/why in the policy"
+
+
+CONFIG = os.environ.get("LITELLM_CONFIG", "/etc/litellm/config.yaml")
+
+
+def unroute_provider(item, provider):
+    """Take every deployment of this provider out of the live config, and out of the chains.
+
+    `remove` used to leave this to the next `model-plan` run, so in between the provider kept its chain
+    positions with no key behind it - every attempt a wasted request and an authentication error.
+
+    A deployment is identified by the environment variable it reads its key from, which is exact; the model
+    prefix is not, because twenty-three providers are written `openai/<model>`. Keyless and local providers
+    are matched on `api_base` instead. Returns a line describing what went, or "".
+
+    The edit is `gateway_store.update_config`'s: it takes out rows only (what is left keeps the planner's order), prunes
+    the chains that named them - in every chain kind, and with `model_group_alias` counted as resolvable, so rows that still
+    resolve are kept - and refuses to leave a lane with no deployment, which the planner then settles.
+    """
+    keys = {"os.environ/" + str(name) for name in env_names_of(item) if name}       # every account's key
+    base = str(item.get("api_base") or "").rstrip("/")
+    gone = []
+
+    def take_out(config):
+        keep = []
+        for entry in config.get("model_list") or []:
+            params = entry.get("litellm_params") or {}
+            mine = str(params.get("api_key") or "") in keys
+            if not mine and base:
+                mine = str(params.get("api_base") or "").rstrip("/") == base
+            if mine:
+                gone.append(str(entry.get("model_name")))
+            else:
+                keep.append(entry)
+        if gone:
+            config["model_list"] = keep
+
+    try:
+        gateway_store.update_config(take_out, "provider %s removed from the panel" % provider, path=CONFIG,
+                                    reload="debounced")
+    except gateway_store.Refused as refusal:
+        return "the config was left as it is (%s); `model-plan --apply --write` will do it" % "; ".join(refusal.args[0])
+    except Exception as error:                                    # noqa: BLE001
+        return "the config could not be changed (%s); `model-plan --apply --write` will do it" % str(error)[:60]
+    if not gone:
+        return ""
+    return "unrouted %d deployment(s): %s%s" % (len(gone), ", ".join(sorted(gone)[:6]),
+                                                " …" if len(gone) > 6 else "")
+
+
+PLAIN_VALUE = re.compile(r"^[A-Za-z0-9._:@/-]{1,200}$")
+
+
+def incoming_values(request, item):
+    """`({ENV_NAME: value}, padding, refusal)` for everything the request carries.
+
+    Secrets arrive encrypted: `secret` is the old single box and goes to the provider's first secret name,
+    `secrets` is `{NAME: ciphertext}`. Plain settings (the registry's `env_plain`: an account id) arrive
+    in `plain`. A name the registry does not list for this provider in the matching kind is refused, so a
+    request cannot write an arbitrary variable into a file root sources. Another account arrives as
+    `add_account` (`{"secrets": {NAME: ciphertext}, "plain": {NAME: value}}`, named as the first account's
+    settings are; `add_key` is an account of the key alone) and lands, whole, in the first slot that holds
+    nothing - refused unless it carries every `env` setting of the provider.
+    """
+    plain_names = set(item.get("env_plain") or [])
+    secret_list = [name for name in item.get("env") or [] if name not in plain_names]
+    slots = list(key_names(item))           # the key's own name first, then the slots of the provider's other keys
+    secret_list += [name for name in slots if name not in secret_list]
+    ciphers, plains = {}, [(name, value, name) for name, value in (request.get("plain") or {}).items()]
+    if request.get("secret") and item.get("secret") is not False:
+        if not secret_list:
+            return None, "", "the registry has no env variable for this provider"
+        ciphers[secret_list[0]] = request["secret"]
+    account = request.get("add_account") or ({"secrets": {slots[0]: request["add_key"]}} if request.get("add_key") and slots else None)
+    if account and item.get("secret") is not False:
+        if not slots:
+            return None, "", "the registry has no key for this provider"
+        if not isinstance(account, dict) or not isinstance(account.get("secrets") or {}, dict) or not isinstance(account.get("plain") or {}, dict):
+            return None, "", "add_account must be an object with `secrets` and `plain`"
+        held = [place for place, _name in key_slots_held(item)]
+        free = next((place for place in range(1, len(slots) + 1) if place not in held
+                     and not set(account_names(item, place).values()) & set(ciphers)), None)
+        if free is None:
+            return None, "", "every account slot of this provider is taken (%d)" % len(slots)
+        names = account_names(item, free)
+        for name, cipher in (account.get("secrets") or {}).items():
+            if name not in names or name in plain_names or name not in (item.get("env") or []):
+                return None, "", "`%s` is not a secret setting of this provider" % str(name)[:40]
+            ciphers[names[name]] = cipher
+        plains += [(names.get(name, name), value, name) for name, value in (account.get("plain") or {}).items()]
+        given = set(ciphers) | {target for target, _value, _name in plains}
+        missing = [name for name in item.get("env") or [] if names.get(name) not in given]
+        if missing:
+            return None, "", "an account of this provider needs every one of its settings; missing: %s" % ", ".join(missing)
+    for name, cipher in (request.get("secrets") or {}).items():
+        if name not in secret_list:
+            return None, "", "`%s` is not a secret setting of this provider" % str(name)[:40]
+        ciphers[name] = cipher
+    values, padding = {}, ""
+    for name, cipher in ciphers.items():
+        try:
+            value, padding = decrypt(cipher)
+        except Exception as error:                                # noqa: BLE001
+            return None, "", "the secret did not decrypt: %s" % str(error)[:120]
+        if len(value) < 8:
+            return None, "", "the decrypted key is too short to be real"
+        # Refused rather than escaped as well: a provider key is base64-ish by convention, and a value
+        # carrying shell syntax is either a mistake or an attack. `.env` is sourced by root.
+        bad = [ch for ch in ('"', "'", "\\", "`", "$", ";", "\n", "\r") if ch in value]
+        if bad:
+            return None, "", ("the key contains characters a shell would act on (%s) - refused"
+                              % ", ".join(repr(ch) for ch in bad))
+        values[name] = value
+    for target, value, name in plains:
+        if name not in plain_names:
+            return None, "", "`%s` is not a plain setting of this provider" % str(name)[:40]
+        value = str(value).strip()
+        if not PLAIN_VALUE.match(value):
+            return None, "", "%s may hold letters, digits and . _ : @ / - only" % name
+        values[target] = value
+    # One account twice is no second account: refused when an account this request writes holds the same `env` settings as another.
+    accounts = [account_names(item, place) for place in range(1, len(slots) + 1)]
+    touched = [place for place, names in enumerate(accounts, 1) if set(names.values()) & set(values)]
+    for place in touched:
+        mine = [values.get(accounts[place - 1][name]) or env_get(accounts[place - 1][name]) for name in item.get("env") or []]
+        if any(other != place and all(mine) and mine == [values.get(accounts[other - 1][name]) or env_get(accounts[other - 1][name])
+                                                        for name in item.get("env") or []] for other in range(1, len(slots) + 1)):
+            return None, "", "this account is already held by the provider (another slot) - refused"
+    return values, padding, ""
+
+
+def derive_env(item):
+    """Write the variables the registry derives from others (`env_derived`): a base URL holding the account id.
+
+    LiteLLM reads `api_base` as `os.environ/NAME`, so a URL that contains an account id has to be one
+    variable of its own. Runs on every apply, so a Save with empty boxes repairs a gateway that already
+    holds the settings. Every other account the provider holds anything of gets its own (`NAME_n` from
+    `{FIELD}` read as `FIELD_n`), so a second account's id builds a second account's URL. Returns result lines.
+    """
+    lines, wanted = [], {}
+    others = [place for place, _name in key_slots_held(item) if place > 1]
+    for slot in [1] + others:
+        names = account_names(item, slot)
+        own = (lambda name: name) if slot == 1 else (lambda name, slot=slot: names.get(name) or "%s_%d" % (name, slot))
+        for derived, template in (item.get("env_derived") or {}).items():
+            name = own(derived)
+            try:
+                value = re.sub(r"\{([A-Z0-9_]+)\}", lambda match: env_get(own(match.group(1))) or _missing(own(match.group(1))), template)
+            except KeyError as error:
+                lines.append("%s not derived: %s is not set" % (name, str(error).strip("'")))
+                continue
+            if not re.match(r"^https?://[A-Za-z0-9._:/@-]+$", value):
+                lines.append("%s not derived: the result is not a plain URL" % name)
+                continue
+            if env_get(name) != value:
+                wanted[name] = value
+    if wanted:
+        env_set_many(wanted)
+        lines.append("set " + ", ".join(wanted) + " (derived)")
+    return lines
+
+
+def _missing(name):
+    raise KeyError(name)
+
+
+def route_check(item, unwritten=(), slot=1):
+    """One real request to the provider, or the names that stop it: `{state, missing, detail}`.
+
+    `state` is ok | missing | error | none | unchecked. It runs only when every `env` name is set, and
+    says which is missing otherwise. With a `models` list in the registry it sends a 4-token chat
+    completion to the cheapest model (a few neurons); otherwise it lists the models. The provider's error
+    text goes through `scrub`, so no key value reaches the result file. `slot` asks as another account:
+    every name of it (its key, and a base built from its own id) read as that account's (`account_names`).
+    """
+    if item.get("secret") is False or item.get("class") == "local":
+        return {"state": "none"}
+    names = account_names(item, slot) if slot != 1 else {}
+    own = lambda name: names.get(name) or (name if slot == 1 else "%s_%d" % (name, slot))     # noqa: E731
+    missing = [own(name) for name in item.get("env") or [] if not env_has(own(name)) and own(name) not in unwritten]
+    if missing:
+        return {"state": "missing", "missing": missing, "detail": "not set: " + ", ".join(missing)}
+    if unwritten:
+        return {"state": "unchecked", "detail": "check only: nothing was written, so no request was made"}
+    base = str(item.get("api_base") or "")
+    if base.startswith("os.environ/"):
+        base = env_get(own(base.split("/", 1)[1]))
+    if not base:
+        return {"state": "none"}
+    plain_names = set(item.get("env_plain") or [])
+    key = env_get(own(next((name for name in item.get("env") or [] if name not in plain_names), "")))
+    headers = {"Authorization": "Bearer " + key, "Content-Type": "application/json",
+               "User-Agent": "free-llm/1.0 (+https://github.com/free-llm; model routing gateway)"}
+    models = [row for row in item.get("models") or [] if isinstance(row, dict) and row.get("id")]
+    if models:
+        cheapest = min(models, key=lambda row: (row.get("neurons_in") or 0) + (row.get("neurons_out") or 0))
+        body = json.dumps({"model": cheapest["id"], "max_tokens": 4,
+                           "messages": [{"role": "user", "content": "ok"}]}).encode()
+        request = urllib.request.Request(base.rstrip("/") + "/chat/completions", data=body, headers=headers)
+    else:
+        request = urllib.request.Request(base.rstrip("/") + "/models", headers=headers)
+    try:
+        with urllib.request.urlopen(request, timeout=25) as response:
+            response.read(2000)
+        return {"state": "ok", "detail": "HTTP %s%s" % (response.status,
+                                                        (" from " + cheapest["id"]) if models else "")}
+    except urllib.error.HTTPError as error:
+        text = error.read(400).decode("utf-8", "replace").replace("\n", " ")
+        return {"state": "error", "detail": scrub("HTTP %s: %s" % (error.code, text))[:240]}
+    except Exception as error:                                    # noqa: BLE001 - the failure is the answer
+        return {"state": "error", "detail": scrub(str(error))[:240]}
+
+
+def handle(path, known, caps_spec, dry_run):
+    name = os.path.basename(path)
+    try:
+        request = json.load(io.open(path, encoding="utf-8"))
+    except Exception as error:                                    # noqa: BLE001
+        return {"ok": False, "error": "unreadable request: %s" % str(error)[:120]}
+
+    age = (time.time() - float(request.get("written") or 0)) / 3600.0
+    if age > MAX_AGE_HOURS:
+        return {"ok": False, "error": "the request is %.1f h old - stale, ignored" % age}
+
+    provider = str(request.get("provider") or "")
+    item = known.get(provider)
+    if not item:
+        return {"ok": False, "error": "no provider `%s` in the registry" % provider[:40]}
+
+    action = str(request.get("action") or "check")
+    if action not in ("check", "apply", "remove", "remove_key", "set_base", "signin_start", "signin_forget"):
+        return {"ok": False,
+                "error": "action must be check, apply, remove, remove_key, set_base, signin_start or signin_forget"}
+
+    out = {"ok": True, "provider": provider, "action": action, "written": int(time.time()), "did": []}
+
+    # ---- one of several accounts out (`slot`: 1 is the first); the later accounts move down a slot, whole
+    if action == "remove_key":
+        return _remove_key(request, item, provider, dry_run, out)
+
+    # ---- the device-code sign-in: a connected account, not a key. Run through the sign-in helper
+    # (`PROVIDER_SIGNIN_HELPER`) as a plain local command, else straight through `copilot-signin`; see `_signin_command`.
+    if action in ("signin_start", "signin_forget"):
+        return _signin(item, provider, action, dry_run, out)
+
+    # ---- taking a provider out, which until now was impossible from the panel
+    if action == "remove":
+        return _remove_provider(request, item, provider, known, dry_run, out)
+
+    # ---- a local provider has an endpoint, not a key
+    if action == "set_base":
+        return _set_base(request, item, provider, dry_run, out)
+
+    # ---- the values: one per registry env name, each to its own name in .env
+    values, padding, refused = incoming_values(request, item)
+    if refused:
+        return {"ok": False, "error": refused}
+    _write_values(out, values, padding, request, item, action, provider, dry_run)
+
+    # ---- the limits
+    try:
+        _write_caps(out, request, item, action, provider, dry_run, caps_spec)
+    except ValueError as error:
+        return {"ok": False, "error": str(error)}
+
+    # ---- the lane setting per price class:
+    #      {"lanes": {"free": "all", "paid": "strong_last"}, "lanes_order": 2, "lanes_owner": true}
+    #      Either class may be left out. `lanes_owner` (default true) says a person chose it; false is an «apply the recommendation» tap.
+    refusal = _lane_setting(out, request, item, action, provider, dry_run)
+    if refusal:
+        return refusal
+
+    # ---- paid mode, when the request says so
+    refusal = _marks(out, request, item, action, provider, dry_run)
+    if refusal:
+        return refusal
+
+    # ---- the route: asked before the slow steps below, so a missing name or a refusing provider is known
+    # first. Never on a dry run; on a check it is only a real request when nothing was left unwritten.
+    _route_step(out, item, values, action, dry_run)
+
+    # ---- what it would mean
+    _what_it_means(out, item, provider, action, dry_run)
+    return out
+
+
+def _write_values(out, values, padding, request, item, action, provider, dry_run):
+    """The values of the request: reported on a check or dry run, else written to the env, with the derived names and the rows of another account."""
+    if padding:
+        # Which padding the request arrived in. Not a secret and worth reading: it is how a front end
+        # still sending the old one would be noticed rather than guessed at.
+        out["padding"] = padding
+    if values:
+        if dry_run or action == "check":
+            for target, value in values.items():
+                out["did"].append("would set %s (%d characters)" % (target, len(value)))
+        else:
+            env_set_many(values)
+            out["did"].append("set " + ", ".join(values))
+            note = record_provenance(item.get("allowance") or provider, "key added from the panel")
+            if note:
+                out["did"].append(note)
+            if action == "apply":                         # before the rows: an account's row reads the base its own id builds
+                out["did"] += derive_env(item)
+            names = key_names(item)
+            others = [place for place in range(2, len(names) + 1) if set(account_names(item, place).values()) & set(values)]
+            if others:                                    # another account of a provider: its rows now, and a request as that account alone
+                out["did"].append(refresh_key_rows("provider %s: %s added from the panel" % (provider, ", ".join(names[place - 1] for place in others))))
+                out["key_routes"] = {names[place - 1]: route_check(item, slot=place) for place in others}
+                out["did"] += ["route check of %s: %s" % (name, row.get("detail") or row["state"]) for name, row in out["key_routes"].items()]
+                out["keys"] = accounts_held(item)
+    elif action == "apply" and not env_has((item.get("env") or [""])[0]):
+        out["did"].append("no key given and none present - the provider stays unconfigured")
+    if action == "apply" and not dry_run and not values:     # with values it ran above
+        out["did"] += derive_env(item)
+
+
+def _write_caps(out, request, item, action, provider, dry_run, caps_spec):
+    """The limits the request carries, written or reported."""
+    # Five different limits, and the registry knows the documented value of each: requests a minute,
+    # tokens a minute, requests a day we allow, what the provider itself gives, and the dollars a day the owner lets it charge
+    # (`usd_day`; null takes the ceiling away).
+    caps = {key: request[key] for key in CAP_KEYS if key in request}
+    if caps and (dry_run or action == "check"):
+        out["did"].append("would set " + ", ".join("%s=%s" % (k, v) for k, v in sorted(caps.items())))
+    elif caps:
+        # The basket, not the id: the policy keys these limits by allowance.
+        out["did"] += ["policy: " + ", ".join(caps_write(item.get("allowance") or provider,
+                                                         caps, caps_spec))]
+
+
+def _lane_setting(out, request, item, action, provider, dry_run):
+    """The lane setting per price class the request carries, and the refusal of the old switches beside it. Returns the refusal, or None."""
+    if "lanes" in request:
+        lanes = request["lanes"]
+        if not isinstance(lanes, dict) or not lanes or set(lanes) - set(lane_policy.KINDS):
+            return {"ok": False, "error": "lanes must be an object with `free` and/or `paid`"}
+        bad = [str(value) for value in lanes.values() if value not in lane_policy.VALUES]
+        if bad:
+            return {"ok": False, "error": "a lane value is one of %s, not %s" % (", ".join(lane_policy.VALUES), bad[0][:30])}
+        order = request.get("lanes_order")
+        try:
+            order = int(order) if order not in (None, "") else None
+        except (TypeError, ValueError):
+            return {"ok": False, "error": "lanes_order is not a number"}
+        if order is not None and not 1 <= order <= 99:
+            return {"ok": False, "error": "lanes_order must be between 1 and 99"}
+        if dry_run or action == "check":
+            out["did"].append("would set lanes %s" % ", ".join("%s %s" % (kind, lanes[kind]) for kind in lane_policy.KINDS if kind in lanes))
+        else:
+            out["did"].append(set_lanes(provider, item, lanes, request.get("lanes_owner", True) is not False, order))
+    old_keys = [key for key in ("paid", "last_chance", "lead") if key in request]
+    if old_keys and lane_policy.explicit(policy_doc(), item.get("allowance") or provider) is not None:
+        return {"ok": False, "error": "`%s` is set by its lane setting (`lanes`); the `%s` switch no longer applies to it"
+                                      % (item.get("allowance") or provider, "`, `".join(old_keys))}
+
+
+def _marks(out, request, item, action, provider, dry_run):
+    """The paid, last-chance and lead settings the request carries. Returns the refusal, or None."""
+    if "paid" in request:
+        if dry_run or action == "check":
+            out["did"].append("would switch paid requests %s" % ("on" if request["paid"] else "off"))
+        else:
+            out["did"].append(set_paid(provider, item, bool(request["paid"])))
+
+    # ---- the last-chance mark, when the request carries it (`last_chance` is a switch: false is a value)
+    if "last_chance" in request:
+        order = request.get("last_chance_order")
+        try:
+            order = int(order) if order not in (None, "") else None
+        except (TypeError, ValueError):
+            return {"ok": False, "error": "last_chance_order is not a number"}
+        if order is not None and not 1 <= order <= 99:
+            return {"ok": False, "error": "last_chance_order must be between 1 and 99"}
+        if dry_run or action == "check":
+            out["did"].append("would mark last chance %s%s" % (
+                "ON" if request["last_chance"] else "off", (", place %d" % order) if order else ""))
+        else:
+            out["did"].append(set_last_chance(provider, item, bool(request["last_chance"]), order))
+
+    # ---- the lead mark (the presiding service), carried exactly like the last-chance mark above
+    if "lead" in request:
+        order = request.get("lead_order")
+        try:
+            order = int(order) if order not in (None, "") else None
+        except (TypeError, ValueError):
+            return {"ok": False, "error": "lead_order is not a number"}
+        if order is not None and not 1 <= order <= 99:
+            return {"ok": False, "error": "lead_order must be between 1 and 99"}
+        if dry_run or action == "check":
+            out["did"].append("would mark lead %s%s" % (
+                "ON" if request["lead"] else "off", (", place %d" % order) if order else ""))
+        else:
+            out["did"].append(set_lead(provider, item, bool(request["lead"]), order))
+
+
+def _route_step(out, item, values, action, dry_run):
+    """The route check, asked before the slow steps and never on a dry run."""
+    if not dry_run:
+        out["route"] = route_check(item, unwritten=tuple(values) if action == "check" else ())
+        if out["route"]["state"] == "missing":
+            out["did"].append("route not checked: " + out["route"]["detail"])
+        elif out["route"]["state"] in ("ok", "error"):
+            out["did"].append("route check: " + out["route"]["detail"])
+
+
+def _what_it_means(out, item, provider, action, dry_run):
+    """What the request would mean: a check, a dry run, or the registration, discovery and plan of an apply."""
+    if action == "check":
+        catalogue, rc = ([], 0) if dry_run else catalogue_refresh()
+        out["catalogue"] = catalogue
+        plan, rc = plan_check()
+        out["plan"] = plan
+        out["checked_token"] = "%s:%d" % (provider, int(time.time()))
+        out["did"].append("checked; nothing written")
+    elif dry_run:
+        # A dry run reads and validates and changes nothing - and this block is the one that did.
+        # `register` and `enable` edit the policy and `discover` rewrites the catalogue; measured, a
+        # `--dry-run` apply changed `model-catalog.json`. `plan_check` is read-only and still runs, because
+        # "what would this mean for the lanes" is the useful half of a dry run.
+        out["did"].append("would register `%s` and put it in enabled" % (item.get("allowance") or provider))
+        out["did"].append("would rediscover the models this provider serves")
+        plan, _ = plan_check()
+        out["plan"] = plan
+        out["did"].append("--dry-run: nothing was written")
+    else:
+        # No prior check required. The check exists so a person can approve a diff; when they have not
+        # asked for one, waiting two minutes before the save is pure ceremony. Validation still happens
+        # here, before anything is written, and a refusal changes nothing.
+        note = register(provider, item)
+        if note:
+            out["did"].append(note)
+        # A key that is not in `enabled` buys nothing: the provider is configured and never a candidate.
+        note = enable(provider, item)
+        if note:
+            out["did"].append(note)
+        out["did"].append("discovery: " + discover(provider))
+        note = recommend_lanes(provider, item)         # after discovery: the recommendation reads the catalogue it filed
+        if note:
+            out["did"].append(note)
+        plan, _ = plan_check()
+        out["plan"] = plan
+        out["did"].append("a plan was proposed; `model-plan --apply --write` on the gateway installs it")
+
+
+def _remove_key(request, item, provider, dry_run, out):
+    """One of several accounts out; the later accounts move down a slot."""
+    changes, refused = remove_key(item, request.get("slot"))
+    if refused:
+        return {"ok": False, "error": refused}
+    if dry_run:
+        out["did"].append("would take out the account in slot %d and move %d name(s)" % (request["slot"], len(changes)))
+        return out
+    env_set_many(changes)
+    out["did"].append("took out the account in slot %d; %s" % (request["slot"], ", ".join(
+        "%s %s" % (name, "moved down" if value else "cleared") for name, value in sorted(changes.items()))))
+    note = record_provenance(item.get("allowance") or provider, "account %d removed from the panel" % request["slot"])
+    if note:
+        out["did"].append(note)
+    out["did"].append(refresh_key_rows("provider %s: account %d removed from the panel" % (provider, request["slot"])))
+    out["keys"] = accounts_held(item)
+    return out
+
+
+COMPAT_SIGNIN_HELPER = "/usr/local/bin/rig-run"        # compat: see `_signin_command`, removed before the public release
+
+
+def _signin_command(action, verb, auth_provider):
+    """The command that performs a sign-in step. `PROVIDER_SIGNIN_HELPER` (environment or hooks.env) names a helper that is run as
+    `<helper> <verb> <auth_provider>`, `verb` being what the registry's `adapter.signin.verbs` names for the step. Unset, this host's own
+    `copilot-signin` (beside this tool, else on PATH) runs the authenticator directly as `copilot-signin start|forget <auth_provider>`."""
+    helper = env.setting("PROVIDER_SIGNIN_HELPER")
+    if not helper and os.path.isfile(COMPAT_SIGNIN_HELPER):
+        # compat: a host that signs in through the older helper keeps doing so until it sets PROVIDER_SIGNIN_HELPER, removed before the public release
+        helper = COMPAT_SIGNIN_HELPER
+    if helper:
+        return [helper, verb, auth_provider]
+    beside = os.path.join(os.path.dirname(os.path.abspath(__file__)), "copilot-signin")
+    return [beside if os.path.isfile(beside) else "copilot-signin",
+            "start" if action == "signin_start" else "forget", auth_provider]
+
+
+def _signin(item, provider, action, dry_run, out):
+    """The device-code sign-in of a connected account, run through the sign-in helper or, without one, the authenticator directly."""
+    flow = provider_map.signin(item)                   # registry `adapter.signin`: the auth provider and the verbs of the sign-in helper
+    auth_provider = flow.get("auth_provider")
+    if not auth_provider:
+        return {"ok": False,
+                "error": "`%s` has no device-code sign-in (its registry entry has no adapter.signin)" % provider}
+    if dry_run:
+        out["did"].append("would %s %s" % ("start sign-in for" if action == "signin_start"
+                                            else "forget the sign-in for", auth_provider))
+        return out
+    verb = str((flow.get("verbs") or {}).get("start" if action == "signin_start" else "forget") or "")
+    command = _signin_command(action, verb, auth_provider)
+    if not verb and command[1] == verb:                # a helper takes the registry's verb; the direct path needs none
+        return {"ok": False, "error": "`%s`: its registry adapter.signin names no %s verb" % (provider, action)}
+    result = subprocess.run(command, capture_output=True, text=True, timeout=60)
+    try:
+        answer = json.loads((result.stdout or "").strip() or "{}")
+    except ValueError:
+        answer = {}
+    if result.returncode or not answer.get("ok", result.returncode == 0):
+        out["ok"] = False
+        out["error"] = (answer.get("error") or (result.stderr or "").strip()[:160]
+                        or "%s %s exited %d" % (os.path.basename(command[0]), command[1], result.returncode))
+        return out
+    # The whole answer travels back to the front end verbatim (user_code, verification_uri, expires_in,
+    # interval for a start; removed for a forget) - none of it is the token, and the front end
+    # reads these exact field names.
+    out.update({key: value for key, value in answer.items() if key not in ("ok", "provider")})
+    out["did"].append("signed out" if action == "signin_forget"
+                      else "device code requested: %s" % answer.get("user_code", "?"))
+    return out
+
+
+def _remove_provider(request, item, provider, known, dry_run, out):
+    """Take a provider out of routing: forget the keys no other provider uses, drop it from the policy and the chains."""
+    basket = item.get("allowance") or provider
+    for name in env_names_of(item):
+        if env_has(name):
+            users = env_kept_by(known, provider, name)
+            if users:
+                out["did"].append("kept %s: still used by %s" % (name, ", ".join(users)))
+            elif dry_run:
+                out["did"].append("would forget %s" % name)
+            else:
+                env_unset(name)
+                out["did"].append("forgot %s" % name)
+    if dry_run:
+        out["did"].append("would take `%s` out of enabled, free_providers and paid" % basket)
+        return out
+    dropped = policy_forget(basket)
+    out["did"].extend(dropped)
+    note = record_provenance(basket, "removed from the panel: " + str(request.get("why") or "no reason given"))
+    if note:
+        out["did"].append(note)
+    note = unroute_provider(item, provider)
+    if note:
+        out["did"].append(note)
+    # The catalogue and the measurements stay: they cost real requests, and `enabled` is what routes.
+    out["did"].append("the catalogue basket and its measurements are kept - only routing was changed")
+    out["note"] = ("removed from routing; its own key is gone from the gateway's env (a name another provider still uses is kept). `model-plan --apply "
+                   "--write` rebuilds the chains without it")
+    return out
+
+
+def _set_base(request, item, provider, dry_run, out):
+    """A local provider's endpoint: validated, written, reached, and the provider enabled when it answers."""
+    url = str(request.get("api_base") or "").strip()
+    if not url.startswith(("http://", "https://")):
+        return {"ok": False, "error": "api_base must be an http(s) URL"}
+    host = url.split("//", 1)[1].split("/", 1)[0].split(":")[0]
+    private = (host in ("localhost", "127.0.0.1", "::1", "host.docker.internal")
+               or host.startswith(("10.", "192.168.", "172.16.", "172.17.", "172.18.", "172.19.",
+                                   "172.2", "172.30.", "172.31."))
+               or host.endswith(".local"))
+    if item.get("class") == "local" and not private:
+        return {"ok": False, "error": ("a local provider must point at a private address; %s is not one "
+                                       "- add it as its own provider instead" % host)}
+    target = (item.get("env") or [None])[0]
+    if not target:
+        return {"ok": False, "error": "the registry has no env variable for this provider's endpoint"}
+    if dry_run:
+        out["did"].append("would set %s to %s" % (target, url))
+        return out
+    env_set(target, url)
+    out["did"].append("set %s to %s" % (target, url))
+    note = record_provenance(item.get("allowance") or provider, "endpoint set from the panel: " + url)
+    if note:
+        out["did"].append(note)
+    reachable, detail = reachable_now(url)
+    out["did"].append("the endpoint %s: %s" % ("answered" if reachable else "did not answer", detail))
+    if reachable:
+        enable(provider, item)
+        out["did"].append("enabled `%s`" % (item.get("allowance") or provider))
+    else:
+        out["note"] = ("the URL was saved but nothing answered there, so the provider was not enabled - "
+                       "start it and press check")
+    return out
+
+
+# Anything this process writes beside a secret is for root only: the backup of `.env` was
+# 0644 with every provider key in it. The umask is the backstop; the chmods below are the
+# intent.
+os.umask(0o077)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument("--dry-run", action="store_true", help="read and validate, change nothing")
+    parser.add_argument("--keygen", action="store_true", help="create the keypair and publish the public half")
+    args = parser.parse_args()
+
+    if args.keygen:
+        keygen()
+        return 0
+
+    if not os.path.exists(KEY_PRIVATE):
+        say("no keypair yet - run: provider-apply --keygen")
+        return 1
+
+    try:
+        known, caps_spec = registry()
+    except Exception as error:                                    # noqa: BLE001
+        say("the registry could not be read: %s" % str(error)[:120])
+        return 1
+    if not args.dry_run and provider_map.is_live_registry(REGISTRY):      # a front end reads the merged copy: it follows the registry and the overlay (the live one only)
+        try:
+            provider_map.publish(REGISTRY)
+        except Exception as error:        # noqa: BLE001 - a stale copy reads as "not carried", never a refused request
+            say("the merged registry was not published: %s" % str(error)[:120])
+
+    try:
+        names = sorted(name for name in os.listdir(REQUESTS)
+                       if name.endswith(".json") and not name.endswith(".result.json")
+                       and os.path.isfile(os.path.join(REQUESTS, name)))
+    except OSError:
+        say("no request directory (%s) - nothing to do" % REQUESTS)
+        return 0
+
+    if not names:
+        return 0
+
+    for name in names:
+        path = os.path.join(REQUESTS, name)
+        try:
+            result = handle(path, known, caps_spec, args.dry_run)
+        except Exception as error:                                # noqa: BLE001 - the point is to survive it
+            # Whatever this request is, it is not going to work on the next pass either, and every request
+            # behind it was waiting for ever while it was retried. It gets an answer and a corner.
+            import traceback
+            result = {"ok": False, "provider": "", "action": "",
+                      "error": "the request could not be processed: %s: %s"
+                               % (type(error).__name__, str(error)[:160]),
+                      "traceback": traceback.format_exc()[-800:]}
+            if not args.dry_run:
+                corner = os.path.join(REQUESTS, "poison")
+                try:
+                    fs.write_json(os.path.join(corner, name + ".result.json"), result, ensure_ascii=False, indent=1)
+                    fs.move(path, corner, name)
+                except OSError as problem:
+                    say("  [!!] %s could not be set aside (%s) - it will be retried" % (name, problem))
+                say("%-28s poisonous: %s" % (name, result["error"]))
+                continue
+        say("%-28s %s" % (name, "ok: " + "; ".join(result.get("did") or []) if result.get("ok")
+                          else "refused: " + str(result.get("error"))))
+        if args.dry_run:
+            continue
+        fs.write_json(path.replace(".json", ".result.json"), result, ensure_ascii=False, indent=1)
+        os.remove(path)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -1,0 +1,20 @@
+# Retired install paths: files an earlier release installed and the current one does not.
+#
+# A release that moves or removes an installed file leaves the old copy on every host that had it; install.sh
+# reads this list on each run and, for each path that exists, copies it under
+# /var/backups/free-llm-retired/<date>/ (the path mirrored) and removes it. Hosts that deploy without install.sh
+# (the orchestrator's ship) read this same file from the pinned core.
+#
+# Two TAB separated columns:
+#   path    one exact file, spelled with the roots install/manifest.tsv uses: {prefix}/bin/, {etc}/, {lib}/ or
+#           {systemd}/ (see the header of manifest.tsv). No glob, no `..`, no directory. A path under any other
+#           root is refused.
+#   reason  why it is retired and where it lives now
+#
+# Only the listed paths are ever touched. Never list a path that install/manifest.tsv still installs
+# (tests/install-retired.sh fails on it).
+{lib}/budget_gate.py	moved 2026-11-21 from lib/ to litellm/: installed as {etc}/budget_gate.py
+{lib}/prune_guard.py	moved 2026-11-21 from lib/ to litellm/: installed as {etc}/prune_guard.py
+{lib}/rating_match.py	moved 2026-11-21 from lib/ to litellm/: installed as {etc}/rating_match.py
+{lib}/tool_probe.py	moved 2026-11-21 from lib/ to litellm/: installed as {etc}/tool_probe.py
+{prefix}/bin/llm-agent	removed 2026-12-08: it shipped as an empty file; the launchers are the Windows ones install.ps1 writes

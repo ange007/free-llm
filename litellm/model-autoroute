@@ -1,0 +1,441 @@
+#!/usr/bin/env python3
+"""Keep the routing current without anyone running the pipeline by hand — and undo its own work if it breaks a tier.
+
+Everything needed already existed and none of it was scheduled: `model-refresh` gathers usage, reliability, the
+quality index and the provider catalogues and proposes a routing; `model-plan --apply --write` installs one. Tonight
+proved both halves of why that gap matters — the proposal was three days stale (a 404 model as primary, a 40-second
+model on a thinking tier), and a write from stale data briefly put a 77-second model on `code`.
+
+So this runs the pipeline on a timer in three depths:
+
+  --refresh the scheduled one: collect the evidence the planner ranks on and stop. No proposal, no install, no verify, no rollback.
+            With `--bench` it also runs the 30k-prompt context bench (the weekly part).
+  --check   no benchmark: refresh the cheap evidence, propose, report only if the proposal differs from live
+  --apply   with the four-task benchmark: refresh, install, then verify every tier and roll back on failure
+
+`--refresh` is what the timers run. The planner (`model-plan`, run by the quota and repair tools whenever the evidence or a quota
+changes) is the one writer of the routing and holds its own hysteresis; installing a fresh proposal from here, and rolling the
+whole config file back over whatever the planner wrote meanwhile, only fought it. Evidence is what nothing else produces on a
+schedule: `reliability.json` and `tokens.json`, `quality-index.json`, `model-catalog.json`, the provider registry merge and
+`bench-big.json`. `--check` and `--apply` stay for a run by hand.
+
+The rollback is the part worth having. After a write, each tier is called for real; a tier that fails, or that
+answers from the local model (the floor of every chain, and therefore the sign that everything above it is
+unreachable), means the config goes back to the copy taken before the write.
+
+A proxy that is not answering is not a failed tier. The verify step first waits for the restart to finish (the readiness
+the reload tool measures, for as long as a deferred restart can take); a tier refused because the proxy was restarting is
+asked again once it is back; and whatever still cannot be asked is "not measured": it is reported, never rolled back on.
+
+Reporting: the journal always, plus the notice hook `FREE_LLM_NOTIFY` names (`lib/notify.py`). No address is baked in.
+"""
+import re
+import argparse
+import io
+import json
+import os
+import subprocess
+import sys
+import time
+import urllib.request
+
+for _base in (os.path.dirname(os.path.abspath(__file__)), "/usr/local/lib/free-llm", "/etc/litellm"):
+    if os.path.isfile(os.path.join(_base, "provider_map.py")):
+        sys.path.insert(0, _base)
+        break
+import provider_map                                                # noqa: E402
+# The consumer's notice hook (`lib/notify.py`): the gateway tells nobody by itself, it runs the hook FREE_LLM_NOTIFY names.
+for _lib in (os.environ.get("FREE_LLM_LIB"), os.path.join(os.path.dirname(os.path.abspath(__file__)), "lib"),
+             "/usr/local/lib/free-llm"):
+    if _lib and os.path.isfile(os.path.join(_lib, "notify.py")):
+        sys.path.append(_lib)
+        break
+import notify as hook                                              # noqa: E402
+import env                                                         # noqa: E402  (lib/env.py, beside notify.py: the one reader of `.env`)
+import gateway_store                                               # noqa: E402  (the only writer of config.yaml and providers.yaml)
+
+# One identity for every outbound request in this process. `urllib` otherwise announces
+# `Python-urllib/3.x`, which a CDN in front of a provider's API answers with 403 - Cerebras did, with a key
+# that works. Installed as the default opener so helper functions get it too.
+def _install_user_agent():
+    opener = urllib.request.build_opener()
+    opener.addheaders = [("User-Agent", "free-llm/1.0 (+https://github.com/free-llm; model routing gateway)")]
+    urllib.request.install_opener(opener)
+
+
+_install_user_agent()
+
+CONFIG = "/etc/litellm/config.yaml"
+SNAPSHOT = "/etc/litellm/config.yaml.autoroute-prev"
+PROXY = "http://127.0.0.1:4000"
+TIERS = ("plan", "code", "review", "reasoning", "fast", "bulk")
+
+# The catalogue is only whole when `provider-discover` can read this file: it names the ten services that
+# `model-catalog` does not ask directly. Unreadable, it is 7 services instead of 17 - and a week of routing
+# gets ranked on the difference.
+REGISTRY = "/etc/litellm/providers-registry.json"
+REGISTRY_TRIES = 3
+REGISTRY_PAUSE = 10
+
+
+def say(text):
+    print(text, flush=True)
+
+
+def notify(title, body):
+    if not hook.notify(title + "\n\n" + body, "model-autoroute"):
+        say("the notice hook did not carry it")
+
+
+def aliases(path):
+    """alias -> route, straight from a config file."""
+    out, alias = {}, None
+    for line in io.open(path, encoding="utf-8"):
+        stripped = line.strip()
+        if stripped.startswith("- model_name:"):
+            alias = stripped.split(":", 1)[1].strip()
+        elif stripped.startswith("model:") and alias:
+            out.setdefault(alias, stripped.split(":", 1)[1].strip())
+            alias = None
+    return out
+
+
+def run(cmd, timeout=3600, env=None):
+    merged = dict(os.environ)
+    merged.update(env or {})
+    done = subprocess.run(cmd, capture_output=True, text=True, check=False, timeout=timeout, env=merged)
+    return done.returncode, (done.stdout or "") + (done.stderr or "")
+
+
+def ask_tier(alias, key):
+    """One tiny call. Returns (ok, route that answered, seconds)."""
+    body = json.dumps({"model": alias,
+                       "messages": [{"role": "user", "content": "Say one word: ready"}],
+                       "max_tokens": 16}).encode()
+    request = urllib.request.Request(PROXY + "/chat/completions", data=body, headers={
+        "Content-Type": "application/json", "Authorization": "Bearer " + key})
+    start = time.time()
+    try:
+        with urllib.request.urlopen(request, timeout=90) as response:
+            data = json.load(response)
+        return True, str(data.get("model") or "?"), time.time() - start
+    except Exception as e:                                   # noqa: BLE001 - the failure is the result
+        return False, str(e)[:90], time.time() - start
+
+
+# --- restart-and-verify, through the one door that waits ("what is still owed") -----------
+READINESS = PROXY + "/health/readiness"
+# What a restart can take from the moment it is asked for, in the order it happens (litellm-reload):
+#   * up to DEFER_MAX s waiting for in-flight requests to finish (RELOAD_DEFER_MAX_SECONDS, default 150) - the proxy still answers
+#   * TimeoutStopSec s of drain on the stop (90-timeout-stop.conf, 20)
+#   * the start until readiness (its READY_WAIT, 90): measured over 15 days on 104, 421 restarts, 11 s median, 22 s p99, 85 s worst
+# 150 + 20 + 90 = 260. The old 180 was shorter than the first two alone plus a median start: 2026-10-11 and 2026-10-18 the
+# restart began 3 s and 11 s before the 180 s ran out, the verify step read "Connection refused", and a good proposal was rolled back.
+DEFER_MAX = int(os.environ.get("RELOAD_DEFER_MAX_SECONDS", "150"))
+STOP_WAIT = 20
+START_WAIT = 90
+SETTLE_WAIT = DEFER_MAX + STOP_WAIT + START_WAIT + 10
+
+
+def proxy_ready(seconds=5):
+    """Is the proxy answering its own readiness endpoint right now?"""
+    try:
+        with urllib.request.urlopen(READINESS, timeout=seconds) as answer:
+            return answer.status == 200
+    except Exception:                                             # noqa: BLE001 - not up is the answer
+        return False
+
+
+def settle(why, seconds=SETTLE_WAIT):
+    """Make a pending config change live, and do not return until the proxy answers again.
+
+    `model-plan --apply --write` ends in a debounced `litellm-reload` that can print `ok` for a restart that
+    was only scheduled - the belief that made `model-repair` roll back a healthy config once.
+    `--now` is the one door that both skips the debounce and waits for readiness; the poll below covers the
+    one case it cannot - another caller already holding the lock, which makes `litellm-reload` return 0 at
+    once regardless of `--now`.
+    """
+    try:
+        result = subprocess.run(["/usr/local/bin/litellm-reload", "--now", "--why",
+                                 "model-autoroute: " + str(why)[:110]],
+                                capture_output=True, text=True, timeout=seconds + 120)
+        output = (result.stdout or "") + (result.stderr or "")
+    except Exception as error:                                    # noqa: BLE001
+        output = str(error)[:200]
+    first = next((line.strip() for line in output.splitlines() if line.strip()), "")
+    if first:
+        say("      reload: %s" % first[:140])
+    deadline = time.time() + seconds
+    while time.time() < deadline:
+        # Readiness alone is the old proxy's while a deferred reload is still waiting (gateway_store.reload_pending).
+        if proxy_ready() and not gateway_store.reload_pending():
+            return True
+        time.sleep(3)
+    say("      [!!] the proxy is not answering /health/readiness %d s after the reload (%s)" % (seconds, why))
+    return False
+
+
+def proxy_fault(detail):
+    """Was this probe failure the proxy being absent or mid-restart, rather than the tier being bad?
+
+    A tier that says `Connection refused` while the proxy restarts has not failed - it has not been asked. A timeout is
+    NOT in this list: the proxy answered the connection and the tier still did not answer in time, which is a verdict.
+    """
+    text = str(detail).lower()
+    return any(mark in text for mark in (
+        "connection refused", "connection reset", "remote end closed", "invalid model name",
+        "cannot assign", "bad gateway", "service unavailable", "502", "503", "504"))
+
+
+def wait_ready(seconds=SETTLE_WAIT, step=3):
+    """Wait, bounded, until the proxy answers readiness and no deferred reload is still waiting; say whether it did."""
+    deadline = time.time() + seconds
+    while True:
+        if proxy_ready() and not gateway_store.reload_pending():
+            return True
+        if time.time() >= deadline:
+            return False
+        time.sleep(step)
+
+
+def probe_tier(alias, key):
+    """One tier, judged: ("ok" | "bad" | "unmeasured", what answered or why not, seconds).
+
+    A failure that is the proxy being absent is not a verdict on the proposal: wait for the proxy, then ask once more.
+    Only a second answer is judged, and a proxy that is still absent then leaves the tier unmeasured.
+    """
+    ok, who, took = ask_tier(alias, key)
+    if not ok and proxy_fault(who):
+        say("  %-10s the proxy was not answering (%s) - waiting for it, then asking once more" % (alias, who[:60]))
+        if wait_ready():
+            ok, who, took = ask_tier(alias, key)
+        if not ok and proxy_fault(who):
+            return "unmeasured", who, took
+    if not ok:
+        return "bad", who, took
+    if provider_map.is_local(who):
+        return "bad", who, took
+    return "ok", who, took
+
+
+def verify_tiers():
+    """Every tier answers, and none of them answers from the local floor.
+
+    Returns (rows, bad, unmeasured): `bad` are measured failures, `unmeasured` are tiers the proxy could not be asked
+    about. Only `bad` is a reason to roll a proposal back.
+    """
+    key = env.master_key()
+    rows, bad, unmeasured = [], [], []
+    for alias in TIERS:
+        verdict, who, took = probe_tier(alias, key)
+        rows.append("%-10s %5.1fs %s" % (alias, took, who))
+        if verdict == "unmeasured":
+            unmeasured.append("%s not measured: %s" % (alias, who))
+        elif verdict == "bad" and provider_map.is_local(who):
+            bad.append("%s answered with the local model — the chain above it is unreachable" % alias)
+        elif verdict == "bad":
+            bad.append("%s did not answer: %s" % (alias, who))
+    return rows, bad, unmeasured
+
+
+def duplicate_routes(path="/etc/litellm/config.yaml"):
+    """Aliases described by more than one block: LiteLLM balances between them instead of taking the newest."""
+    counts = {}
+    try:
+        for line in io.open(path, encoding="utf-8"):
+            found = re.match(r"^- model_name:\s*(\S+)\s*$", line.strip())
+            if found:
+                counts[found.group(1)] = counts.get(found.group(1), 0) + 1
+    except OSError:
+        return {}
+    return {name: n for name, n in counts.items() if n > 1}
+
+def registry_is_readable():
+    """Can the provider registry be parsed right now? Retried, because a mid-write read is not an outage.
+
+    Measured 2026-09-13: the hypervisor's hard reboot left this file at zero bytes.
+    `provider-discover --all --merge` exited 1 on it, `model-refresh` lost that exit status in a pipe, and
+    the weekly run at 05:18:42 ranked every lane on 7 of 17 services (245 of 1139 models) - pinning
+    `review` onto the paid subscription for the week. The warning was already printed by `model-plan`;
+    what was missing was anything that acted on it.
+
+    Returns (ok, detail). `detail` is safe to print: it is a parser message or a count, never a key.
+    """
+    last = ""
+    for attempt in range(REGISTRY_TRIES):
+        try:
+            data = provider_map.read_registry(REGISTRY)
+            providers = data.get("providers") if isinstance(data, dict) else None
+            if isinstance(providers, list) and providers:
+                return True, "%d providers" % len(providers)
+            last = "it parses, but it describes no providers"
+        except Exception as error:                           # noqa: BLE001 - every way of failing is one refusal
+            last = str(error)[:120]
+        if attempt + 1 < REGISTRY_TRIES:
+            say("   the provider registry did not read (%s) - again in %d s" % (last, REGISTRY_PAUSE))
+            time.sleep(REGISTRY_PAUSE)
+    return False, last
+
+
+def context_bench():
+    """The ~30k measurements: the small bench cannot see who falls apart at our size, and the quotas such a run costs are
+    noticeable, so it is the weekly part. Returns (exit code, the last lines of its output)."""
+    code, output = run(["/usr/local/bin/model-context-bench", "--from-config",
+                        "--tries", "2", "--timeout", "90"], timeout=3000)
+    return code, [line for line in output.splitlines() if line.strip()][-12:]
+
+
+def refresh_only(bench):
+    """Evidence and nothing else: the four steps of `model-refresh` that collect it, then (weekly) the 30k bench.
+
+    The config is never read for a decision and never written: no proposal, no install, no verify, no rollback.
+    Returns the exit code (1 when a step that produces evidence failed).
+    """
+    say("=== gathering the evidence (no benchmark, no proposal, nothing installed)")
+    code, output = run(["/usr/local/bin/model-refresh"], env={"SCORE": "0", "PLAN": "0"})
+    tail = [l for l in output.splitlines() if l.strip()][-6:]
+    say("\n".join(tail))
+    if code != 0:
+        notify("Autoroute: gathering the data failed", "\n".join(tail))
+        return 1
+    if not bench:
+        return 0
+    say("=== measurements at the real size (30k)")
+    try:
+        code, rows = context_bench()
+    except subprocess.TimeoutExpired:
+        code, rows = 1, ["the 30k bench did not finish within its time limit"]
+    say("\n".join(rows))
+    if code != 0:
+        notify("Autoroute: the 30k bench failed", "\n".join(rows[-6:]))
+        return 1
+    return 0
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--refresh", action="store_true",
+                        help="collect the evidence only (what the timers run): no proposal, no install, no verify, no rollback")
+    parser.add_argument("--bench", action="store_true", help="with --refresh: also run the 30k context bench (weekly)")
+    parser.add_argument("--apply", action="store_true", help="install the proposal (with the bench and verification)")
+    parser.add_argument("--check", action="store_true", help="only gather the evidence and compare with the live config")
+    args = parser.parse_args()
+    if args.bench and not args.refresh:
+        parser.error("--bench goes with --refresh (--apply runs the 30k bench on its own)")
+    if args.refresh and (args.apply or args.check):
+        parser.error("--refresh cannot be combined with --apply or --check")
+    dups = duplicate_routes()
+    if dups:
+        # That is how 24 planner runs left 790 blocks under 96 names, and a tier answered with any of its
+        # historical models — including the ones we later banned by measurement.
+        print("  [!!] identical routes in the config, LiteLLM balances between them: %s"
+              % ", ".join("%s x%d" % (n, c) for n, c in sorted(dups.items())))
+    if not (args.apply or args.check or args.refresh):
+        args.refresh = True
+
+    before = aliases(CONFIG)
+
+    # Refusing is the whole point. A plan ranked on a catalogue missing ten of seventeen services is worse
+    # than last week's plan, and - on the weekly timer - it holds for seven days. Hold the previous one and
+    # say so instead.
+    readable, detail = registry_is_readable()
+    if not readable:
+        say("=== refusing to plan: %s cannot be read (%s)" % (REGISTRY, detail))
+        say("    the live config is untouched and no proposal was built - the previous plan stands.")
+        notify("Autoroute refused to plan: the provider registry is unreadable",
+               "%s\n  %s\n\nThe catalogue would be missing most of its services, so nothing was proposed "
+               "or installed and the previous routing stands. Restore the file, then run:\n"
+               "  model-autoroute --%s" % (REGISTRY, detail, "apply" if args.apply else "check" if args.check else "refresh"))
+        return 1
+
+    if args.refresh:
+        return refresh_only(args.bench)
+
+    say("=== gathering the evidence (%s)" % ("with the bench" if args.apply else "without it"))
+    code, output = run(["/usr/local/bin/model-refresh"], env={"SCORE": "1" if args.apply else "0"})
+    tail = [l for l in output.splitlines() if l.strip()][-6:]
+    say("\n".join(tail))
+    if code != 0:
+        notify("Autoroute: gathering the data failed", "\n".join(tail))
+        return 1
+
+    if args.check:
+        # The proposal lands in config.yaml.proposed; comparing it to live is the whole report.
+        run(["/usr/local/bin/model-plan", "--apply"], timeout=1800)
+        proposed = "/etc/litellm/config.yaml.proposed"
+        if not os.path.exists(proposed):
+            say("there is no proposal — nothing to compare")
+            return 0
+        after = aliases(proposed)
+        changed = [(t, before.get(t), after.get(t)) for t in TIERS if after.get(t) and before.get(t) != after.get(t)]
+        if not changed:
+            say("the routes are unchanged — staying quiet")
+            return 0
+        lines = ["%s: %s -> %s" % (t, (o or "—").split("/")[-1], (n or "—").split("/")[-1]) for t, o, n in changed]
+        say("the proposal differs:\n  " + "\n  ".join(lines))
+        notify("Autoroute: there is a better layout",
+               "\n".join(lines) + "\n\nTo install: model-autoroute --apply")
+        return 0
+
+    # The ~30k measurements are the weekly part: the small bench cannot see who falls apart at our size, and
+    # the quotas such a run costs are noticeable, so it happens only here, before installing.
+    say("=== measurements at the real size (30k)")
+    code, rows = context_bench()
+    say("\n".join(rows))
+
+    gateway_store.copy_config(SNAPSHOT, path=CONFIG)
+    say("=== installing (a copy of the previous one: %s)" % SNAPSHOT)
+    done = gateway_store.request_plan(timeout=2400)
+    output = (done.stdout or "") + (done.stderr or "")
+    say("\n".join([l for l in output.splitlines() if "Wrote" in l or "restart" in l][-2:]))
+    if not settle("applying the weekly proposal"):
+        # A proxy that is down has not been measured: nothing here says the proposal is bad, so it is neither judged
+        # nor rolled back. The previous config stays at SNAPSHOT for whoever decides.
+        say("=== not verifying: the proxy did not become ready within %d s - the proposal is NOT judged" % SETTLE_WAIT)
+        notify("Autoroute: the weekly proposal was installed but not verified",
+               "The proxy was not answering /health/readiness %d s after the reload, so no tier was asked and "
+               "nothing was rolled back. The previous config is kept at %s.\nCheck `systemctl status litellm`; "
+               "the planner re-plans on its own once the proxy is back." % (SETTLE_WAIT, SNAPSHOT))
+        return 1
+
+    rows, bad, unmeasured = verify_tiers()
+    say("=== verifying the tiers")
+    say("\n".join("  " + r for r in rows))
+
+    if bad:
+        say("=== rolling back: %s" % "; ".join(bad))
+        refusal = gateway_store.restore_config(SNAPSHOT, "model-autoroute rollback", path=CONFIG)
+        if refusal:
+            notify("Autoroute: the rollback was NOT done", "\n".join(bad) + "\n\n" + refusal)
+            return 1
+        # `settle()` skips the debounce and waits for readiness itself - see its docstring.
+        if not settle("rolling back the weekly proposal"):
+            notify("Autoroute: rolled back, but the proxy is not answering",
+                   "\n".join(bad) + "\n\nThe previous config is back in place; the proxy did not become ready within "
+                   "%d s after the reload." % SETTLE_WAIT)
+            return 1
+        rows_after, bad_after, unmeasured_after = verify_tiers()
+        notify("Autoroute: the change was rolled back",
+               "\n".join(bad) + "\n\nafter the rollback:\n" + "\n".join(rows_after))
+        return 1 if (bad_after or unmeasured_after) else 0
+
+    if unmeasured:
+        say("=== not judged: %s" % "; ".join(unmeasured))
+        notify("Autoroute: the weekly proposal is only partly verified",
+               "These tiers could not be asked (the proxy stopped answering) and were not judged:\n"
+               + "\n".join(unmeasured) + "\n\nThe tiers that answered were fine; nothing was rolled back.")
+        return 1
+
+    after = aliases(CONFIG)
+    changed = ["%s: %s -> %s" % (t, (before.get(t) or "—").split("/")[-1], (after.get(t) or "—").split("/")[-1])
+               for t in TIERS if before.get(t) != after.get(t)]
+    if changed:
+        notify("Autoroute: the routes were updated", "\n".join(changed) + "\n\n" + "\n".join(rows))
+        say("changed:\n  " + "\n  ".join(changed))
+    else:
+        say("nothing changed")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

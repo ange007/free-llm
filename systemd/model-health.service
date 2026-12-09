@@ -1,0 +1,11 @@
+[Unit]
+Description=Sort model failures by cause, drift the ratings, rest what is broken now
+Documentation=file:///usr/local/bin/model-health
+After=litellm.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 /usr/local/bin/model-health
+# The spend log is on this host; nothing here reaches out of it.
+TimeoutStartSec=1200
+Nice=10

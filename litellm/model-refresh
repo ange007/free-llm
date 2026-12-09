@@ -1,0 +1,84 @@
+#!/bin/bash
+# model-refresh — collect everything the selection depends on, then propose a routing.
+#
+# The pieces have to run in this order and nobody should have to remember it: usage and reliability come
+# from our own logs, the quality index from the public leaderboard, the catalogue from the providers, and
+# only then can a plan be made — with each candidate called for real and, optionally, put through the
+# checkable tasks.
+#
+# Nothing is installed: the plan is a proposal. `model-plan --apply --write` is the only thing that touches
+# the live config, and it is deliberately not run from here.
+set -u
+
+SCORE=${SCORE:-1}      # SCORE=0 skips the four-task benchmark, which is the slow part
+PLAN=${PLAN:-1}        # PLAN=0 stops after step 4: the evidence only, no proposal (what `model-autoroute --refresh` runs)
+DAYS=${DAYS:-7}
+
+step() { printf '\n=== %s\n' "$1"; }
+
+step "1/5 what we actually called, and how much (the last $DAYS days)"
+# The status is caught before the pipe, for the reason the discovery step gives below: `| tail -20` handed
+# back 0 on all 7 runs 2026-09-16..22 in which model-usage's first query died with a shell and an SQL error.
+usage_report=$(model-usage "$DAYS" 2>&1) && usage_rc=0 || usage_rc=$?
+printf '%s\n' "$usage_report" | tail -20
+if [ "$usage_rc" != 0 ]; then
+  echo "  [!!] model-usage failed (exit $usage_rc): a read of the spend log did not run. Stopping here rather"
+  echo "       than proposing a routing next to a broken read of the same table."
+  printf '%s\n' "$usage_report" | grep -E "ERROR|\[!!\]|syntax error" | head -5
+  exit "$usage_rc"
+fi
+
+step "2/5 provider reliability and the size of our requests"
+model-reliability "$DAYS" | tail -16
+
+step "3/5 the quality index from the open rating"
+quality-index-build | tail -12
+
+step "4/5 the providers' model catalogue, enriched with prices and limits"
+model-catalog --top 3 | tail -22
+
+# What each provider says about its own models: context windows, tool support, tier and per-model terms.
+# One GET each, and it fills blanks only - a measurement of ours is never overwritten. After the catalogue,
+# because that rebuilds the baskets this enriches.
+echo
+echo "== what the providers say about their models"
+# The exit status has to be caught before the pipe. On 2026-09-13 this step exited 1 on a zero-byte
+# providers-registry.json, its one-line complaint matched none of the patterns below, and `| grep` handed
+# back 0 - so the run continued with a catalogue of 7 services instead of 17 and the weekly planner ranked
+# the lanes on it. `model-autoroute` already treats a non-zero model-refresh as fatal.
+discovered=$(provider-discover --all --merge 2>&1) && discover_rc=0 || discover_rc=$?
+printf '%s\n' "$discovered" | grep -E "models,|merged into|need paid|--" | tail -20
+if [ "$discover_rc" != 0 ]; then
+  echo "  [!!] provider-discover --all --merge failed (exit $discover_rc): the catalogue now holds only the"
+  echo "       services model-catalog asks directly, and a plan ranked on it would see a fraction of the"
+  echo "       models. Stopping here rather than proposing one."
+  printf '%s\n' "$discovered" | tail -5
+  exit "$discover_rc"
+fi
+
+if [ "$PLAN" = "0" ]; then
+  echo
+  echo "Evidence only (PLAN=0): no proposal was made and the live config was not changed."
+  exit 0
+fi
+
+step "5/5 the plan: verified by a real call"
+# Caught as well: on 2026-09-20 the weekly apply's planner died with `KeyError: 'llm7'` in model-score and
+# this script still returned 0, because its last command is the heredoc below.
+if [ "$SCORE" = "1" ]; then
+  echo "    (with the checkable tasks run over the short list — this is the slow part)"
+  python3 -u /usr/local/bin/model-plan --verify --score && plan_rc=0 || plan_rc=$?
+else
+  python3 -u /usr/local/bin/model-plan --verify && plan_rc=0 || plan_rc=$?
+fi
+if [ "$plan_rc" != 0 ]; then
+  echo "  [!!] model-plan --verify failed (exit $plan_rc): there is no proposal to act on."
+  exit "$plan_rc"
+fi
+
+cat <<'EOF'
+
+This is a proposal. The live config was not changed.
+  model-plan --apply          build config.yaml.proposed and show the difference
+  model-plan --apply --write  install it and restart the proxy
+EOF

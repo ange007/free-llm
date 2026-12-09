@@ -1,0 +1,7 @@
+#!/usr/bin/env python3
+# The planner's launcher: installed as /usr/local/bin/model-plan, fixed, never edited again. The planner is the package `modelplan` of the release
+# the link at /usr/local/lib/free-llm/modelplan points at (litellm/modelplan-install; its docstring says how). MODELPLAN_LIB: a test's own root.
+import os, sys
+sys.path.insert(0, os.environ.get("MODELPLAN_LIB", "/usr/local/lib/free-llm"))
+from modelplan import _entry
+sys.exit(_entry.main())

@@ -1,0 +1,19 @@
+[Unit]
+Description=Photograph pg_stat_activity and the proxy's requests when LiteLLM's Prisma engine grows past a threshold
+# Why: a Prisma engine grew to six gigabytes in ten minutes and nobody knew why.
+After=litellm.service postgresql.service
+
+[Service]
+EnvironmentFile=-/etc/litellm/hooks.env
+Type=simple
+EnvironmentFile=-/etc/default/litellm-engine-watch
+ExecStart=/usr/local/bin/litellm-engine-watch
+Restart=always
+RestartSec=10
+Nice=5
+# The watcher reads /proc and, only while the engine is over the line, runs one psql and one journalctl.
+# If it ever needs more than this, it is the next thing to catch, not a reason to lift the bound.
+MemoryMax=96M
+
+[Install]
+WantedBy=multi-user.target

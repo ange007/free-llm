@@ -1,0 +1,308 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""Catch the query that makes LiteLLM's Prisma engine grow - by photographing it while it grows.
+
+WHY
+---
+2026-09-22 23:01:09 litellm.service restarted and within ten minutes its Prisma child
+`query-engine-debian-openssl-3.0.x` held 4.5 GB RSS, then 6.6 GB ("7.5G memory peak"); every other
+stop that day peaked at 760-913 MB, and the engine normally sits at ~33 MB (measured 2026-09-23 00:15:
+34496 kB beside an 854 MB proxy). The cause was never measured: nobody was looking while it happened,
+and the only recovery was a kill -9 that erased the evidence. litellm.service now has MemoryMax=3G
+(92-memory-max.conf), so a repeat becomes an OOM-kill - which also erases the evidence, faster.
+
+WHAT IT DOES
+------------
+Every INTERVAL seconds it reads the RSS of each process in litellm.service's own cgroup (cgroup.procs +
+/proc/<pid>/status, nothing else - no subprocess, no DB, while all is well). When the engine crosses
+THRESHOLD_MB it writes a snapshot under /var/log/litellm-engine-watch/, and another every SNAP_EVERY
+seconds while it stays above, each carrying:
+
+  * the engine's and every other unit process's RSS, the unit's memory.current / memory.peak, and the
+    last few minutes of engine RSS samples (the growth curve, not one number);
+  * pg_stat_activity for every client backend: pid, application, client, state, how long its query and
+    transaction have run, wait event, and the query text. An *idle* connection still shows the last
+    query it ran - which is the point: a result set that Postgres has finished sending and the engine is
+    still buffering has left pg_stat_activity's "active" list, but not its `query` column;
+  * the engine's own metrics (it runs with --enable-metrics; GET /metrics?format=json on its -p port);
+  * the proxy's last LOG_SECONDS of journal - the HTTP requests that were in flight - with api_key=,
+    Bearer and sk- values redacted, because this file is for humans and the journal carries key hashes.
+
+It says so once per episode in the journal and through the consumer's notice hook (not --urgent, so the
+hook's own repeat-hold applies), and says when the episode ends. It never touches the proxy.
+
+    litellm-engine-watch                 # the service loop
+    litellm-engine-watch --once          # one sample; snapshot if over the threshold; exit
+    litellm-engine-watch --once --threshold-mb 10 --no-notify   # prove the snapshot path on a well engine
+
+Environment (/etc/default/litellm-engine-watch): LITELLM_ENGINE_WATCH_MB (1024),
+LITELLM_ENGINE_WATCH_INTERVAL (5), LITELLM_ENGINE_WATCH_SNAP_EVERY (15), LITELLM_ENGINE_WATCH_NOTIFY (1).
+1024 MB is 30x the engine's measured normal size and about half of what it can reach before the 3G unit
+bound kills the proxy (3072 - ~850 for the proxy itself), so a repeat of 22.09 is caught at least once,
+and at 4.5 GB/10 min growth, ~15 s snapshots give many frames before the kill.
+"""
+import argparse
+import datetime
+import io
+import json
+import os
+import re
+import socket
+import subprocess
+import sys
+import time
+import urllib.request
+
+for _base in (os.path.dirname(os.path.abspath(__file__)), os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "lib"),
+              os.environ.get("FREE_LLM_LIB") or "/usr/local/lib/free-llm"):   # beside this file (/etc/litellm), a checkout's lib/, else $FREE_LLM_LIB
+    if os.path.isfile(os.path.join(_base, "filestore.py")):
+        if _base not in sys.path:
+            sys.path.insert(0, _base)
+        break
+import filestore as fs                                           # noqa: E402  (the one door every file is written through; stdlib only)
+
+CGROUP = os.environ.get("LITELLM_ENGINE_WATCH_CGROUP", "/sys/fs/cgroup/system.slice/litellm.service")
+OUT_DIR = os.environ.get("LITELLM_ENGINE_WATCH_DIR", "/var/log/litellm-engine-watch")
+THRESHOLD_MB = int(os.environ.get("LITELLM_ENGINE_WATCH_MB", "1024"))
+INTERVAL = float(os.environ.get("LITELLM_ENGINE_WATCH_INTERVAL", "5"))
+SNAP_EVERY = float(os.environ.get("LITELLM_ENGINE_WATCH_SNAP_EVERY", "15"))
+NOTIFY = os.environ.get("LITELLM_ENGINE_WATCH_NOTIFY", "1") not in ("0", "no", "false", "")
+UNIT = "litellm.service"
+DB = os.environ.get("LITELLM_ENGINE_WATCH_DB", "litellm")
+LOG_SECONDS = 180
+LOG_LINES = 250
+TRACE_KEEP = 120            # samples of engine RSS kept in memory - 10 minutes at the default interval
+KEEP_FILES = 150            # snapshots kept on disk; the oldest go first
+MAX_SNAPS_PER_EPISODE = 60  # 15 minutes of frames at 15 s; a plateau above the line need not fill the disk
+
+# The consumer's notice hook (`lib/notify.py`): the gateway tells nobody by itself, it runs the hook FREE_LLM_NOTIFY names.
+for _lib in (os.environ.get("FREE_LLM_LIB"), os.path.join(os.path.dirname(os.path.abspath(__file__)), "lib"),
+             "/usr/local/lib/free-llm"):
+    if _lib and os.path.isfile(os.path.join(_lib, "notify.py")):
+        sys.path.append(_lib)
+        break
+import notify as hook                                              # noqa: E402
+
+SECRET_PATTERNS = [
+    (re.compile(r"(api_key=)[^&\s\"']+"), r"\1<redacted>"),
+    (re.compile(r"(?i)(bearer\s+)[A-Za-z0-9._\-]+"), r"\1<redacted>"),
+    (re.compile(r"\bsk-[A-Za-z0-9_\-]{6,}"), "sk-<redacted>"),
+    (re.compile(r"(?i)((?:key|token|secret|password)[\"']?\s*[:=]\s*[\"']?)[^\s\"',&]{8,}"),
+     r"\1<redacted>"),
+]
+
+
+def redact(text):
+    for pattern, replacement in SECRET_PATTERNS:
+        text = pattern.sub(replacement, text)
+    return text
+
+
+def log(msg):
+    print(msg, flush=True)
+
+
+def read(path, default=""):
+    try:
+        with io.open(path, encoding="utf-8", errors="replace") as fh:
+            return fh.read()
+    except OSError:
+        return default
+
+
+def unit_processes():
+    """[(pid, comm, rss_kb, cmdline)] for litellm.service's cgroup; [] while the unit is down."""
+    found = []
+    for line in read(os.path.join(CGROUP, "cgroup.procs")).split():
+        pid = line.strip()
+        if not pid.isdigit():
+            continue
+        comm = read("/proc/%s/comm" % pid).strip()
+        rss = 0
+        for row in read("/proc/%s/status" % pid).splitlines():
+            if row.startswith("VmRSS:"):
+                rss = int(row.split()[1])
+                break
+        cmd = read("/proc/%s/cmdline" % pid).replace("\0", " ").strip()
+        found.append((pid, comm, rss, cmd))
+    return found
+
+
+def engine_of(procs):
+    for pid, comm, rss, cmd in procs:
+        if comm.startswith("query-engine") or "/query-engine-" in cmd:
+            return pid, rss, cmd
+    return None, 0, ""
+
+
+def run(argv, timeout=15):
+    try:
+        done = subprocess.run(argv, capture_output=True, text=True, timeout=timeout)
+        return (done.stdout or "") + (("\n[stderr] " + done.stderr.strip()) if done.stderr.strip() else "")
+    except Exception as error:                                   # noqa: BLE001
+        return "[could not run %s: %s]" % (argv[0], error)
+
+
+PG_SQL = (
+    "select pid, coalesce(application_name,''), coalesce(client_addr::text,'local'), coalesce(state,''), "
+    "coalesce(round(extract(epoch from now()-query_start))::text,''), "
+    "coalesce(round(extract(epoch from now()-xact_start))::text,''), "
+    "coalesce(round(extract(epoch from now()-state_change))::text,''), "
+    "coalesce(wait_event_type||':'||wait_event,''), "
+    "regexp_replace(left(query, 4000), '\\s+', ' ', 'g') "
+    "from pg_stat_activity where backend_type = 'client backend' and pid <> pg_backend_pid() "
+    "order by query_start nulls last"
+)
+
+
+def pg_activity():
+    out = run(["runuser", "-u", "postgres", "--", "psql", "-X", "-d", DB, "-At", "-F", "\t",
+               "-c", "set statement_timeout = '5s'", "-c", PG_SQL], timeout=15)
+    rows = []
+    for line in out.splitlines():
+        parts = line.split("\t")
+        if len(parts) != 9:
+            if line.strip() and line.strip() != "SET":
+                rows.append({"raw": line[:500]})
+            continue
+        rows.append({"pid": parts[0], "application": parts[1], "client": parts[2], "state": parts[3],
+                     "query_age_s": parts[4], "xact_age_s": parts[5], "state_age_s": parts[6],
+                     "wait": parts[7], "query": redact(parts[8])})
+    return rows
+
+
+def engine_metrics(cmd):
+    found = re.search(r"(?:^|\s)-p\s+(\d+)", cmd)
+    if not found:
+        return {"why": "no -p port on the engine's command line"}
+    try:
+        url = "http://127.0.0.1:%s/metrics?format=json" % found.group(1)
+        with urllib.request.urlopen(url, timeout=3) as answer:
+            return json.loads(answer.read().decode("utf-8", "replace"))
+    except Exception as error:                                   # noqa: BLE001
+        return {"why": "metrics not readable: %s" % str(error)[:200]}
+
+
+def proxy_log():
+    text = run(["journalctl", "-u", UNIT, "--since", "-%ds" % LOG_SECONDS, "-o", "short-iso",
+                "--no-pager", "-n", str(LOG_LINES)], timeout=20)
+    return redact(text)
+
+
+def prune():
+    try:
+        names = sorted(n for n in os.listdir(OUT_DIR) if n.startswith("engine-") and n.endswith(".txt"))
+    except OSError:
+        return
+    for name in names[:-KEEP_FILES] if len(names) > KEEP_FILES else []:
+        try:
+            os.remove(os.path.join(OUT_DIR, name))
+        except OSError:
+            pass
+
+
+def snapshot(procs, trace, threshold_mb, why):
+    pid, rss, cmd = engine_of(procs)
+    stamp = datetime.datetime.now().strftime("%Y%m%d-%H%M%S")
+    os.makedirs(OUT_DIR, mode=0o750, exist_ok=True)
+    path = os.path.join(OUT_DIR, "engine-%s-%dMB.txt" % (stamp, rss // 1024))
+    body = io.StringIO()
+    w = body.write
+    w("litellm-engine-watch snapshot on %s at %s\n" % (socket.gethostname(),
+                                                        datetime.datetime.now().isoformat(timespec="seconds")))
+    w("why: %s\n" % why)
+    w("engine pid %s rss %d MB (threshold %d MB)\n" % (pid, rss // 1024, threshold_mb))
+    w("unit memory.current %s MB, memory.peak %s MB, memory.max %s\n" % (
+        _mb(read(os.path.join(CGROUP, "memory.current")).strip()),
+        _mb(read(os.path.join(CGROUP, "memory.peak")).strip()),
+        read(os.path.join(CGROUP, "memory.max")).strip()))
+    w("\n== unit processes (pid comm rss_MB)\n")
+    for p, comm, r, c in procs:
+        w("%s %s %d  %s\n" % (p, comm, r // 1024, redact(c)[:200]))
+    w("\n== engine RSS trace (epoch rss_MB), oldest first\n")
+    for when, value in trace:
+        w("%d %d\n" % (when, value // 1024))
+    w("\n== pg_stat_activity, client backends (pid app client state query_age_s xact_age_s "
+      "state_age_s wait | query)\n")
+    for row in pg_activity():
+        if "raw" in row:
+            w("  %s\n" % row["raw"])
+            continue
+        w("%(pid)s %(application)s %(client)s %(state)s q=%(query_age_s)ss x=%(xact_age_s)ss "
+          "st=%(state_age_s)ss %(wait)s\n    %(query)s\n" % row)
+    w("\n== prisma engine metrics\n")
+    w(json.dumps(engine_metrics(cmd), indent=1, sort_keys=True)[:20000] + "\n")
+    w("\n== proxy journal, last %d s (secrets redacted)\n" % LOG_SECONDS)
+    w(proxy_log())
+    fs.atomic_write(path, body.getvalue(), mode=0o640, keep=False)
+    prune()
+    return path
+
+
+def _mb(value):
+    return str(int(value) // (1024 * 1024)) if value.isdigit() else (value or "?")
+
+
+def tell(text, enabled):
+    log(text)
+    if not enabled:
+        return
+    if not hook.notify(text, "litellm-engine-watch"):
+        log("the notice hook could not carry it")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument("--once", action="store_true", help="one sample, then exit")
+    parser.add_argument("--threshold-mb", type=int, default=THRESHOLD_MB)
+    parser.add_argument("--no-notify", action="store_true")
+    args = parser.parse_args()
+    notify = NOTIFY and not args.no_notify
+    limit_kb = args.threshold_mb * 1024
+
+    log("litellm-engine-watch: threshold %d MB, every %ss, snapshot every %ss while above, into %s%s"
+        % (args.threshold_mb, INTERVAL, SNAP_EVERY, OUT_DIR, "" if notify else " (notify off)"))
+    trace, episode, last_snap, snaps, peak = [], None, 0.0, 0, 0
+    while True:
+        procs = unit_processes()
+        pid, rss, _cmd = engine_of(procs)
+        now = time.time()
+        if pid:
+            trace.append((now, rss))
+            del trace[:-TRACE_KEEP]
+        if episode and (pid != episode or rss < limit_kb * 0.8):
+            tell("litellm-engine-watch on %s: the Prisma engine episode is over (pid %s peaked at %d MB, "
+                 "%d snapshot(s) in %s); now %s" % (socket.gethostname(), episode, peak // 1024, snaps,
+                                                    OUT_DIR, ("%d MB" % (rss // 1024)) if pid else "gone"),
+                 enabled=False)
+            episode, snaps, peak = None, 0, 0
+        if pid and rss >= limit_kb:
+            peak = max(peak, rss)
+            first = episode is None
+            if first:
+                episode = pid
+            if first or (now - last_snap >= SNAP_EVERY and snaps < MAX_SNAPS_PER_EPISODE):
+                try:
+                    path = snapshot(procs, trace, args.threshold_mb,
+                                    "engine RSS %d MB >= %d MB" % (rss // 1024, args.threshold_mb))
+                    snaps += 1
+                    last_snap = now
+                    log("snapshot %d: engine pid %s at %d MB -> %s" % (snaps, pid, rss // 1024, path))
+                except Exception as error:                       # noqa: BLE001
+                    log("snapshot failed: %s" % error)
+                    path = "(snapshot failed: %s)" % str(error)[:120]
+                if first:
+                    tell("litellm-engine-watch on %s: LiteLLM's Prisma engine is at %d MB (threshold %d MB, "
+                         "normal ~35 MB) and growing is how 22.09 began - the unit's 3G bound will OOM-kill "
+                         "the proxy if it goes on. Snapshot of pg_stat_activity and the proxy's requests: %s"
+                         % (socket.gethostname(), rss // 1024, args.threshold_mb, path), enabled=notify)
+        if args.once:
+            if not (pid and rss >= limit_kb):
+                log("engine pid %s at %d MB, below %d MB - nothing to snapshot"
+                    % (pid, rss // 1024, args.threshold_mb))
+            return 0
+        time.sleep(INTERVAL)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

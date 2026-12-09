@@ -1,0 +1,343 @@
+#!/usr/bin/env python3
+"""Measure a few unmeasured models every night, so the pool stops being three routes wide.
+
+Thirty-four of two hundred and two models have a tool-call verdict. Everything else waits behind the local floor by rule,
+which is correct — an unmeasured model must not lead a tier — but it means the chains keep collapsing onto whichever two or
+three routes we happen to have measured. Tonight five tiers ended up on the same model.
+
+The gate is cheap: three small requests decide whether a model can call a tool at all, and that is what disqualifies most of
+them. Only the ones that pass earn the expensive part — one 30k question, to see whether they hold our context and answer
+correctly. So a night's work is a dozen cheap checks and a handful of real ones.
+
+Order is by what the public index thinks of the model, so the best unknowns are tried first. Denied models, wrong-modality
+routes and anything already measured are skipped. Everything is written where the planner already looks; nothing here
+changes the live config.
+
+2026-09-15 — "already measured" used to mean `tools_ok is not None`, one of the three verdict fields the store holds, and
+that reading was wrong in a way that made this tool loop. `tools_ok` is the *gateway* verdict, and
+`model-context-bench.measure_tools` can only write it for a route that is a deployment in `config.yaml`. Measured on the
+live gateway: of the 95 candidates this tool queues, **5** are deployments. For the other 90 no outcome — pass or fail —
+can ever be recorded in the field that decides eligibility, so they stayed "never tried" however often they were tried:
+45 of the 95 already carried a bench row, and the three `cerebras` routes probed on 2026-09-10 (`unrouted: no gateway
+address for cerebras`) still stood 2nd, 5th and 6th in tonight's queue. The negative that *was* obtained lives in
+`tools_ok_direct` — ten rows hold `false` there — and nothing on this path read it.
+
+So this tool now reads all three verdicts, treats a `false` on any of them as a failure to be skipped rather than
+re-spent, stamps its own clock on a run that could not obtain anything, and lets that skip expire after
+`RETRY_AFTER_DAYS` so one bad night is never a life sentence. It also reads the vendor declaration
+`openrouter-tools-declared` imports — as a prior on the ordering, never as a verdict.
+"""
+import argparse
+import datetime
+import io
+import json
+import os
+import subprocess
+import sys
+
+sys.path.insert(0, "/usr/local/lib/free-llm")
+for _base in (os.path.dirname(os.path.abspath(__file__)), "/etc/litellm"):   # the gateway's modules sit beside a checkout's tools, in /etc/litellm on a host
+    if os.path.isfile(os.path.join(_base, "provider_map.py")):
+        sys.path.insert(0, _base)
+        break
+import tool_probe                                                # noqa: E402
+import provider_map                                              # noqa: E402  (tool_probe has put it on sys.path)
+import lane_policy                                               # noqa: E402  (the same directory)
+
+CATALOG = tool_probe.gateway_store.store_path("model-catalog")
+
+
+def planner_scoring():
+    """The planner's scoring module (`modelplan.scoring`: `index_groups`, `near_index_key`), or None where the planner package is not installed.
+    `measured_rating` asks for it here instead of importing the planner, which imports `measured_rating`."""
+    try:
+        sys.path.append("/usr/local/lib/free-llm")
+        from modelplan import scoring
+        return scoring
+    except Exception:                                              # noqa: BLE001 - no planner: no id is called ambiguous
+        return None
+
+BENCH_BIG = tool_probe.BENCH_STORE
+POLICY = "/etc/litellm/providers.yaml"
+
+# How long a negative outcome is remembered before the model is eligible to be tried again.
+#
+# Chosen from this gateway's own numbers rather than from a feeling about providers. The nightly run takes ten
+# models from a queue that is 95 deep today, so one full sweep of the queue is about ten nights. Twenty-one
+# days is two full sweeps: long enough that something already written off can never displace a model nobody
+# has tried, short enough that a provider which fixed its tool support inside three weeks gets asked again.
+#
+# It does not have to absorb the ordinary bad night on its own, either. `model-context-bench.merge_record`
+# already refuses to write `false` when the note is transient — a 429, a timeout, a 502/503/504 — so
+# anything that reaches this clock has survived that filter once. The window only has to cover the slower
+# kind of change: a model quietly upgraded in place under the same name, or a provider adding tool support
+# to an endpoint that did not have it.
+RETRY_AFTER_DAYS = 21
+
+# A vendor's declaration is worth about as much as a mid-sized capacity bonus in the queue order: enough to
+# try the models most likely to pass first, never enough to reorder a real gap in the public index score.
+DECLARED_BONUS = 6
+
+# What is not worth measuring at all. Of nvidia's 45 models on NIM most are not chat: embeddings,
+# retrievers, safety filters, vision, document parsing, translation, rewards. A nightly run of eight
+# models would spend weeks on things that can never become an agent tier.
+SKIP_MARKS = (
+    # not text, or not chat
+    "embed", "retriev", "rerank", "-vl", "vlm", "vision", "clip", "neva", "kosmos", "fuyu",
+    "parse", "translate", "riva", "reward", "ocr", "video", "detector", "whisper", "speech",
+    "sdxl", "-image", "-tts",
+    # service filters and calibration
+    "safety", "guard", "topic-control", "moderation", "calibration",
+    # narrow specialists
+    "-med", "med-", "palmyra-med", "palmyra-fin", "palmyra-creative", "sea-lion",
+    # too small for an agent step (22-30k of context and tool calls)
+    "-1b", "-2b", "-3b", "-4b", "1.5b", "-6.7b", "-7b", "mini-4b", "nano-8b",
+)
+
+# The three verdict fields the store holds, strongest evidence first, each with the clock that dates it.
+# `tools_ok_guard` is the gateway on a lane alias at the size a room actually sends, `tools_ok` is the
+# gateway at a few hundred tokens, `tools_ok_direct` is the provider's own endpoint with nothing in
+# between. All three are this gateway's own observation of its own fixture; they differ in how much of the
+# path they cover, not in kind.
+VERDICTS = (("tools_ok_guard", "tools_guard_when"),
+            ("tools_ok", "tools_when"),
+            ("tools_ok_direct", "tools_direct_when"))
+
+
+def rows_of(bench):
+    return bench.get("models") if isinstance(bench.get("models"), dict) else bench
+
+
+def known_verdict(row):
+    """(verdict, when, which field) — what this gateway has already observed about the route, or (None, ...).
+
+    Read in order of how much of the real path the measurement covered. A `true` anywhere means the model
+    can call a tool and there is nothing left for the cheap gate to learn; a `false` means it was asked and
+    did not, which is a fact worth keeping for `RETRY_AFTER_DAYS`.
+    """
+    for field, clock in VERDICTS:
+        value = row.get(field)
+        if value is not None:
+            return bool(value), str(row.get(clock) or "")[:10], field
+    return None, "", ""
+
+
+def days_since(when, today):
+    """Age of a dated note in days; an undated or unparsable one is as old as anything can be.
+
+    Deliberate: a failure with no date must not pin a model forever, so it falls straight back into the
+    queue. Everything this tool writes carries `tools_widen_when`, so the dateless case only ever describes
+    a record written before this change.
+    """
+    try:
+        return (today - datetime.date.fromisoformat(str(when)[:10])).days
+    except (TypeError, ValueError):
+        return 10 ** 6
+
+
+def newest(*stamps):
+    return max([str(s)[:10] for s in stamps if s] or [""])
+
+
+def skip_map(bench, today):
+    """{route key: why it is not worth spending a probe on tonight}.
+
+    Four reasons, and only the first is permanent:
+      * measured and it can call tools — there is nothing the cheap gate would add;
+      * measured and it cannot — kept for `RETRY_AFTER_DAYS`, then eligible again;
+      * the vendor declares no tool support — a claim, not a measurement, so it is re-derived from the
+        store on every run: the moment `openrouter-tools-declared` reads a different declaration the skip
+        disappears by itself, with no clock to wait out;
+      * the last run could not ask at all — no gateway address, no key, a 404. That is not the model's
+        answer and is never recorded as one, but it is not free either (the direct probe still spends a
+        request), so the same clock applies.
+    """
+    out = {}
+    for key, row in (rows_of(bench) or {}).items():
+        if not isinstance(row, dict):
+            continue
+        ok, when, field = known_verdict(row)
+        if ok is True:
+            out[key] = "measured: %s is true" % field
+            continue
+        if ok is False:
+            age = days_since(newest(when, row.get("tools_widen_when")), today)
+            if age < RETRY_AFTER_DAYS:
+                out[key] = "failed %s %d/%d days ago" % (field, age, RETRY_AFTER_DAYS)
+            continue
+        if row.get("tools_declared") is False:
+            out[key] = "declared no tools by %s" % (row.get("tools_declared_by") or "a vendor")
+            continue
+        note = str(row.get("tools_path") or row.get("tools_last_error") or "")
+        if row.get("unavailable") or note.startswith("unrouted") or row.get("tools_widen_verdict") == "unaskable":
+            age = days_since(newest(row.get("tools_widen_when"), row.get("tools_when")), today)
+            if age < RETRY_AFTER_DAYS:
+                out[key] = "could not be asked %d/%d days ago: %s" % (age, RETRY_AFTER_DAYS, note[:44])
+    return out
+
+
+def record_gate(key, verdict, note, path):
+    """Write down what tonight's gate found, so a failure is a fact and not an absence.
+
+    `model-context-bench` writes the verdict it obtained, under the lock, in the field that names the path
+    it came from. What nothing wrote until now is the outcome of a run that obtained *nothing* — and that
+    is precisely the run this tool kept repeating, because a record with no verdict is indistinguishable
+    from a model nobody has tried. These fields are this tool's own log of its own gate: they never stand
+    in for a verdict (no reader of `tools_ok` sees them), they only date the attempt so the clock in
+    `skip_map` has something to run on.
+    """
+    stamp = tool_probe.stamp()
+
+    def mutate(store):
+        row = dict(store.get(key) or {})
+        row["tools_widen_verdict"] = verdict
+        row["tools_widen_note"] = (note or "")[:160] or None
+        row["tools_widen_path"] = path or None
+        row["tools_widen_when"] = stamp
+        store[key] = row
+        return len(store)
+
+    try:
+        tool_probe.update_store(mutate, path=BENCH_BIG)
+    except Exception as error:                               # noqa: BLE001
+        print("    (could not record the gate result for %s: %s)" % (key, str(error)[:70]))
+
+
+def run(command, timeout=1800):
+    return subprocess.run(["bash", "-lc", "set -a; . /etc/litellm/.env; set +a; " + command],
+                          capture_output=True, text=True, timeout=timeout)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument("--count", type=int, default=10, help="how many models to measure per run")
+    parser.add_argument("--dry-run", action="store_true")
+    parser.add_argument("--why-skipped", type=int, default=0, metavar="N",
+                        help="also print N skipped routes and the reason each was skipped")
+    args = parser.parse_args()
+
+    import yaml
+
+    # The planner as a module: the package `modelplan` of the installed release carries it as `_entry` (modelplan-install, design 2.2).
+    # /usr/local/bin/model-plan is only its fixed launcher now and has no names to read. /usr/local/lib/free-llm is on the path above.
+    from modelplan import _entry as planner
+    policy = lane_policy.normalise(yaml.safe_load(io.open(POLICY, encoding="utf-8")) or {})
+    enabled = set(policy.get("enabled") or []) | lane_policy.paid_accounts(policy)
+    paused = set((policy.get("paused") or {}))
+    denied = dict(policy.get("deny") or {})
+    min_context = int(policy.get("min_context") or 25000)
+
+    catalog = tool_probe.gateway_store.read_json(CATALOG, {})
+    bench = tool_probe.load_store(BENCH_BIG)
+    today = datetime.date.today()
+    skipped = skip_map(bench, today)
+    rows = rows_of(bench) or {}
+
+    candidates = []
+    declined = []
+    # A scarce provider (a small monthly count of requests, shared with the owner's own use - the quota state says
+    # which, `planner.scarce_names`) is never measured by a sweep and never widened into a room lane: every probe
+    # would spend the allowance that is kept for the last link of the lanes it is a member of.
+    scarce = planner.scarce_names(policy)
+    for provider, items in (catalog.get("models") or {}).items():
+        if provider not in enabled or provider in paused or provider_map.is_local(provider) or provider in scarce:
+            continue
+        for item in items:
+            mid = str(item.get("id") or "")
+            key = "%s|%s" % (provider, mid)
+            if any(mark in mid.lower() for mark in SKIP_MARKS):
+                continue
+            if key in skipped:
+                declined.append((key, skipped[key]))
+                continue
+            if any(lane_policy.deny_matches(rule, body, (mid, mid.split("/")[-1])) for rule, body in denied.items()):
+                continue
+            if (item.get("context") or 0) and item["context"] < min_context:
+                continue
+            if lane_policy.priced_blocked(policy, provider, item):
+                continue                                     # one account, one list: a priced model of an account whose paid switch is off is never called (the planner's own rule)
+            # The score comes from where the planner takes it: the catalogue does not hold it under these
+            # keys, and without it the candidate list was effectively random — content-safety and vl models first.
+            probe = dict(item)
+            probe["provider"] = provider
+            try:
+                score, _cat = planner.rating_of(probe, "code", (policy.get("tiers") or {}).get("code") or {})
+            except Exception:                                # noqa: BLE001
+                score = None
+                score = score if score is not None else 0
+            # Weighted by capacity: a measured NIM model (40 requests/min, no daily cap) is worth more than
+            # yet another subscription model, of which we have plenty. Without this the queue followed the
+            # external rating, which NIM models do not have — so they sat at the very end and went unmeasured.
+            room = int((policy.get("capacity") or {}).get(provider) or 0)
+            bonus = 12 if room >= 20000 else (6 if room >= 5000 else 0)
+            if provider in lane_policy.paid_accounts(policy):
+                bonus -= 8
+            # A vendor saying "this model takes a `tools` parameter" is not a measurement of this gateway's
+            # fixture through this gateway's proxy, and it is never allowed to be one. It is a decent prior on
+            # which unknowns are worth a probe first, and that is all it is used for.
+            if (rows.get(key) or {}).get("tools_declared") is True:
+                bonus += DECLARED_BONUS
+            candidates.append((float(score or 0) + bonus, provider, mid))
+
+    candidates.sort(reverse=True)
+    picked = candidates[:args.count]
+    print("Skipped as already known: %d (measured, failed within %d days, declared without tools, "
+          "or unaskable)" % (len(declined), RETRY_AFTER_DAYS))
+    if args.why_skipped:
+        for key, why in declined[:args.why_skipped]:
+            print("   %-46s %s" % (key[:46], why))
+    if not picked:
+        print("No unmeasured candidates — the pool is full.")
+        return 0
+
+    print("Unmeasured in total: %d, taking %d" % (len(candidates), len(picked)))
+    for score, provider, mid in picked:
+        declared = (rows.get("%s|%s" % (provider, mid)) or {}).get("tools_declared")
+        print("  %5.1f  %s:%s%s" % (score, provider, mid,
+                                    "   [declared tools]" if declared is True else ""))
+    if args.dry_run:
+        return 0
+
+    passed = []
+    for score, provider, mid in picked:
+        route = "%s:%s" % (provider, mid)
+        key = "%s|%s" % (provider, mid)
+        result = run("model-context-bench --tools-only %s" % route, timeout=900)
+        verdict = ""
+        for line in (result.stdout or "").splitlines():
+            if "tool call" in line:
+                verdict = " ".join(line.split())[:90]
+        print("%-52s %s" % (route, verdict or "no answer"))
+        # What the store learned from this run decides how the attempt is filed - not the printed line.
+        # The old reading was `if "ok" in verdict and "no call" not in verdict`, against a line that since
+        # 2026-09-13 reads `tool call: True  3/3  via proxy:<alias>`: the substring "ok" is not in it for
+        # either outcome, so `passed` was always empty and the 30k stage never ran for anything.
+        #
+        # A verdict on any path - even a negative one - is a measurement, and `model-context-bench` has
+        # already written it under the store lock; the fields below only date the attempt. No verdict on
+        # any path means the gate could not be applied at all, and saying so is the whole point: without
+        # it the next run picks the same route again, and the one after that, forever.
+        fresh = (tool_probe.load_store(BENCH_BIG) or {}).get(key) or {}
+        seen, _when, field = known_verdict(fresh)
+        if seen is True:
+            record_gate(key, "ok", verdict, route)
+            passed.append(route)
+        elif seen is False:
+            record_gate(key, "failed", "%s (%s is false)" % (verdict, field), route)
+        else:
+            record_gate(key, "unaskable", verdict or "no answer", route)
+
+    # The expensive part runs only for those that passed the cheap one: a 30k question about our own text.
+    for route in passed:
+        result = run("model-context-bench --tries 1 %s" % route, timeout=1800)
+        for line in (result.stdout or "").splitlines():
+            if route.split(":", 1)[1][:18] in line and "/" in line:
+                print("size: %s" % " ".join(line.split())[:100])
+    print("\nPassed the call check: %d of %d" % (len(passed), len(picked)))
+    if passed:
+        print("`model-autoroute --check` rebuilds the chains in the morning; by force — model-plan --apply --write")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

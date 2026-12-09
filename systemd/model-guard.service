@@ -1,0 +1,9 @@
+[Unit]
+Description=Prove the agent lanes answer a full-size request, and repair them if they do not
+After=litellm.service
+
+[Service]
+Type=oneshot
+EnvironmentFile=/etc/litellm/.env
+ExecStart=/usr/local/bin/model-guard --rotate
+TimeoutStartSec=1800

@@ -1,0 +1,1219 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""Replay the planner over past history, read-only, so a change to model selection is judged on a week of real data in minutes.
+
+A change to the planner used to be judged live: ship it, wait days, count head changes. This steps a planner TREE (a directory with
+`litellm/`, a checkout or an exported commit) through a window of the gateway's own history every N minutes and, at each step, runs the
+planner's own decision code - `quota-replan`'s tick (`model-plan --adapt` every 5 minutes, and the replan of the lanes whose failing mark
+moved, or of a provider that is due back) and a periodic full replan standing in for the guards' - on inputs rebuilt AS OF that step:
+
+  exact (the gateway's own record)   the policy, the catalogue, probes, the quota state, learned limits and every other store the
+                                     config snapshot repository (`--etc`, a git repository the snapshot timer commits to) tracks,
+                                     as of the newest commit at or before the step; the spend log (`LiteLLM_SpendLogs`) as it stood
+                                     (every reader's `now()` and table are rewritten to the step: rows that had ended by then).
+  regenerated as of the step         `health.json` (the real `model-health`, over the as-of log, on its own cadence), `reliability.json`
+                                     and `tokens.json` (the real `model-reliability`, daily), `usage.json` (calls per alias, 1 h and 24 h)
+  carried, NOT as of the step        `bench.json`, `bench-big.json` and `ratings/` (slow reference data the snapshots do not track: the
+                                     live copy), and the starting config (the snapshot at the window's start)
+  not reconstructable                `providers-state.json` (no provider counts as failing), `answer-seen.json` (starts empty), the
+                                     gateway's runtime holds, live probes and quota reads (a provider due back after a 402 is found by
+                                     its clock only), and every trigger the replay does not run: model-guard, model-repair,
+                                     model-watch, deploys, urgent replans (`--replan-every` stands in for them as one timer).
+The replay's own config is the planner's output carried from step to step (the planner's own state: head tenure, dwell, adapt marks), never
+the real one after the start. The traffic is the real traffic: a head the real planner did not choose has no calls of its own in the log, so
+`head share` is an AGREEMENT with what happened, not a forecast of what the replayed head would have served (see `plan_replay.spend_metrics`).
+
+Nothing is written outside a scratch directory and nothing is called: a Python audit hook (`plan_replay.install_guard`) refuses, for the whole
+process and every child it starts itself, a write outside the scratch directory, a read of the live gateway directories (the as-of copy is
+what the planner reads), a subprocess other than psql/git/diff, and any network connection. What it refused is listed in the result - it is
+also the list of inputs the replay could not use.
+
+One input pass serves every tree of a run. The run first copies its window of the spend log (plus the readers' longest look-back) with only
+the columns the readers read into one small table of its own schema (`plan_replay.scratch_copy_sql`: ~914 MB of log, a few tens of MB of
+copy), and every as-of read is a CTE over that copy; it reads each snapshot file it needs once (one `git cat-file --batch`); the regenerated
+stores are made once per step by the first tree whose generators are the same code (`generator_key`) and handed to the others. The trees'
+planners run in parallel, one process each, under `nice`. Its scratch is on disk (`--scratch`, /var/tmp), never /tmp (tmpfs: RAM), and the
+copy and the scratch go when the run ends, also on a timeout or a kill (a run killed by SIGKILL leaves them to the next run, which removes
+what a dead run left).
+
+    model-plan-replay run --tree DIR [--tree DIR2 ...] [--days 7 | --since T --until T] [--step 5] [--out run.json | --out 'runs/{label}.json']
+    model-plan-replay real  [--days 7]                     the heads the gateway really had (from its config snapshots)
+    model-plan-replay diff A.json B.json [--json]          planner tree A against tree B
+    model-plan-replay report run.json                      the text of a result again
+    model-plan-replay score run.json [--out new.json]      a result's head histories scored again against the log (an older result
+                                                           gains the exposure figures: head quality by exposure, `plan_replay`)
+
+Run it where the snapshot repository and the spend log are readable (the gateway host), as root or the service user.
+"""
+import argparse
+import contextlib
+import hashlib
+import importlib.machinery
+import importlib.util
+import io
+import json
+import os
+import re
+import shlex
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+for _base in (HERE, "/usr/local/lib/free-llm", "/etc/litellm"):
+    if os.path.isfile(os.path.join(_base, "plan_replay.py")):
+        sys.path.insert(0, _base)
+        break
+import plan_replay as pr                                           # noqa: E402
+
+
+
+def real_psql():
+    """The psql binary itself. Debian's /usr/bin/psql is `pg_wrapper`, a Perl script that picks a version and execs it: ~50 ms a call, and a
+    replay makes thousands; its choice for a client with no cluster named is the newest version installed, taken here directly."""
+    found = shutil.which("psql") or "/usr/bin/psql"
+    if os.path.basename(os.path.realpath(found)) == "pg_wrapper":
+        versions = sorted((d for d in os.listdir("/usr/lib/postgresql") if d.isdigit() and os.path.isfile(os.path.join("/usr/lib/postgresql", d, "bin", "psql"))),
+                          key=int) if os.path.isdir("/usr/lib/postgresql") else []
+        if versions:
+            return os.path.join("/usr/lib/postgresql", versions[-1], "bin", "psql")
+    return found
+
+
+REAL_PSQL = os.environ.get("REPLAY_REAL_PSQL") or real_psql()     # the shim of a script that runs by itself is first on its PATH: the real one is named
+GIT = shutil.which("git") or "/usr/bin/git"
+DAY = pr.DAY
+# Files of the snapshot repository the replay stages as of each step: the gateway's own JSON/YAML stores and its policy. Not staged: the
+# config (the replay's own), the registry (the tree's), what the planner itself writes (its own state), and what is not state.
+STAGE_SUFFIX = (".json", ".yaml", ".yml")
+NOT_STAGED = {"config.yaml", "config.running.yaml", "providers-registry.json", "providers-registry.merged.json", "plan-membership.json",
+              "stepped-off.json", "answer-seen.json", "head-hold.json"}
+NOT_STAGED_PARTS = (".bak", ".proposed", ".lock", ".corrupt", ".new", ".prev")
+# What the spend log itself rebuilds, and so what the snapshot repository does not hold (its .gitignore): written by the generators below.
+GENERATED = ("health.json", "usage.json", "reliability.json", "tokens.json")
+STATIC_LIVE = ("bench.json", "bench-big.json")            # carried as they are on the host: not as of the step
+STATIC_LIVE_DIRS = ("ratings",)
+EMPTY_STORES = {"providers-state.json": {"version": 1, "written": 0, "providers": {}}, "answer-seen.json": {"routes": {}}}
+SOURCE_ENV, LOOKBACK_ENV = "REPLAY_SPEND_SOURCE", "REPLAY_LOOKBACK"     # the run's narrow copy, and how far back it reaches, for every child
+WAIT_SECONDS = 1800                   # a tree waits this long for a store the first tree of its generators makes, then gives up
+
+
+# ------------------------------------------------------------------------------------------------------------ small helpers
+def say(text=""):
+    print(text, file=sys.stderr, flush=True)
+
+
+def spend_source():
+    return os.environ.get(SOURCE_ENV) or None
+
+
+def die_with_parent():
+    """preexec_fn: a child of the replay ends with it (Linux PR_SET_PDEATHSIG), so a killed run leaves no planner running."""
+    with contextlib.suppress(Exception):
+        import ctypes
+        ctypes.CDLL("libc.so.6", use_errno=True).prctl(1, signal.SIGKILL)
+
+
+def alive(pid):
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    return True
+
+
+def stagable(name):
+    return ("/" not in name and name.endswith(STAGE_SUFFIX) and name not in NOT_STAGED and name not in GENERATED
+            and name not in STATIC_LIVE and not any(part in name for part in NOT_STAGED_PARTS))
+
+
+def run_git(etc, args, text=True):
+    done = subprocess.run([GIT, "-C", etc] + list(args), capture_output=True, text=text, timeout=600, env=dict(os.environ, GIT_OPTIONAL_LOCKS="0"))
+    if done.returncode != 0:
+        raise RuntimeError("git %s failed: %s" % (" ".join(args[:2]), (done.stderr or "").strip()[:160]))
+    return done.stdout
+
+
+def git_show(etc, sha, path):
+    """The bytes of `path` at commit `sha`, or None when it did not exist there."""
+    done = subprocess.run([GIT, "-C", etc, "show", "%s:%s" % (sha, path)], capture_output=True, timeout=120, env=dict(os.environ, GIT_OPTIONAL_LOCKS="0"))
+    return done.stdout if done.returncode == 0 else None
+
+
+def load_yaml_text(text):
+    import yaml
+    loader = getattr(yaml, "CSafeLoader", yaml.SafeLoader)
+    return yaml.load(text, Loader=loader) or {}
+
+
+def database_env(etc):
+    """PG* environment for the spend log from `<etc>/.env` (DATABASE_URL). Never printed, never put on a command line."""
+    from urllib.parse import unquote, urlparse
+    url = ""
+    with open(os.path.join(etc, ".env"), encoding="utf-8") as handle:
+        for line in handle:
+            if line.startswith("DATABASE_URL="):
+                url = line.split("=", 1)[1].strip().strip('"').strip("'")
+    if not url:
+        raise RuntimeError("no DATABASE_URL in %s/.env: the spend log cannot be read" % etc)
+    parts = urlparse(url)
+    env = {}
+    for name, value in (("PGHOST", parts.hostname), ("PGPORT", parts.port), ("PGUSER", unquote(parts.username or "")),
+                        ("PGPASSWORD", unquote(parts.password or "")), ("PGDATABASE", (parts.path or "/").lstrip("/"))):
+        if value:
+            env[name] = str(value)
+    return env
+
+
+def psql_text(env, sql, raw=False, timeout=600):
+    """The output of one read-only psql statement. Inside a replay the process's own hook makes it as of the replayed instant; `raw` says it is
+    already exact (a window with explicit bounds) and must be left alone."""
+    done = subprocess.run([REAL_PSQL, "-X", "-At", "-c", sql], capture_output=True, text=True, timeout=timeout,
+                          env=dict(os.environ, REPLAY_RAW="1" if raw else "", **env))
+    if done.returncode != 0:
+        raise RuntimeError("psql failed (exit %d)" % done.returncode)               # the message could carry the URL
+    return done.stdout
+
+
+# ------------------------------------------------------------------------------------------------------------ the sandbox
+def sandbox_env(work, tree, etc):
+    """The environment every part of a replay runs in: every path the gateway's code reads or writes points into `work`."""
+    w = os.path.join(work, "etc")
+    return {
+        "LITELLM_CONFIG": os.path.join(w, "config.yaml"), "LITELLM_POLICY": os.path.join(w, "providers.yaml"),
+        "LITELLM_PLAN_LOCK": os.path.join(work, "plan.lock"), "LITELLM_DIR": w, "FREE_LLM_ETC": w, "FREE_LLM_LIB": os.path.join(tree, "lib"),
+        "FREE_LLM_NOTICES": os.path.join(work, "notices.jsonl"), "FREE_LLM_NOTIFY": "",
+        "QUOTA_GATE_DIR": w, "QUOTA_GATE_HOLDS_FILE": os.path.join(work, "holds.json"), "QUOTA_REPLAN_DIR": w,
+        "QUOTA_REPLAN_LOCK": os.path.join(work, "quota-replan.lock"), "PROVIDER_REGISTRY": os.path.join(w, "providers-registry.json"),
+        "PROVIDER_REGISTRY_LOCAL": os.path.join(w, "providers-registry.local.json"),
+        "LATENCY_PLAN_ENV": os.path.join(etc, ".env"), "MODELS_DEV_CACHE": os.path.join(w, "cache", "models.dev.json"),
+        "MEASURED_RATING_LOCK": os.path.join(work, "measured-rating.lock"), "TMPDIR": os.path.join(work, "tmp"), "HOME": os.path.join(work, "home"),
+        "RELIABILITY_FILE": os.path.join(w, "reliability.json"), "TOKENS_FILE": os.path.join(w, "tokens.json"),
+        "PYTHONDONTWRITEBYTECODE": "1", "FREE_LLM_RELOAD_URGENT": "", "RIG_RELOAD_URGENT": "",   # compat: the old name, blanked too
+    }
+
+
+def prepare_dirs(work):
+    for sub in ("etc", "etc/cache", "tmp", "home", "bin", "logs"):
+        os.makedirs(os.path.join(work, sub), exist_ok=True)
+
+
+def redirect_constants(module, work, tree, etc):
+    """A module that names a gateway path as a constant is pointed into the scratch directory (the live `.env` stays the live one: the log's address)."""
+    w = os.path.join(work, "etc")
+    for attr, value in list(vars(module).items()):
+        if not isinstance(value, str) or attr.startswith("__"):
+            continue
+        if value == "/etc/litellm/.env":
+            setattr(module, attr, os.path.join(etc, ".env"))
+        elif value == "/etc/litellm" or value.startswith("/etc/litellm/"):
+            setattr(module, attr, w + value[len("/etc/litellm"):])
+        elif value == "/usr/local/lib/free-llm" or value.startswith("/usr/local/lib/free-llm/"):
+            setattr(module, attr, os.path.join(tree, "lib") + value[len("/usr/local/lib/free-llm"):])
+        elif value.startswith("/usr/local/bin/") or value.startswith("/run/") or value.startswith("/var/lib/free-llm"):
+            setattr(module, attr, os.path.join(work, "gone", value.lstrip("/").replace("/", "_")))
+
+
+def su_psql_words(args):
+    """The words of the psql command inside `su [-] postgres -c "..."` (the gateway's readers reach the log that way), or None."""
+    if len(args) < 3 or os.path.basename(args[0]) != "su" or args[-2] != "-c":
+        return None
+    try:
+        words = shlex.split(args[-1])
+    except ValueError:
+        return None
+    while words and re.fullmatch(r"\w+=.*", words[0]):          # a leading PGOPTIONS=... assignment
+        words = words[1:]
+    return words if words and os.path.basename(words[0]) == "psql" and "-c" in words else None
+
+
+def without_database(words):
+    """psql's arguments without `-d NAME`: the replay's own PGDATABASE names the database."""
+    out, skip = [], False
+    for word in words:
+        if skip:
+            skip = False
+        elif word == "-d":
+            skip = True
+        else:
+            out.append(word)
+    return out
+
+
+def install_runtime(work, tree, etc, clock, refused, dbenv=None, allow_exe=(), allow_scripts=(), extra_roots=(), source=None, lookback=None):
+    """Everything that makes the planner's own code safe and as-of in THIS process; call before the first import from the tree.
+    `source` is the run's narrow copy of the log the as-of reads go to, `lookback` how far back before the window it reaches (seconds)."""
+    dbenv = dbenv or {}
+    os.environ.update(sandbox_env(work, tree, etc))
+    sys.dont_write_bytecode = True
+    # The gateway's live directories do not exist for a replay: the modules look for their helpers "beside me, else in /usr/local/lib/free-llm,
+    # else in /etc/litellm" and the tree must be the answer every time (the entry also puts those two directories first on the path when they exist).
+    keep = {os.path.join(etc, ".env")}
+    for name in ("isfile", "isdir", "exists"):
+        real = getattr(os.path, name)
+
+        def hidden(path, _real=real):
+            try:
+                if pr.read_denied(path, allow_exact=keep):
+                    return False
+            except TypeError:
+                pass
+            return _real(path)
+
+        setattr(os.path, name, hidden)
+    sys.path[0:0] = [os.path.join(tree, "lib"), os.path.join(tree, "litellm")]
+    clock.install()
+    # yaml: the gateway's config is ~64 KB and the planner loads it many times; the same safe loader, in C
+    import yaml
+    if hasattr(yaml, "CSafeLoader"):
+        yaml.safe_load = lambda stream: yaml.load(stream, Loader=yaml.CSafeLoader)
+        _dump = yaml.dump
+        yaml.safe_dump = lambda data, stream=None, **kw: _dump(data, stream, Dumper=yaml.CSafeDumper, **kw)
+    # every psql any code starts reads the log as of the replayed instant: one choke point, the process start
+    real_init = subprocess.Popen.__init__
+
+    def rewrite(args, env):
+        """(argv, env) of a psql command as of the replayed instant; None when `args` is no psql command or is marked exact."""
+        if not isinstance(args, (list, tuple)) or not args or (env or {}).get("REPLAY_RAW") == "1":
+            return None
+        args = [str(a) for a in args]
+        words = su_psql_words(args)
+        if words is not None:                           # `su postgres -c "psql -d db ... -c SQL"`: the same statement, through the log's own address
+            words, env = without_database(words[1:]), dict(env or os.environ, **dbenv)
+        elif os.path.basename(args[0]) == "psql":
+            words = args[1:]
+        else:
+            return None
+        if lookback:
+            for sql in pr.psql_sql_texts(words):
+                back = pr.longest_interval(sql) if pr.SPEND_TABLE in sql else 0
+                note = "read a %d h look-back: the copy of the log holds %d h before the window" % (back // 3600, lookback // 3600)
+                if back > lookback and note not in refused:
+                    refused.append(note)
+        return [REAL_PSQL] + pr.asof_psql_args(words, clock.epoch, source), env
+
+    def init(self, args, *rest, **kwargs):
+        done = rewrite(args, kwargs.get("env"))
+        if done is not None:
+            args = done[0]
+            if done[1] is not None:
+                kwargs["env"] = done[1]
+        real_init(self, args, *rest, **kwargs)
+
+    subprocess.Popen.__init__ = init
+    # a module the tree loads names `/etc/litellm/...` as a constant: it is pointed into the scratch directory as it is loaded
+    real_exec = importlib.machinery.SourceFileLoader.exec_module
+
+    def exec_module(self, module):
+        real_exec(self, module)
+        path = os.path.abspath(getattr(module, "__file__", "") or "")
+        if path.startswith(os.path.abspath(tree) + os.sep):
+            redirect_constants(module, work, tree, etc)
+
+    importlib.machinery.SourceFileLoader.exec_module = exec_module
+    roots = [work] + list(extra_roots)
+    pr.install_guard(roots, allow_exe=allow_exe, allow_scripts=allow_scripts, allow_read=[os.path.join(etc, ".env")], refused=refused)
+
+
+def load_planner(tree):
+    """The tree's `model-plan` as a module (the entry the tests load), with a fresh `modelplan` package."""
+    for name in [n for n in sys.modules if n == "modelplan" or n.startswith("modelplan.")]:
+        del sys.modules[name]
+    path = os.path.join(tree, "litellm", "model-plan")
+    loader = importlib.machinery.SourceFileLoader("model_plan_replay_entry", path)
+    module = importlib.util.module_from_spec(importlib.util.spec_from_loader(loader.name, loader))
+    sys.modules[loader.name] = module
+    loader.exec_module(module)
+    return module
+
+
+def load_script(tree, name):
+    path = os.path.join(tree, "litellm", name)
+    loader = importlib.machinery.SourceFileLoader(re.sub(r"\W", "_", name) + "_replay", path)
+    module = importlib.util.module_from_spec(importlib.util.spec_from_loader(loader.name, loader))
+    sys.modules[loader.name] = module
+    loader.exec_module(module)
+    return module
+
+
+# ------------------------------------------------------------------------------------------------------------ the worker
+def cmd_worker(a):
+    """One fresh planner run in its own process (the planner keeps run state in module globals): `model-plan` with the arguments after `--`."""
+    clock = pr.Clock(a.now)
+    refused = []
+    install_runtime(a.work, a.tree, a.etc, clock, refused, dbenv=database_env(a.etc), source=spend_source(),
+                    lookback=float(os.environ.get(LOOKBACK_ENV) or 0) or None)
+    import gateway_store
+    gateway_store.reload_gateway = lambda *args, **kw: subprocess.CompletedProcess([], 0, "", "")     # the live proxy is never asked to restart
+    module = load_planner(a.tree)
+    sys.argv = ["model-plan"] + list(a.plan_args)
+    try:
+        code = module.main()
+    except SystemExit as stop:
+        code = stop.code if isinstance(stop.code, int) else (0 if stop.code in (None, "") else 1)
+    for note in refused:
+        print("REFUSED %s" % note)
+    return int(code or 0)
+
+
+def cmd_psql_shim(a):
+    """`psql` for a script that runs by itself (model-reliability): its SQL as of REPLAY_NOW, then the real psql."""
+    now = float(os.environ["REPLAY_NOW"])
+    os.execv(REAL_PSQL, [REAL_PSQL] + pr.asof_psql_args(a.args, now, spend_source()))
+
+
+# ------------------------------------------------------------------------------------------------------------ the run
+class Replay:
+    def __init__(self, a):
+        self.a = a
+        self.tree = os.path.abspath(a.tree)
+        self.etc = os.path.abspath(a.etc)
+        self.step = a.step * 60.0
+        until = pr.parse_time(a.until) if a.until else time.time()
+        self.until = (until // self.step) * self.step
+        self.since = pr.parse_time(a.since) if a.since else self.until - a.days * DAY
+        self.since = (self.since // self.step) * self.step
+        self.warm = max(0.0, a.warmup) * 3600.0
+        self.notes = []
+        self.counts = {"steps": 0, "adapt_ticks": 0, "plan_runs": 0, "plan_failed": 0, "health_runs": 0, "reliability_runs": 0, "restaged_files": 0}
+        self.refused = []
+        self.samples = []
+        self.phases, self.phase_n = {}, {}
+        self._cfg_key, self._cfg_heads, self._obs, self.lp = None, {}, None, None
+
+    # ---- as-of staging from the snapshot repository (read once for the whole run by `Inputs`)
+    def read_history(self):
+        text = run_git(self.etc, ["log", "--no-renames", "--format=%x01%H %ct", "--name-only", "--no-merges"])
+        self.commits = pr.parse_commit_log(text)
+        if not self.commits:
+            raise RuntimeError("no snapshot history in %s" % self.etc)
+
+    def blob(self, sha, path):
+        """The bytes of `path` at snapshot `sha` from the run's one read of the repository, None when it did not exist there."""
+        if (sha, path) in self.absent:
+            return None
+        try:
+            with open(os.path.join(self.blobs, sha, path), "rb") as handle:
+                return handle.read()
+        except FileNotFoundError:
+            raise RuntimeError("the run did not read %s at %s from the snapshot repository" % (path, sha[:10])) from None
+
+    def stage_initial(self, when):
+        found = pr.commit_at(self.commits, when)
+        if found is None:
+            raise RuntimeError("the snapshot history starts after %s" % pr.iso(when))
+        for name in self.start_names:
+            blob = self.blob(found[1], name)
+            if blob is not None:
+                self.put(name, blob)
+        self.staged_at = found[0]
+        self.snapshot_at_start = found[0]
+        return found
+
+    def timed(self, phase, fn, *args):
+        began = time.perf_counter()
+        try:
+            return fn(*args)
+        finally:
+            took = time.perf_counter() - began
+            self.phases[phase] = self.phases.get(phase, 0.0) + took
+            self.phase_n[phase] = self.phase_n.get(phase, 0) + 1
+            if self.a.verbose:
+                say("    %-11s %.1fs" % (phase, took))
+
+    def put(self, name, blob):
+        path = os.path.join(self.work, "etc", name)
+        with open(path, "wb") as handle:
+            handle.write(blob)
+        self.counts["restaged_files"] += 1
+
+    def stage_until(self, when):
+        """Bring the staged stores to the snapshot in force at `when`: only the files commits since the last staging touched."""
+        changed = pr.changed_between(self.commits, self.staged_at, when)
+        for name, sha in changed.items():
+            if not stagable(name):
+                continue
+            blob = self.blob(sha, name)
+            path = os.path.join(self.work, "etc", name)
+            if blob is None:
+                with contextlib.suppress(OSError):
+                    os.remove(path)
+            else:
+                self.put(name, blob)
+        self.staged_at = when
+
+    def stage_static(self):
+        w = os.path.join(self.work, "etc")
+        shutil.copyfile(os.path.join(self.tree, "litellm", "providers-registry.json"), os.path.join(w, "providers-registry.json"))
+        for name in STATIC_LIVE:
+            source = os.path.join(self.etc, name)
+            if os.path.isfile(source):
+                shutil.copyfile(source, os.path.join(w, name))
+        for name in STATIC_LIVE_DIRS:
+            source = os.path.join(self.etc, name)
+            if os.path.isdir(source):
+                shutil.copytree(source, os.path.join(w, name), dirs_exist_ok=True)
+        for name, body in EMPTY_STORES.items():
+            with open(os.path.join(w, name), "w", encoding="utf-8") as handle:
+                json.dump(body, handle)
+        rating = os.path.join(w, "ratings", "aliases.json")
+        self.notes.append("bench.json, bench-big.json and ratings/ are the live copies (slow reference data the snapshots do not hold), not as of each step")
+
+    def stage_config(self, when):
+        found = pr.commit_at(self.commits, when)
+        blob = self.blob(found[1], "config.yaml")
+        if blob is None:
+            raise RuntimeError("no config.yaml in the snapshot at %s" % pr.iso(when))
+        self.put("config.yaml", blob)
+
+    # ---- generators of the spend-log-derived stores, as of an instant
+    def gen_usage(self, now):
+        sql = ("select coalesce(json_agg(json_build_array(alias, served, calls, failed)), '[]'::json) from ("
+               "select coalesce(nullif(model_group,''), model) alias, model served, count(*) calls, "
+               "count(*) filter (where status <> 'success') failed from \"LiteLLM_SpendLogs\" "
+               "where \"startTime\" > (now() at time zone 'UTC') - interval '%d hours' group by 1, 2) t")
+        doc = {"version": 2, "written": int(now), "reconstructed": "calls and failures per alias and served route only"}
+        for window, hours in (("hour", 1), ("day", 24)):
+            rows = json.loads(psql_text(self.dbenv, sql % hours).strip() or "[]")
+            doc[window] = {"rows": [{"alias": r[0], "served": r[1], "calls": r[2], "failed": r[3]} for r in rows]}
+        with open(os.path.join(self.work, "etc", "usage.json"), "w", encoding="utf-8") as handle:
+            json.dump(doc, handle)
+
+    def shared(self, kind, now, names, make):
+        """The stores `names` as of `now`, made once for every tree whose generators of `kind` are the same code: the first such tree makes
+        them (`make(now)`) and publishes a copy; the others take that copy (waiting for it, with a deadline) instead of making their own."""
+        job = self.a.job
+        key, mates = job["keys"][kind], job["mates"][kind]
+        final = os.path.join(job["shared"], "gen", key, "%s-%d" % (kind, int(now)))
+        if job.get("generator") and not job["owner"][kind]:
+            return                                                 # another generator makes this kind
+        if job["owner"][kind]:
+            make(now)
+            if mates:
+                staging = final + ".part"
+                os.makedirs(staging, exist_ok=True)
+                for name in names:
+                    path = os.path.join(self.work, "etc", name)
+                    if os.path.isfile(path):
+                        shutil.copyfile(path, os.path.join(staging, name))
+                os.rename(staging, final)
+            return
+        failed = os.path.join(job["shared"], "gen", "FAILED-" + key)
+        deadline = time.monotonic() + WAIT_SECONDS
+        while not os.path.isdir(final):
+            if os.path.exists(failed) or time.monotonic() > deadline:
+                raise RuntimeError("the tree that makes %s for this one stopped before %s" % (kind, pr.iso(now)))
+            time.sleep(0.05)
+        for name in names:
+            path = os.path.join(final, name)
+            if os.path.isfile(path):
+                shutil.copyfile(path, os.path.join(self.work, "etc", name))
+        self.counts["shared_" + kind] = self.counts.get("shared_" + kind, 0) + 1
+        with open(os.path.join(final, ".took-%d" % job["index"]), "w", encoding="utf-8"):
+            pass
+        if len([n for n in os.listdir(final) if n.startswith(".took-")]) >= max(mates, 1):     # `mates` of a taker: how many trees take this store
+            with contextlib.suppress(OSError):                     # every tree took it (by full paths: the guard judges a path, not a directory handle)
+                for name in os.listdir(final):
+                    os.remove(os.path.join(final, name))
+                os.rmdir(final)
+
+    def gen_health(self, now):
+        module = self.health_module()
+        buf = io.StringIO()
+        saved = sys.argv
+        sys.argv = ["model-health"]
+        try:
+            with contextlib.redirect_stdout(buf):
+                module.main()
+        finally:
+            sys.argv = saved
+        self.counts["health_runs"] += 1
+
+    def health_module(self):
+        if getattr(self, "_health", None) is None:
+            module = load_script(self.tree, "model-health")
+            module.plan_still_has_heads = lambda: (True, "the planner is not asked in a replay")      # the lanes have heads in the replay's own config
+            self._health = module
+        return self._health
+
+    def gen_reliability(self, now):
+        target = [os.path.join(self.work, "etc", "reliability.json"), os.path.join(self.work, "etc", "tokens.json")]
+        shim = os.path.join(self.work, "bin", "psql")
+        with open(shim, "w", encoding="utf-8") as handle:
+            handle.write('#!/bin/sh\nexec "%s" "%s" _psql -- "$@"\n' % (sys.executable, os.path.abspath(__file__)))
+        os.chmod(shim, 0o755)
+        env = dict(os.environ, PATH=os.path.join(self.work, "bin") + os.pathsep + os.environ.get("PATH", ""), REPLAY_NOW=str(now), REPLAY_REAL_PSQL=REAL_PSQL)
+        script = os.path.join(self.tree, "litellm", "model-reliability")
+        done = subprocess.run(["bash", script], capture_output=True, text=True, timeout=900, env=env, cwd=self.work, preexec_fn=die_with_parent)
+        self.counts["reliability_runs"] += 1
+        if done.returncode != 0 or not os.path.isfile(target[0]):
+            self.notes.append("model-reliability did not write reliability.json at %s (exit %s): the planner read the previous one" % (pr.iso(now), done.returncode))
+
+    # ---- the planner
+    def plan(self, lanes):
+        """A fresh process per full planner run; its exit code (the planner's: 0 written, 1 refused or failed)."""
+        args = ["--apply", "--write", "--no-verify"] + (["--lanes", ",".join(sorted(lanes))] if lanes else [])
+        log = os.path.join(self.work, "logs", "plan-%d.log" % int(self.clock.epoch))
+        command = [sys.executable, os.path.abspath(__file__), "_worker", "--tree", self.tree, "--work", self.work, "--etc", self.etc,
+                   "--now", repr(self.clock.epoch), "--"] + args
+        env = {k: v for k, v in os.environ.items() if k not in ("REPLAY_NOW",)}
+        code = 1
+        with open(log, "w", encoding="utf-8") as out:
+            try:
+                code = subprocess.run(command, stdout=out, stderr=subprocess.STDOUT, timeout=900, env=env, cwd=self.work,
+                                      preexec_fn=die_with_parent).returncode
+            except subprocess.TimeoutExpired:
+                out.write("\nthe planner run did not finish in 900 s and was stopped\n")
+        self.counts["plan_runs"] += 1
+        if code != 0:
+            self.counts["plan_failed"] += 1
+        with open(log, encoding="utf-8", errors="replace") as handle:
+            for line in handle:
+                if line.startswith("REFUSED "):
+                    note = line[8:].strip()
+                    if note not in self.refused:
+                        self.refused.append(note)
+        return code
+
+    def heads_now(self):
+        path = os.path.join(self.work, "etc", "config.yaml")
+        info = os.stat(path)
+        key = (info.st_mtime_ns, info.st_size)
+        if key != self._cfg_key:
+            with open(path, "rb") as handle:
+                cfg = load_yaml_text(handle.read())
+            self._cfg_heads = pr.heads_of(cfg, self.gs.lane_chain, self.gs.chain_links)
+            self._obs = pr.observe_config(cfg, self.gs.lane_chain, self.gs.chain_links, self.lp.failing(cfg)) if self.lp is not None else None
+            self._cfg_key = key
+        return self._cfg_heads
+
+    # ---- the whole run
+    def run(self):
+        a, job = self.a, self.a.job
+        self.dbenv = database_env(self.etc)
+        self.work = job["work"]
+        os.makedirs(self.work, exist_ok=True)
+        prepare_dirs(self.work)
+        self.commits = [tuple(row) for row in job["commits"]]
+        self.start_names, self.blobs = job["start_names"], job["blobs"]
+        self.absent = {tuple(row) for row in job["absent"]}
+        ts0 = self.since - self.warm
+        self.stage_initial(ts0)
+        self.stage_static()
+        self.clock = pr.Clock(ts0)
+        started = time.perf_counter()
+        install_runtime(self.work, self.tree, self.etc, self.clock, self.refused, dbenv=self.dbenv, allow_exe=(sys.executable,),
+                        allow_scripts=(os.path.join(self.tree, "litellm", "model-reliability"),),
+                        extra_roots=[os.path.join(job["shared"], "gen"), os.path.join(job["shared"], "results")],
+                        source=spend_source(), lookback=job["lookback"])
+        if job.get("generator"):
+            return self.generate(ts0, started)
+        import gateway_store
+        self.gs = gateway_store
+        gateway_store.reload_gateway = lambda *args, **kw: subprocess.CompletedProcess([], 0, "", "")
+        planner = load_planner(self.tree)
+        from modelplan import state as mstate
+        import latency_plan as lp
+        self.lp = lp
+        self.observer = pr.Observer(self.step)
+        self.hold_aware = os.path.isfile(os.path.join(self.tree, "litellm", "quota_gate.py")) and "def failing_filter" in open(os.path.join(self.tree, "litellm", "quota_gate.py"), encoding="utf-8").read()
+        qr = load_script(self.tree, "quota-replan")
+
+        def adapt():
+            mstate.reset()
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                code = planner.adapt_main(now=self.clock.epoch)
+            # the exit code and the lanes line a tree's `--adapt` uses to ask quota-replan for a plan; a tree whose adapt asks for none (the gateway holds a
+            # failing link at call time instead) has neither, and nothing is asked for
+            replan, said = getattr(lp, "ADAPT_REPLAN", None), getattr(lp, "ADAPT_LANES_LINE", None)
+            if replan is None or said is None:
+                return None
+            lanes = []
+            for line in buf.getvalue().splitlines():
+                if line.strip().startswith(said):
+                    lanes = [x for x in line.strip()[len(said):].split(",") if x.strip()]
+            return lanes if code == replan else None
+
+        grid = pr.grid(ts0, self.until, self.step)
+        last_health = last_rel = last_replan = None
+        health_gap, rel_gap, replan_gap = a.health_every * 60.0, a.reliability_every * 60.0, a.replan_every * 60.0
+        stage_config_done = False
+        total = len(grid)
+        for n, now in enumerate(grid):
+            if a.max_steps and self.counts["steps"] >= a.max_steps:
+                break
+            self.clock.set(now)
+            os.environ["REPLAY_NOW"] = repr(now)
+            self.stage_until(now)
+            if last_rel is None or now - last_rel >= rel_gap - 1e-6:
+                self.timed("reliability", self.shared, "reliability", now, ("reliability.json", "tokens.json"), self.gen_reliability)
+                last_rel = now
+            if last_health is None or now - last_health >= health_gap - 1e-6:
+                self.timed("health", self.shared, "health", now, ("health.json",), self.gen_health)
+                self.timed("usage", self.shared, "usage", now, ("usage.json",), self.gen_usage)
+                last_health = now
+            if now < self.since:
+                continue
+            if not stage_config_done:
+                self.stage_config(now)
+                stage_config_done = True
+                last_replan = now
+            self.counts["adapt_ticks"] += 1
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                self.timed("tick", lambda: qr.tick(now=now, probe=lambda basket: "other", plan=lambda lanes=(): self.timed("plan", self.plan, lanes), adapt=lambda: self.timed("adapt", adapt)))
+            if replan_gap and now - last_replan >= replan_gap - 1e-6:
+                self.timed("plan", self.plan, [])
+                last_replan = now
+            self.counts["steps"] += 1
+            self.samples.append((now, dict(self.heads_now())))
+            if self._obs is not None:
+                self.observer.add(now, self._obs)
+            if self.counts["steps"] % 200 == 0:
+                say("  %s: %d/%d steps (%s)  plans %d  %.0fs" % (a.label, n + 1, total, pr.iso(now), self.counts["plan_runs"], time.perf_counter() - started))
+        return self.finish(started)
+
+    def generate(self, ts0, started):
+        """A generator of the run: the spend-log stores of one generator key (`generator_key`), as of every step the trees reach, made ahead of them
+        on the trees' own timers and handed over (`shared`). No planner runs here: health, reliability and usage do not read what a planner wrote."""
+        a = self.a
+        end = min(self.until, self.since + a.max_steps * self.step) if a.max_steps else self.until
+        last_health = last_rel = None
+        health_gap, rel_gap = a.health_every * 60.0, a.reliability_every * 60.0
+        for now in pr.grid(ts0, end, self.step):
+            self.clock.set(now)
+            os.environ["REPLAY_NOW"] = repr(now)
+            self.stage_until(now)                                  # the same as-of stores a tree's generators would see
+            if last_rel is None or now - last_rel >= rel_gap - 1e-6:
+                self.timed("reliability", self.shared, "reliability", now, ("reliability.json", "tokens.json"), self.gen_reliability)
+                last_rel = now
+            if last_health is None or now - last_health >= health_gap - 1e-6:
+                self.timed("health", self.shared, "health", now, ("health.json",), self.gen_health)
+                self.timed("usage", self.shared, "usage", now, ("usage.json",), self.gen_usage)
+                last_health = now
+        return {"generator": a.label, "counts": self.counts, "notes": self.notes, "refused": self.refused,
+                "seconds": round(time.perf_counter() - started, 1), "seconds_by_phase": {k: round(v, 1) for k, v in self.phases.items()}}
+
+    def finish(self, started):
+        end = self.samples[-1][0] + self.step if self.samples else self.until
+        spend = fetch_rows(self.dbenv, self.since, end, spend_source())
+        lines = pr.timeline(self.samples)
+        lanes = pr.lane_report(lines, spend, self.since, end)
+        doc = result_doc(self, lanes, "replay", self.since, end)
+        real = real_report(self.blob, self.commits, self.since, end, spend, self.gs)
+        doc["agreement_with_real_heads"] = pr.agreement(lines, real.pop("_lines"), self.since, end, self.step)
+        doc["real"] = real
+        doc["observations"] = self.observer.report()
+        doc["hold_aware"] = self.hold_aware
+        # who answers first: where the gateway holds a failing link at call time, the first link not held; where it does not, the head itself
+        effective = pr.lane_report(pr.timeline(self.observer.effective if self.hold_aware else self.samples), spend, self.since, end)
+        doc["effective_heads"] = {"hold_aware": self.hold_aware, "lanes": effective, "totals": pr.totals(effective)}
+        doc["steps"] = dict(self.counts, seconds=round(time.perf_counter() - started, 1), seconds_by_phase={k: round(v, 1) for k, v in self.phases.items()}, runs_by_phase=self.phase_n)
+        doc["guard"] = {"refused": list(self.refused)}
+        doc["tree"] = {"path": self.tree}
+        for note in self.notes:
+            doc["notes"].append(note)
+        if self.refused:
+            doc["notes"].append("the guard refused %d access(es) to live files, calls or writes outside the scratch directory - inputs the replay did not use: %s"
+                                % (len(self.refused), "; ".join(self.refused[:12])))
+        return doc
+
+
+APPROXIMATIONS = [
+    "head share is the share of a lane's successful requests that the replayed head ended - an agreement with what happened, not a forecast",
+    "failed-link hours count the real failed links of the real requests whose failed route is the replayed head at that time",
+    "traffic and rooms are the real ones: a head the real planner did not choose has no calls of its own in the log",
+    "the policy (pins, denies, pauses) is the real one as of each step, including what the real guards wrote in answer to the real planner",
+    "triggers not replayed: model-guard, model-repair, model-watch, deploys, urgent replans; --replan-every is one timer standing in for them",
+    "not reconstructed: providers-state.json (no provider counts as failing), live probes (the stored verdicts are read), the gateway's runtime holds",
+]
+
+
+def result_doc(run, lanes, kind, start, end):
+    return {"version": 1, "kind": kind, "label": getattr(run.a, "label", None) or kind, "window": {
+                "since": pr.iso(start), "until": pr.iso(end), "days": round((end - start) / DAY, 2), "step_minutes": getattr(run.a, "step", None)},
+            "totals": pr.totals(lanes), "lanes": lanes, "notes": [], "approximations": list(APPROXIMATIONS),
+            "settings": {k: getattr(run.a, k, None) for k in ("step", "health_every", "reliability_every", "replan_every", "warmup")}}
+
+
+def fetch_rows(env, start, end, source=None):
+    """[[t, lane, model, status, seconds, links]] of the requests that started in the window (the log as it is now: every row of the past is
+    settled), from `source` (the run's narrow copy) or the log itself."""
+    import latency_plan                                  # the spend-log rows' key names, old and new: `stored_array_sql`
+    sql = ("select coalesce(json_agg(json_build_array(extract(epoch from \"startTime\")::float8, regexp_replace(coalesce(model_group,''), '-fb[0-9]+$', ''), "
+           "model, status, extract(epoch from (\"endTime\" - \"startTime\"))::float8, "
+           "(select coalesce(json_agg(json_build_array(l->>'group', l->>'model', coalesce((l->>'seconds')::float8, 0), l->>'error')), '[]'::json) "
+           "from jsonb_array_elements(%s) l))), '[]'::json) "
+           "from %s where \"startTime\" >= TIMESTAMP '%s' and \"startTime\" < TIMESTAMP '%s' "
+           "and position('/' in coalesce(model,'')) > 0 and coalesce(model_group,'') <> ''"
+           % (latency_plan.stored_array_sql("failed_links"), source or pr.SPEND_TABLE, pr.sql_stamp(start), pr.sql_stamp(end)))
+    return json.loads(psql_text(env, sql, raw=True).strip() or "[]")
+
+
+def real_shots(commits, start, end):
+    """[(when, hash)] of the config snapshots that show the gateway's real heads over the window: the one in force at its start, every change."""
+    first = pr.commit_at(commits, start)
+    touching = [row for row in commits if "config.yaml" in row[2] and start < row[0] <= end]
+    return ([(start, first[1])] if first else []) + [(row[0], row[1]) for row in touching]
+
+
+def real_report(blob, commits, start, end, spend, gs):
+    """The heads the gateway really had in the window: the config in each snapshot that changed it (the first review's 224 changes).
+    `blob(hash, path)` reads the snapshot repository."""
+    touching = [row for row in commits if "config.yaml" in row[2] and start < row[0] <= end]
+    samples = []
+    for when, sha in real_shots(commits, start, end):
+        text = blob(sha, "config.yaml")
+        if text is None:
+            continue
+        samples.append((when, pr.heads_of(load_yaml_text(text), gs.lane_chain, gs.chain_links)))
+    lines = pr.timeline(samples)
+    lanes = pr.lane_report(lines, spend, start, end)
+    return {"totals": pr.totals(lanes), "lanes": lanes, "snapshots_changing_config": len(touching), "_lines": lines}
+
+
+# ------------------------------------------------------------------------------------------------------------ one run, every tree
+def generator_key(tree):
+    """One id for the code that regenerates a tree's spend-log stores (model-health, model-reliability, the tree's modules they import, the
+    registry model-health reads): trees with the same key are handed the same stores, made once. Usage is the replay's own SQL: one for all."""
+    lit, lib = os.path.join(tree, "litellm"), os.path.join(tree, "lib")
+    scripts = [os.path.join(lit, "model-health"), os.path.join(lit, "model-reliability")]
+    files = set(scripts + [os.path.join(lit, "providers-registry.json")])
+    for script in scripts:
+        files.update(pr.local_imports(script, [lit, lib]))
+    digest = hashlib.sha1()
+    for path in sorted(files):
+        digest.update(os.path.relpath(path, tree).encode() + b"\0")
+        with contextlib.suppress(OSError):
+            with open(path, "rb") as handle:
+                digest.update(handle.read())
+    return digest.hexdigest()[:12]
+
+
+def generator_plan(keys):
+    """[(index of the first tree with the key, {kind: makes it}, {kind: trees that take it})] for [{kind: key}] of the trees in run order: one
+    generator per distinct generator key, the first of them also making the usage every tree takes."""
+    out = []
+    for i, row in enumerate(keys):
+        if any(keys[j]["health"] == row["health"] for j in range(i)):
+            continue
+        first = not out
+        same = sum(1 for other in keys if other["health"] == row["health"])
+        out.append((i, {"health": True, "reliability": True, "usage": first}, {"health": same, "reliability": same, "usage": len(keys) if first else 0}))
+    return out
+
+
+def default_jobs(processes):
+    """How many processes of a run go at once: the cores this one may use, at least one (every one of them runs under `nice`)."""
+    try:
+        cores = len(os.sched_getaffinity(0))
+    except AttributeError:
+        cores = os.cpu_count() or 1
+    return max(1, min(processes, cores))
+
+
+class Run:
+    """The parent of a run: the narrow copy of the log, the one read of the snapshots, a child per tree, and the clean-up."""
+
+    def __init__(self, a):
+        self.a = a
+        self.etc = os.path.abspath(a.etc)
+        self.step = a.step * 60.0
+        until = pr.parse_time(a.until) if a.until else time.time()
+        self.until = (until // self.step) * self.step
+        self.since = pr.parse_time(a.since) if a.since else self.until - a.days * DAY
+        self.since = (self.since // self.step) * self.step
+        self.warm = max(0.0, a.warmup) * 3600.0
+        self.trees = [os.path.abspath(tree) for tree in a.tree]
+        for tree in self.trees:
+            if not os.path.isfile(os.path.join(tree, "litellm", "model-plan")):
+                raise RuntimeError("%s is not a planner tree: no litellm/model-plan" % tree)
+        names = [a.label] if a.label and len(self.trees) == 1 else [os.path.basename(tree.rstrip("/")) for tree in self.trees]
+        self.labels = [name if names.count(name) == 1 else "%s-%d" % (name, i + 1) for i, name in enumerate(names)]
+        if a.out and len(self.trees) > 1 and "{label}" not in a.out:
+            raise RuntimeError("--out of a run over several trees names each result with {label}")
+        self.pid, self.root, self.copied, self.children = os.getpid(), None, False, {}
+        self.timing = {}
+
+    def timed(self, name, fn, *args):
+        began = time.perf_counter()
+        try:
+            return fn(*args)
+        finally:
+            self.timing[name] = round(time.perf_counter() - began, 1)
+
+    def scratch_dir(self):
+        scratch = os.path.abspath(self.a.scratch)
+        os.makedirs(scratch, exist_ok=True)
+        for name in pr.stale_scratch(os.listdir(scratch), alive):          # what a run killed by SIGKILL left
+            shutil.rmtree(os.path.join(scratch, name), ignore_errors=True)
+        self.root = tempfile.mkdtemp(prefix="model-plan-replay-%d-" % self.pid, dir=scratch)
+        for sub in ("blobs", "gen", "results", "trees"):
+            os.makedirs(os.path.join(self.root, sub))
+
+    def copy_log(self):
+        names = psql_text(self.dbenv, "select coalesce(string_agg(nspname, ' '), '') from pg_namespace where nspname like 'model\\_plan\\_replay\\_%'", raw=True).split()
+        stale = pr.stale_scratch(names, alive)
+        if stale:
+            psql_text(self.dbenv, pr.scratch_drop_sql(stale), raw=True)
+        self.copied = True                                               # from here on the clean-up drops the schema, made or half made
+        start = self.since - self.warm - pr.LOOKBACK_SECONDS
+        psql_text(self.dbenv, pr.scratch_copy_sql(self.pid, start, self.until), raw=True, timeout=1800)
+        table = pr.scratch_table(self.pid)
+        rows, size = psql_text(self.dbenv, "select count(*), pg_total_relation_size('%s') from %s" % (table, table), raw=True).strip().split("|")
+        self.copy = {"rows": int(rows), "mb": round(int(size) / 1e6, 1), "from": pr.iso(start), "until": pr.iso(self.until)}
+
+    def read_snapshots(self):
+        text = run_git(self.etc, ["log", "--no-renames", "--format=%x01%H %ct", "--name-only", "--no-merges"])
+        self.commits = pr.parse_commit_log(text)
+        ts0 = self.since - self.warm
+        first = pr.commit_at(self.commits, ts0)
+        if first is None:
+            raise RuntimeError("the snapshot history starts after %s" % pr.iso(ts0))
+        self.start_names = [n for n in run_git(self.etc, ["ls-tree", "--name-only", first[1]]).splitlines() if stagable(n)]
+        want = pr.needed_blobs(self.commits, self.start_names, first[1], ts0, self.until, lambda path: stagable(path) or path == "config.yaml")
+        begin = [t for t in pr.grid(ts0, self.until, self.step) if t >= self.since][:1]
+        extra = [(sha, "config.yaml") for _when, sha in real_shots(self.commits, self.since, self.until)]
+        if begin:
+            extra.append((pr.commit_at(self.commits, begin[0])[1], "config.yaml"))
+        want = sorted(set(want) | set(extra))
+        specs = ["%s:%s" % pair for pair in want]
+        proc = subprocess.Popen([GIT, "-C", self.etc, "cat-file", "--batch"], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                env=dict(os.environ, GIT_OPTIONAL_LOCKS="0"))
+
+        def feed():
+            try:
+                for spec in specs:
+                    proc.stdin.write((spec + "\n").encode())
+            finally:
+                proc.stdin.close()
+
+        writer = threading.Thread(target=feed, daemon=True)
+        writer.start()
+        self.absent, size = [], 0
+        for spec, body in pr.iter_cat_file(proc.stdout, specs):
+            sha, path = spec.split(":", 1)
+            if body is None:
+                self.absent.append([sha, path])
+                continue
+            os.makedirs(os.path.join(self.root, "blobs", sha), exist_ok=True)
+            with open(os.path.join(self.root, "blobs", sha, path), "wb") as handle:
+                handle.write(body)
+            size += len(body)
+        writer.join()
+        if proc.wait(timeout=60) != 0:
+            raise RuntimeError("git cat-file failed")
+        self.snapshots = {"files": len(want), "mb": round(size / 1e6, 1)}
+
+    def jobs(self):
+        """The generators first (they make the stores, ahead of the trees), then a job per tree (it takes them)."""
+        keys = [{"usage": "usage", "health": generator_key(tree), "reliability": generator_key(tree)} for tree in self.trees]
+        common = {"etc": self.etc, "since": self.since, "until": self.until, "warmup": self.a.warmup, "step": self.a.step,
+                  "health_every": self.a.health_every, "reliability_every": self.a.reliability_every, "replan_every": self.a.replan_every,
+                  "max_steps": self.a.max_steps, "verbose": self.a.verbose, "shared": self.root, "blobs": os.path.join(self.root, "blobs"),
+                  "commits": self.commits, "start_names": self.start_names, "absent": self.absent, "lookback": pr.LOOKBACK_SECONDS}
+        rows = [(i, "gen-" + keys[i]["health"], owner, mates, True) for i, owner, mates in generator_plan(keys)]
+        takers = lambda kind, key: sum(1 for row in keys if row[kind] == key)                           # noqa: E731 - the trees that take one store
+        rows += [(i, self.labels[i], {kind: False for kind in keys[i]}, {kind: takers(kind, key) for kind, key in keys[i].items()}, False)
+                 for i in range(len(self.trees))]
+        out = []
+        for n, (i, label, owner, mates, generator) in enumerate(rows):
+            job = dict(common, tree=self.trees[i], label=label, index=n, keys=keys[i], owner=owner, mates=mates, generator=generator,
+                       work=os.path.join(self.root, "trees", label), result=os.path.join(self.root, "results", label + ".json"))
+            path = os.path.join(self.root, "job-%d.json" % n)
+            with open(path, "w", encoding="utf-8") as handle:
+                json.dump(job, handle)
+            out.append((job, path))
+        return out
+
+    def run_trees(self, jobs):
+        """A child per generator and per tree, at most `--jobs` at once, in run order (a generator starts before the trees that take its stores)."""
+        width = self.a.jobs or default_jobs(len(jobs))
+        env = dict(os.environ, **{SOURCE_ENV: pr.scratch_table(self.pid), LOOKBACK_ENV: str(pr.LOOKBACK_SECONDS)})
+        queue, codes = list(jobs), {}
+        say("model-plan-replay: %d tree(s) and %d generator(s), %d at a time" % (sum(1 for job, _p in jobs if not job["generator"]),
+                                                                              sum(1 for job, _p in jobs if job["generator"]), width))
+        while queue or self.children:
+            while queue and len(self.children) < width:
+                job, path = queue.pop(0)
+                child = subprocess.Popen([sys.executable, os.path.abspath(__file__), "_tree", path], env=env, stdout=subprocess.DEVNULL,
+                                         preexec_fn=die_with_parent)
+                self.children[child.pid] = (child, job)
+            pid, status = os.waitpid(-1, 0)
+            if pid not in self.children:
+                continue
+            child, job = self.children.pop(pid)
+            child.returncode = codes[job["label"]] = os.waitstatus_to_exitcode(status)
+            if child.returncode != 0:                                    # the trees that wait for its stores stop at once, not at the deadline
+                for kind, owns in job["owner"].items():
+                    if owns:
+                        with open(os.path.join(self.root, "gen", "FAILED-" + job["keys"][kind]), "w", encoding="utf-8"):
+                            pass
+                say("model-plan-replay: the run of %s ended with exit %s" % (job["label"], child.returncode))
+        return codes
+
+    def go(self):
+        started = time.perf_counter()
+        self.timed("scratch", self.scratch_dir)
+        self.dbenv = database_env(self.etc)
+        self.timed("copy_log", self.copy_log)
+        self.timed("snapshots", self.read_snapshots)
+        say("model-plan-replay: copy of the log %s rows %s MB (%.1fs), %s snapshot files %s MB (%.1fs)" % (
+            self.copy["rows"], self.copy["mb"], self.timing["copy_log"], self.snapshots["files"], self.snapshots["mb"], self.timing["snapshots"]))
+        jobs = self.jobs()
+        codes = self.timed("trees", self.run_trees, jobs)
+        docs, generators = [], []
+        for job, _path in jobs:
+            if codes.get(job["label"]) != 0 or not os.path.isfile(job["result"]):
+                raise RuntimeError("the replay of %s failed (exit %s)" % (job["label"], codes.get(job["label"])))
+            (generators if job["generator"] else docs).append(load_doc(job["result"]))
+        for doc in docs:
+            doc["run"] = {"trees": len(docs), "wall_seconds": round(time.perf_counter() - started, 1), "seconds_by_phase": dict(self.timing),
+                          "log_copy": self.copy, "snapshot_files": self.snapshots, "generators": generators}
+            for gen in generators:
+                doc["notes"] += [note for note in gen.get("notes") or [] if note not in doc["notes"]]
+                doc["guard"]["refused"] += [note for note in gen.get("refused") or [] if note not in doc["guard"]["refused"]]
+        return docs
+
+    def cleanup(self):
+        for child, _job in list(self.children.values()):
+            with contextlib.suppress(OSError):
+                child.terminate()
+        deadline = time.monotonic() + 15
+        for child, _job in list(self.children.values()):
+            with contextlib.suppress(Exception):
+                child.wait(timeout=max(0.1, deadline - time.monotonic()))
+            with contextlib.suppress(OSError):
+                child.kill()
+        if self.copied:
+            with contextlib.suppress(Exception):
+                psql_text(self.dbenv, pr.scratch_drop_sql([pr.scratch_schema(self.pid)]), raw=True)
+        if self.root and not self.a.keep:
+            shutil.rmtree(self.root, ignore_errors=True)
+        elif self.root:
+            say("model-plan-replay: the scratch is kept in %s" % self.root)
+
+
+def cmd_run(a):
+    run = Run(a)
+
+    def stop(signum, _frame):
+        raise SystemExit(128 + signum)
+
+    for signum in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
+        signal.signal(signum, stop)
+    if a.nice:
+        with contextlib.suppress(OSError):
+            os.nice(a.nice)
+    try:
+        docs = run.go()
+    finally:
+        run.cleanup()
+    out = a.out
+    for doc, label in zip(docs, run.labels):
+        a.out = out.replace("{label}", label) if out else None
+        emit(doc, a)
+        print()
+    for other in docs[1:]:
+        print(pr.render_diff(docs[0], other, pr.diff_runs(docs[0], other)))
+        print()
+    return 0
+
+
+def cmd_tree(a):
+    """One tree of a run, in its own process (the planner's own code is loaded into it, with its clock and its guard)."""
+    with open(a.job, encoding="utf-8") as handle:
+        job = json.load(handle)
+    ns = argparse.Namespace(tree=job["tree"], label=job["label"], etc=job["etc"], since=repr(job["since"]), until=repr(job["until"]), days=None,
+                            step=job["step"], warmup=job["warmup"], health_every=job["health_every"], reliability_every=job["reliability_every"],
+                            replan_every=job["replan_every"], max_steps=job["max_steps"], verbose=job["verbose"], job=job)
+    replay = Replay(ns)
+    doc = replay.run()
+    staging = job["result"] + ".part"
+    with open(staging, "w", encoding="utf-8") as handle:
+        json.dump(doc, handle, indent=1)
+    os.rename(staging, job["result"])
+    return 0
+
+
+def cmd_real(a):
+    a.tree = a.tree or "."
+    replay = Replay.__new__(Replay)
+    replay.a, replay.etc, replay.step = a, os.path.abspath(a.etc), a.step * 60.0
+    until = pr.parse_time(a.until) if a.until else time.time()
+    replay.until = (until // replay.step) * replay.step
+    replay.since = pr.parse_time(a.since) if a.since else replay.until - a.days * DAY
+    replay.read_history()
+    sys.path[0:0] = [os.path.join(os.path.abspath(a.tree), "lib"), os.path.join(os.path.abspath(a.tree), "litellm")]
+    import gateway_store as gs
+    env = database_env(replay.etc)
+    spend = fetch_rows(env, replay.since, replay.until)
+    real = real_report(lambda sha, path: git_show(replay.etc, sha, path), replay.commits, replay.since, replay.until, spend, gs)
+    real.pop("_lines", None)
+    doc = {"version": 1, "kind": "real", "label": a.label or "real", "window": {"since": pr.iso(replay.since), "until": pr.iso(replay.until),
+           "days": round((replay.until - replay.since) / DAY, 2)}, "totals": real["totals"], "lanes": real["lanes"],
+           "notes": ["the heads of the config snapshots (%d changed the config); a flap shorter than the snapshot gap is not seen" % real["snapshots_changing_config"]],
+           "approximations": APPROXIMATIONS[:2]}
+    emit(doc, a)
+    return 0
+
+
+def emit(doc, a):
+    if getattr(a, "out", None):
+        with open(a.out, "w", encoding="utf-8") as handle:
+            json.dump(doc, handle, indent=1)
+    if getattr(a, "json", False):
+        print(json.dumps(doc, indent=1))
+        return
+    print(pr.render_report(doc))
+    real = doc.get("real")
+    if real:
+        print("\nthe gateway's own heads over the same window (config snapshots, %s of them changed the config):" % real.get("snapshots_changing_config"))
+        print(pr._table(real["lanes"], real["totals"]))
+    agree = doc.get("agreement_with_real_heads")
+    if agree:
+        print("\nagreement with the gateway's real heads (share of steps at which the replayed head is the real one): mean %s" % agree.get("mean"))
+        print("  " + "  ".join("%s %s" % (lane, share) for lane, share in sorted(agree["lanes"].items())))
+    steps = doc.get("steps")
+    if steps:
+        print("\nwork: %s steps, %s planner runs (%s failed), %s health runs, %s s; by phase %s" % (
+            steps.get("steps"), steps.get("plan_runs"), steps.get("plan_failed"), steps.get("health_runs"), steps.get("seconds"), steps.get("seconds_by_phase")))
+    print("\napproximations:")
+    for line in doc.get("approximations") or []:
+        print("  - " + line)
+
+
+def load_doc(path):
+    with open(path, encoding="utf-8") as handle:
+        return json.load(handle)
+
+
+def cmd_diff(a):
+    left, right = load_doc(a.a), load_doc(a.b)
+    delta = pr.diff_runs(left, right)
+    if a.json:
+        print(json.dumps({"a": left.get("label"), "b": right.get("label"), "diff": delta}, indent=1))
+    else:
+        print(pr.render_diff(left, right, delta))
+    return 0
+
+
+def cmd_report(a):
+    doc = load_doc(a.file)
+    a.json, a.out = False, None
+    emit(doc, a)
+    return 0
+
+
+def cmd_score(a):
+    """A result document's head histories (replayed, effective, real) scored again against the log with this build's metrics: an older
+    result gains the exposure figures without being replayed again."""
+    doc = load_doc(a.file)
+    since, until = pr.parse_time(doc["window"]["since"]), pr.parse_time(doc["window"]["until"])
+    spend = fetch_rows(database_env(os.path.abspath(a.etc)), since, until)
+
+    def again(section):
+        lines = {lane: [[pr.parse_time(when), head] for when, head in row.get("timeline") or []] for lane, row in (section.get("lanes") or {}).items()}
+        section["lanes"] = pr.lane_report(lines, spend, since, until)
+        section["totals"] = pr.totals(section["lanes"])
+
+    again(doc)
+    for name in ("real", "effective_heads"):
+        if doc.get(name):
+            again(doc[name])
+    doc.setdefault("notes", []).append("scored again against the log by `model-plan-replay score` (exposure figures added)")
+    emit(doc, a)
+    return 0
+
+
+def parser():
+    top = argparse.ArgumentParser(description=__doc__.splitlines()[0], epilog=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = top.add_subparsers(dest="command", required=True)
+
+    def window(p):
+        p.add_argument("--etc", default="/etc/litellm", help="the gateway directory with its snapshot repository (.git) and .env")
+        p.add_argument("--days", type=float, default=7.0, help="the window's length when --since is not given (default 7)")
+        p.add_argument("--since", help="window start, UTC (2026-10-28 or 2026-10-28T06:00)")
+        p.add_argument("--until", help="window end, UTC (default now)")
+        p.add_argument("--step", type=float, default=pr.STEP_MINUTES, help="minutes between steps (default 5, the quota-replan timer)")
+        p.add_argument("--label", help="a name for the result")
+        p.add_argument("--out", help="write the result document (JSON) here")
+        p.add_argument("--json", action="store_true", help="print the JSON instead of the text")
+
+    run = sub.add_parser("run", help="replay one or more planner trees over a window, on one set of inputs")
+    run.add_argument("--tree", required=True, action="append", help="a planner tree: a directory with litellm/ (and lib/); give it again for more trees")
+    window(run)
+    run.add_argument("--health-every", type=float, default=10.0, help="minutes between model-health runs (the gateway's timer; default 10)")
+    run.add_argument("--reliability-every", type=float, default=1440.0, help="minutes between model-reliability runs (the gateway's is daily; default 1440)")
+    run.add_argument("--replan-every", type=float, default=60.0, help="minutes between full replans standing in for the guards' (0 = none; default 60)")
+    run.add_argument("--warmup", type=float, default=3.0, help="hours before the window the generators run, so health starts with its rests (default 3)")
+    run.add_argument("--scratch", default="/var/tmp", help="a disk directory the run's scratch is made in, and removed from at the end (default /var/tmp)")
+    run.add_argument("--keep", action="store_true", help="keep the scratch directory")
+    run.add_argument("--jobs", type=int, default=0, help="trees replayed at once (default: the cores this process may use less two, at least one)")
+    run.add_argument("--nice", type=int, default=10, help="niceness added to the run and every process it starts (default 10)")
+    run.add_argument("--verbose", action="store_true", help="say how long each phase of each step took")
+    run.add_argument("--max-steps", type=int, default=0, help="stop after this many steps (a trial)")
+    run.set_defaults(fn=cmd_run)
+
+    real = sub.add_parser("real", help="the heads the gateway really had over a window")
+    real.add_argument("--tree", help="a tree to take gateway_store from (default .)")
+    window(real)
+    real.set_defaults(fn=cmd_real)
+
+    dif = sub.add_parser("diff", help="two result documents side by side")
+    dif.add_argument("a")
+    dif.add_argument("b")
+    dif.add_argument("--json", action="store_true")
+    dif.set_defaults(fn=cmd_diff)
+
+    rep = sub.add_parser("report", help="print a result document again")
+    rep.add_argument("file")
+    rep.set_defaults(fn=cmd_report)
+
+    score = sub.add_parser("score", help="score a result document's head histories again against the log (adds the exposure figures)")
+    score.add_argument("file")
+    score.add_argument("--etc", default="/etc/litellm")
+    score.add_argument("--out", help="write the scored document here")
+    score.add_argument("--json", action="store_true")
+    score.set_defaults(fn=cmd_score)
+
+    worker = sub.add_parser("_worker")
+    worker.add_argument("--tree", required=True)
+    worker.add_argument("--work", required=True)
+    worker.add_argument("--etc", required=True)
+    worker.add_argument("--now", type=float, required=True)
+    worker.add_argument("plan_args", nargs="*")
+    worker.set_defaults(fn=cmd_worker)
+
+    one = sub.add_parser("_tree")
+    one.add_argument("job")
+    one.set_defaults(fn=cmd_tree)
+
+    shim = sub.add_parser("_psql")
+    shim.add_argument("args", nargs="*")
+    shim.set_defaults(fn=cmd_psql_shim)
+    return top
+
+
+def main(argv=None):
+    argv = list(sys.argv[1:] if argv is None else argv)
+    if argv and argv[0] == "_psql":                       # the shim of a script that runs by itself: psql's own arguments, untouched
+        rest = argv[1:]
+        return cmd_psql_shim(argparse.Namespace(args=rest[1:] if rest[:1] == ["--"] else rest))
+    args = parser().parse_args(argv)
+    try:
+        return args.fn(args)
+    except RuntimeError as error:
+        print("model-plan-replay: %s" % error, file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -1,0 +1,56 @@
+#!/bin/sh
+# Commit whatever the guards changed, and refuse to be quiet about a file that stopped parsing.
+#
+# The second half is not decoration: `model-repair` wrote a pin under `pin_head: {}` today, the policy
+# became unparseable, and nothing noticed until the planner refused to start an hour later. This runs every
+# ten minutes anyway, so it is the cheapest place to find out.
+#
+# A notice goes through the consumer's hook, never to a messenger from here: lib/notify.py runs the executable
+# FREE_LLM_NOTIFY names (environment, else /etc/litellm/hooks.env) and, with no hook, records the notice in the
+# local notices file. It needs no sourcing of hooks.env: it reads the file itself.
+notify() { python3 "${FREE_LLM_LIB:-/usr/local/lib/free-llm}/notify.py" --source litellm-snapshot "$@"; }
+
+for file in /etc/litellm/config.yaml /etc/litellm/providers.yaml; do
+    python3 -c "import io,sys,yaml; yaml.safe_load(io.open(sys.argv[1]).read())" "$file" 2>/tmp/yamlerr || {
+        notify "$file stopped parsing on $(hostname): $(head -c 300 /tmp/yamlerr | tr '\n' ' ')"
+    }
+done
+
+cd /etc/litellm || exit 0
+# A policy comment is where this gateway records why a number is what it is, and a tool that rewrites the file
+# through `yaml.safe_dump()` erases every one of them without a word - once, where two floor notes
+# written on 2026-09-07 as "the durable record" were gone before anyone read them again. `provider-apply`
+# no longer does that, but nothing stops the next writer, so the watch lives here rather than in any one
+# tool: this pass already sees every change to the policy whoever made it, runs ten minutes after it, and
+# the copy from before is one `git show` away.
+#
+# Three quarters, not one comment: that is the shape of a round-trip, which takes all of them. Ordinary
+# editing never comes close - `litellm-unpin` removing a pin takes its four-line note along, which is a few
+# percent of the file and exactly right.
+POLICY_COMMENT_WATCH=1
+count_comments() { grep -c -E '^[[:space:]]*#|[^[:space:]][[:space:]]+#' || true; }
+was=$(git show HEAD:providers.yaml 2>/dev/null | count_comments)
+now=$(count_comments < providers.yaml)
+if [ -n "$was" ] && [ -n "$now" ] && [ "$was" -gt 8 ] && [ $((now * 4)) -lt "$was" ]; then
+    notify "providers.yaml lost $((was - now)) of its $was comments on $(hostname) (now \
+$now). A policy comment is the durable record of why a number is what it is, and whatever just wrote the \
+file erased them. The copy from before: cd /etc/litellm && git show HEAD:providers.yaml"
+fi
+
+# Two measured ways `git add -A` failed here, 9 failed runs in the journal 10-03..10-11, both fixed by waiting
+# or by rebuilding, neither by a person at the right minute:
+#  * 10-04 02:41-03:55, 8 runs: `error: bad signature 0x00000000 / fatal: index file corrupt` - an unclean stop
+#    left .git/index zeroed. The index holds nothing HEAD and the tree do not, so it is rebuilt from HEAD.
+#  * 10-08 03:52: `fatal: unable to stat '.health.json.kyh8gz8e'` - git listed an atomic writer's temp file
+#    (gateway_store.write_json) that was renamed away before it was stat'ed. The next try finds it gone.
+add_all() { git add -A 2>/tmp/snapshot-err; }
+if ! add_all; then
+    if grep -q -E 'index file corrupt|bad signature' /tmp/snapshot-err; then
+        rm -f .git/index && git reset -q
+    fi
+    sleep 2
+    add_all || { cat /tmp/snapshot-err >&2; exit 1; }
+fi
+git diff --cached --quiet && exit 0
+git -c user.name=rig -c user.email=rig@localhost commit -q -m "snapshot $(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+    -m "written by whichever guard ran; see the journal for the same minute"

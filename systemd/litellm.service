@@ -1,0 +1,28 @@
+[Unit]
+Description=LiteLLM proxy
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Environment=PYTHONPATH=/etc/litellm
+# Where the proxy's executable is. The default is where `uv tool install litellm` run as root puts it. A host that installed it
+# elsewhere (pipx, a virtualenv, another user) sets LITELLM_BIN in /etc/default/litellm - one line, `LITELLM_BIN=/opt/litellm/bin/litellm`
+# - and needs no edit of this file. systemd does not expand a variable in the program position, hence `env` as the program:
+# it execs the proxy in place, so there is still one process with the proxy's own command line.
+Environment=LITELLM_BIN=/root/.local/bin/litellm
+EnvironmentFile=-/etc/default/litellm
+Type=simple
+EnvironmentFile=/etc/litellm/.env
+# The proxy reads a copy of config.yaml, not config.yaml. Every 30 s it re-reads its config file and deletes
+# the rows that file no longer has, so a write that needs a restart must not reach that file while it runs.
+# Measured 2026-10-11 00:12:48: a planner write sat in config.yaml for up to 150 s waiting for its restart,
+# and `400 Invalid model name` followed. gateway_store.publish copies a change the running proxy applies by
+# itself at once (a dropped link, a removed row, a chain order). Everything else is copied here, while the
+# proxy is stopped, whoever restarts it. The leading `-`: a failed copy starts the proxy on the previous one.
+ExecStartPre=-/usr/local/bin/litellm-reload --publish
+ExecStart=/usr/bin/env ${LITELLM_BIN} --config /etc/litellm/config.running.yaml --port 4000 --host 0.0.0.0
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

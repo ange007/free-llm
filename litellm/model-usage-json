@@ -1,0 +1,635 @@
+#!/usr/bin/env python3
+"""Write a compact usage snapshot for whatever shows it: per model, per tier, over the last day.
+
+A reader on another host cannot read the spend log: it is a Postgres database bound to 127.0.0.1 here, and
+`/spend/logs` on the proxy needs the master key, which stays on this host. So the numbers are written to a file
+(`usage.json` beside the gateway config; the `USAGE_FILE` environment variable moves it) that `litellm-usage-push`
+copies out, and a reader shows the file's age instead of pretending to be live.
+
+Two windows on purpose: one hour answers "what is happening now", twenty-four hours answers "what did today
+cost". Both come from one query each, grouped the way the routing is - by the alias the caller asked for and
+the deployment that actually answered.
+"""
+import collections
+import io
+import json
+import os
+import subprocess
+import sys
+import time
+
+for _base in (os.path.dirname(os.path.abspath(__file__)), "/usr/local/lib/free-llm", "/etc/litellm"):
+    if os.path.isfile(os.path.join(_base, "provider_map.py")):
+        sys.path.insert(0, _base)
+        break
+import provider_map                                                # noqa: E402
+import identity                                                    # noqa: E402  (which provider a row of the spend log names)
+import lane_policy                                                 # noqa: E402
+import quota_rows                                                  # noqa: E402
+import day_window                                                    # noqa: E402  (the day a provider counts its allowance in: its registry `adapter.day_zone`)
+import quota_state                                                 # noqa: E402
+import gateway_store                                               # noqa: E402  (the one door to every JSON store: atomic write)
+try:
+    import lane_served                                             # noqa: E402  (the one reader of the spend log for "who serves a lane")
+except ImportError:                                                # then the snapshot says so and carries no figure
+    lane_served = None
+
+OUT = gateway_store.store_path("usage")
+DB = "litellm"
+
+# docs/contract.md §2. Version 2 (2026-09-15) renamed two fields that were both called `enabled` and
+# answered different questions - which is the whole reason the version exists:
+#
+#   limits.rows[].enabled  -> limits.rows[].lane_on     "the policy's `paid:` switch for this lane"
+#   allowances[].enabled   -> allowances[].auto_routed  "this basket is in the policy's top-level
+#                                                        `enabled:` list - free and routed without
+#                                                        being asked for"
+#
+# One page showed both at once, one card per field, and a reader comparing them read "on" against
+# "off" for the same working lane. A name that answers a question nobody asked is not
+# a fallback, it is a second source of truth.
+CONTRACT_VERSION = 2
+
+SQL = """
+SELECT coalesce(nullif(model_group,''), model) AS alias,
+       model AS served,
+       count(*) AS calls,
+       count(*) FILTER (WHERE status <> 'success') AS failed,
+       coalesce(round(avg(EXTRACT(EPOCH FROM ("endTime" - "startTime")))::numeric, 1), 0) AS avg_s,
+       coalesce(sum(prompt_tokens), 0) AS tok_in,
+       coalesce(sum(completion_tokens), 0) AS tok_out,
+       coalesce(round(sum(spend)::numeric, 5), 0) AS spend
+FROM "LiteLLM_SpendLogs"
+WHERE "startTime" > (now() AT TIME ZONE 'UTC') - interval '%d hours'
+GROUP BY 1, 2
+ORDER BY calls DESC
+LIMIT 60;
+"""
+
+
+def query(hours):
+    sql = SQL % hours
+    result = subprocess.run(
+        ["su", "-", "postgres", "-c",
+         "psql -d %s -P pager=off -A -F'|' -t -c \"%s\"" % (DB, sql.replace('"', '\\"').replace("\n", " "))],
+        capture_output=True, text=True, timeout=180)
+    if result.returncode:
+        return [], (result.stderr or "").strip()[:200]
+    rows = []
+    for line in (result.stdout or "").splitlines():
+        parts = [p.strip() for p in line.split("|")]
+        if len(parts) != 8 or not parts[2].isdigit():
+            continue
+        rows.append({"alias": parts[0] or "?", "served": parts[1], "calls": int(parts[2]),
+                     "failed": int(parts[3]), "avg_s": float(parts[4] or 0),
+                     "tok_in": int(parts[5]), "tok_out": int(parts[6]), "spend": float(parts[7] or 0)})
+    return rows, ""
+
+
+hour, error_hour = query(1)
+day, error_day = query(24)
+
+
+def totals(rows):
+    return {"calls": sum(r["calls"] for r in rows),
+            "failed": sum(r["failed"] for r in rows),
+            "tok_in": sum(r["tok_in"] for r in rows),
+            "tok_out": sum(r["tok_out"] for r in rows),
+            "spend": round(sum(r["spend"] for r in rows), 5)}
+
+
+HISTORY_SQL = """
+SELECT to_char(date_trunc('hour', "startTime"), 'YYYY-MM-DD HH24:MI') AS hour,
+       count(*) AS calls,
+       count(*) FILTER (WHERE status <> 'success') AS failed,
+       coalesce(sum(prompt_tokens), 0) AS tok_in
+FROM "LiteLLM_SpendLogs"
+WHERE "startTime" > (now() AT TIME ZONE 'UTC') - interval '24 hours'
+GROUP BY 1
+ORDER BY 1;
+"""
+
+# The reason a call failed is in the row: `metadata.error_information.error_class`. Without it a reader
+# can say "561 failures" and nothing about whether to ban a route, wait for a window, or fix a schema.
+#
+# The class alone turned out not to be enough either. Measured 2026-09-15 19:13 UTC on this gateway: of 462
+# failures in the day, 259 sat under three class names that name nothing - `Exception` 151, `HTTPException`
+# 61, `KeyNotFoundError` 47. Reading the message underneath each one attributed all 259, with no residue, to
+# a single client making a single management call with three different broken credentials. That took a
+# journal correlation and six hand-written queries against `LiteLLM_SpendLogs`; the message was in the row
+# the whole time. `error_message` is therefore selected beside `error_class` and grouped on.
+#
+# Three transformations, and each one is load-bearing rather than cosmetic:
+#
+#  * `translate` of newline/tab/`|`. `rows_of()` splits this file's own `-A -F'|'` output on `|` and drops
+#    any line whose field count is wrong, so a message containing either would not arrive damaged - it
+#    would arrive *not at all*, and the row would vanish silently. Gemini's 429 body is multi-line and
+#    JSON error bodies contain pipes, so both are live cases, not hypothetical ones.
+#  * redaction of `gAAA…`, `sk-…XXXX` and any run of 16+ hex characters. This file is copied out of this host
+#    by `litellm-usage-push`, and the rejection messages quote a masked key and the
+#    *full* sha256 key hash. A hash is not a key, but it is the token's identity in
+#    `LiteLLM_VerificationToken`, which is why nothing key-shaped goes into a file that leaves this host
+#    without a reason.
+#  * the same redaction is what makes the grouping useful. Unredacted, one client's 61 `HTTPException`s
+#    are 17 distinct messages (one per stored ciphertext) and 10 of the 20 rows would be the same fault
+#    seventeen times. Collapsed, they are one row reading 61.
+#
+# `LIMIT` goes 20 -> 40 because the group gained a dimension, and a limit that silently drops causes is
+# the defect this change exists to remove.
+#
+# Deliberately *not* a version bump. `docs/contract.md` §2 tells a consumer to check `version` and refuse
+# rather than guess, so bumping to 3 would make every current reader refuse a file that is a strict
+# superset of what it already reads. Additive field, same version, documented in the contract.
+FAILURES_SQL = """
+SELECT coalesce(nullif(model_group,''), model) AS alias,
+       coalesce(metadata->'error_information'->>'error_class', 'unknown') AS reason,
+       left(translate(
+              regexp_replace(
+                regexp_replace(
+                  regexp_replace(coalesce(metadata->'error_information'->>'error_message', ''),
+                                 'gAAA[^ ,]*', '<ciphertext>', 'g'),
+                  'sk-[.][.][.][^ ,]*', '<key>', 'g'),
+                '[A-Fa-f0-9]{16,}', '<hash>', 'g'),
+              chr(10) || chr(13) || chr(9) || '|', '   /'), 200) AS message,
+       count(*) AS failures,
+       coalesce(sum(prompt_tokens), 0) AS tok_in
+FROM "LiteLLM_SpendLogs"
+WHERE status <> 'success' AND "startTime" > (now() AT TIME ZONE 'UTC') - interval '%d hours'
+GROUP BY 1, 2, 3
+ORDER BY failures DESC
+LIMIT 40;
+"""
+
+# Per-room keys: `key_alias` is the only room-level handle in this log
+# (`end_user` is empty on every row, `session_id` is per-request, `request_tags` only ever carries a
+# User-Agent) - measured by hand against this exact column, `metadata->>'user_api_key_alias'`, the same
+# path `model-daily-cap`/`model-health`/`model-refusals` already read to exclude the health check. A room
+# key is minted `room-<cid8>-<task>` (`room_keys.mint`, dispatch only). A service that calls the gateway
+# on its own long-lived key (a chat bridge, a scheduler) is the host's `SERVICE_CALLERS` class
+# (`caller_classes`): its aliases are counted apart as `bridge`, so "no key" and "keyed some other way"
+# are not folded into one bucket the way a bare join would. No `SERVICE_CALLERS` (the default) means
+# `bridge` is 0 and everything that is not a room key lands in `other`.
+ALIAS = "coalesce(metadata->>'user_api_key_alias','')"
+LIKE_ESCAPE = "!"                                    # not a character `like_of` lets through, so it never needs escaping itself
+
+
+def like_of(patterns, column=ALIAS):
+    """A SQL condition on `column` that is true for an alias fitting one of the shell-style `patterns` (`*`, `?`), FALSE when none can.
+
+    The patterns come from the host's hooks.env and end up in a statement run through a shell, so nothing is trusted: a pattern with
+    a character outside letters, digits and `-_.:*?` is dropped whole (a pattern that cannot be told apart from SQL is no pattern),
+    and what is kept is spelled as a quoted LIKE literal that holds no quote, backslash, `$` or backtick. `[seq]` is not translated: dropped."""
+    clauses = []
+    for pattern in patterns or ():
+        pattern = str(pattern)
+        if not pattern or not all(c.isascii() and (c.isalnum() or c in "-_.:*?") for c in pattern):
+            continue
+        like = "".join("%" if c == "*" else "_" if c == "?" else LIKE_ESCAPE + c if c == "_" else c for c in pattern)
+        clauses.append("%s LIKE '%s' ESCAPE '%s'" % (column, like, LIKE_ESCAPE))
+    return "(" + " OR ".join(clauses) + ")" if clauses else "FALSE"
+
+
+def room_share_sql(patterns=()):
+    """The room-share statement; `%d` is the window's hours, and the percent signs of the LIKE patterns are doubled for the `%` that fills it in."""
+    text = """
+SELECT
+  count(*) AS total,
+  count(*) FILTER (WHERE metadata->>'user_api_key_alias' LIKE 'room-%%') AS room,
+  count(*) FILTER (WHERE BRIDGE) AS bridge,
+  count(*) FILTER (WHERE coalesce(metadata->>'user_api_key_alias','') = 'litellm-internal-health-check')
+    AS healthcheck,
+  count(*) FILTER (WHERE coalesce(metadata->>'user_api_key_alias','') NOT LIKE 'room-%%'
+                     AND NOT BRIDGE
+                     AND coalesce(metadata->>'user_api_key_alias','') <> 'litellm-internal-health-check')
+    AS other
+FROM "LiteLLM_SpendLogs"
+WHERE "startTime" > (now() AT TIME ZONE 'UTC') - interval '%d hours';
+"""
+    return text.replace("BRIDGE", like_of(patterns).replace("%", "%%"))
+
+
+def bridge_patterns():
+    """The host's service callers (`SERVICE_CALLERS`, environment then hooks.env, as `callers` reads every caller setting); none by default."""
+    try:
+        import callers
+        return callers.patterns("SERVICE_CALLERS", "")
+    except Exception:                                  # noqa: BLE001 - without the helper nothing is called a bridge
+        return ()
+
+
+def rows_of(sql, columns):
+    """Run one query and return its rows as dicts. Everything here is read-only."""
+    result = subprocess.run(
+        ["su", "-", "postgres", "-c",
+         "psql -d %s -P pager=off -A -F'|' -t -c \"%s\""
+         % (DB, sql.replace('"', '\\"').replace(chr(10), " "))],
+        capture_output=True, text=True, timeout=180)
+    if result.returncode:
+        return []
+    out = []
+    for line in (result.stdout or "").splitlines():
+        parts = [p.strip() for p in line.split("|")]
+        if len(parts) != len(columns):
+            continue
+        row = {}
+        for name, value in zip(columns, parts):
+            row[name] = int(value) if value.isdigit() else value
+        out.append(row)
+    return out
+
+
+def room_share(rows):
+    """One window's split of the spend log by what can name the caller.
+
+    `share_pct` is `room / total` - the number that had to be run by hand against a
+    live join to find (27 of 1537, 1.8%). `None` rather than 0 when the query answered nothing, so an
+    empty window does not read as "0% attributed" to a reader.
+    """
+    row = (rows or [{}])[0]
+    total = row.get("total") or 0
+    room = row.get("room") or 0
+    return {"total": total, "room": room, "bridge": row.get("bridge") or 0,
+            "healthcheck": row.get("healthcheck") or 0, "other": row.get("other") or 0,
+            "share_pct": round(100.0 * room / total, 1) if total else None}
+
+
+# The limits belong in the same snapshot: "which queues do we have" is half the question, and "how much of
+# the paid window is left, and when does the free band come back" is the other half. Both are in the one file
+# `quota-watch` keeps, whatever the provider (`quota_state`).
+quota = quota_state.load()
+
+
+def policy():
+    """The policy's own numbers: which lanes are paid, and the ceilings we set ourselves."""
+    try:
+        import yaml
+        return lane_policy.normalise(yaml.safe_load(io.open("/etc/litellm/providers.yaml", encoding="utf-8").read()) or {})
+    except Exception:                                             # noqa: BLE001
+        return {}
+
+
+rules = policy()
+paid_lanes = lane_policy.paid_switches(rules)
+
+# One row per window of every basket in the quota state (`lane_on` since version 2: the policy's own `paid:` switch for
+# the lane, which is not the same question as `allowances[].auto_routed` one block down), and a "no reader" row for a paid
+# lane the state does not describe: said to be unknown rather than quietly omitted.
+limits = quota_rows.quota_rows(quota, paid_lanes, time.time())
+
+# {basket: {lane alias: links}} from the router's own config: which lanes each provider is a link of.
+def lanes():
+    try:
+        import yaml
+        config = yaml.safe_load(io.open("/etc/litellm/config.yaml", encoding="utf-8").read()) or {}
+        return quota_rows.lanes_of(config.get("model_list"),
+                                   lambda params: provider_map.deployment_basket(params) or provider_map.basket_of_params(params))
+    except Exception:                                             # noqa: BLE001 - no config, no map
+        return {}
+
+
+# 4. the ceilings we impose on ourselves - also limits, and until now only visible in a file
+caps = {"max_step_cost": rules.get("max_step_cost"),
+        "provider_request_cap": rules.get("provider_request_cap") or {},
+        "model_request_cap": rules.get("model_request_cap") or {},
+        "provider_rpm": rules.get("provider_rpm") or {},
+        "model_rpm": rules.get("model_rpm") or {},
+        "volume_reserve": rules.get("volume_reserve") or {}}
+
+PROVIDER_SQL = ("SELECT " + identity.SPEND_SELECT + ", count(*) AS calls, count(*) FILTER (WHERE status <> 'success') AS failed, "
+                "coalesce(sum(prompt_tokens), 0) AS tok_in FROM \"LiteLLM_SpendLogs\" WHERE \"startTime\" >= %s GROUP BY " + identity.SPEND_GROUP
+                + " ORDER BY calls DESC;")
+PROVIDER_COLUMNS = ("api_base", "provider", "model", "model_id", "model_group", "status", "calls", "failed", "tok_in")
+
+
+def provider_rows(raw, keys, sums=("calls", "tok_in", "spend")):
+    """The rows of a statement that selects `identity.SPEND_SELECT` beside `keys` and sums, regrouped by the provider `identity` names for each
+    (`of_spend`, with the endpoints the answered rows prove: `known_endpoints` - a failed row's own address is the last link's): its account, else
+    `unknown` - a request that exhausted its lane, or a call nothing proves, is no provider's. The sums add up."""
+    raw = list(raw)
+    registry, known, out = provider_map.load().registry, identity.known_endpoints(raw), collections.OrderedDict()
+    for row in raw:
+        who = identity.of_spend(registry, row, None, known)
+        row["provider"] = identity.account_of(who) if who.entry is not None else "unknown"
+        cell = out.setdefault(tuple(row[key] for key in keys), dict([(key, row[key]) for key in keys] + [(name, 0) for name in sums]))
+        for name in sums:
+            cell[name] += float(row[name]) if name == "spend" else int(row[name])
+    return list(out.values())
+
+
+def day_fields(basket, now):
+    """The day an allowance row counts in, additive fields of `allowances[]`: `day_start` and `resets_at` (epochs: the provider's own
+    midnight, `day_window`), `day_zone` (its IANA name, null = UTC) and `day_label` for a person."""
+    start, end = day_window.day_window(basket, now)
+    return {"day_start": int(start), "resets_at": int(end), "day_zone": day_window.zone_of(basket), "day_label": day_window.label(basket, now)}
+
+
+def allowances(rules):
+    """Per service: what we spent today against what the policy says a day holds.
+
+    The providers here publish no quota endpoint we can ask - google, mistral, nim and groq answer with a 429
+    and nothing else - so the denominator is the capacity written in the policy, and the page says so. The
+    two services that do publish (OpenRouter, opencode) are separate rows, read from the quota state.
+
+    A provider row used to be
+    measured only against `capacity` - the provider-wide number (`google: 14400`, which is Gemma's own
+    ceiling). Three rooms on `review` died on a real Google 429 the same night this read `google 3.7% of
+    14400`: the flash models actually spent were capped at 20/day each (`model_capacity`), and summing them
+    into Gemma's much larger number is what hid it. `model_cap_for()` below applies the same substring rule
+    `model-daily-cap`'s own `allowance()` already uses live against the policy's `model_capacity` table -
+    first pattern that is a substring of the served model name wins, in the file's own order, which is why
+    specific entries (`gemini-3.6-flash`) sit above the generic catch-all (`gemini`) in `providers.yaml`. A
+    provider's own `day_capacity`/`percent` is now the worst of its own models' figures, not calls-over-
+    blended-capacity: `budget_ok()` reads one percent per service, so a model this policy caps tighter than
+    its provider has to be able to pull that one number down, not be averaged away by every other model the
+    same provider also serves.
+    """
+    per_day = rules.get("capacity") or {}
+    model_caps = rules.get("model_capacity") or {}
+    request_cap = rules.get("provider_request_cap") or {}
+    rpm = rules.get("provider_rpm") or {}
+    free = set(rules.get("free_providers") or [])
+    # The policy's top-level `enabled:` list, and nothing else: the free providers the router may pick
+    # without being asked for one. It is *not* the set of lanes that are switched on - a paid
+    # subscription lane is rightly absent from it while carrying the day's traffic - so the field it
+    # produces is called `auto_routed` rather than `enabled`. The old name was read as
+    # "is this provider on", which is what showed a live paid lane as off.
+    auto_routed = set(rules.get("enabled") or [])
+    # LiteLLM names a provider by its SDK (`nvidia_nim`, `gemini`, `openai`), the policy names it by the
+    # service we buy from. Guessing between the two put 1741 calls under a name with no capacity and left
+    # `google` reading zero, so the mapping is the registry's (`provider_map`): the endpoint names the service
+    # (the protocol is not the service), the SDK name is the fallback.
+
+    def model_cap_for(model_name, provider=None):
+        """(pattern, cap) for the tightest `model_capacity` entry matching this served model name, else
+        (None, None). Same rule, same order dependency, as `model-daily-cap`'s own `allowance()` - a dict
+        built by `yaml.safe_load` keeps the file's own key order, so the generic `gemini` catch-all
+        (placed last under `model_capacity:`) never shadows a more specific entry written above it."""
+        for pattern, value in model_caps.items():
+            if pattern in (model_name or ""):
+                # a-model-capacity-entry-may-be-a-mapping: {value: N, providers: [...]} caps only the
+                # named providers' copy of the model.
+                if isinstance(value, dict):
+                    named = value.get("providers") or []
+                    if named and provider not in named:
+                        continue
+                    return pattern, value.get("value")
+                return pattern, value
+        return None, None
+
+    known = {}
+
+    def service_of(row):
+        # `identity.of_spend` names the service: the endpoint (the protocol is not the service), else the route, else the deployment its id answers
+        # at - for a failed row, where its deployment answered (`known`: a failed call's own address is the last link's). An endpoint nobody has
+        # mapped is `unknown`, never folded into another service's account and never the SDK's name (twenty providers speak `openai`). A request
+        # that exhausted its lane reached no service: None, not counted.
+        who = identity.of_spend(provider_map.load().registry, row, None, known)
+        return None if who.lane else identity.account_of(who) or "unknown"
+
+    def fetch(since):
+        rows = rows_of(PROVIDER_SQL % day_window.since_sql(since), PROVIDER_COLUMNS)
+        known.update(identity.known_endpoints(rows or []))
+        return rows
+
+    # "Today" is each service's own day (`day_window`: its registry `adapter.day_zone`, UTC by default), not the UTC day: a provider
+    # that renews its allowance at Pacific midnight read 34 calls against a limit of 20 (170%) when its day held 21 of them.
+    now = time.time()
+    totals = {}
+    day_calls, _readable = day_window.by_day(fetch, service_of, now)
+    for row in day_calls:
+        key = service_of(row)
+        if key is None:
+            continue
+        entry = totals.setdefault(key, {"calls": 0, "failed": 0, "tok_in": 0, "served": set(), "models": {}})
+        entry["calls"] += row["calls"]
+        entry["failed"] += row["failed"]
+        entry["tok_in"] += row["tok_in"]
+        entry["served"].add(row["provider"])
+        model_name = row.get("model") or "unknown"
+        model_row = entry["models"].setdefault(model_name, {"calls": 0, "failed": 0, "tok_in": 0})
+        model_row["calls"] += row["calls"]
+        model_row["failed"] += row["failed"]
+        model_row["tok_in"] += row["tok_in"]
+
+    out = []
+    for key, entry in totals.items():
+        cap = per_day.get(key)
+        models_out = []
+        worst_percent, worst_cap, worst_pattern = None, None, None
+        for model_name, counts in entry["models"].items():
+            pattern, model_cap = model_cap_for(model_name, key)
+            this_cap = model_cap if model_cap is not None else cap
+            this_percent = round(100.0 * counts["calls"] / this_cap, 1) if this_cap else None
+            models_out.append({
+                "model": model_name,
+                "calls": counts["calls"],
+                "failed": counts["failed"],
+                "tok_in": counts["tok_in"],
+                "day_capacity": this_cap,
+                "percent": this_percent,
+                "capacity_source": ("model_capacity: %s" % pattern) if pattern else "provider capacity",
+            })
+            if this_percent is not None and (worst_percent is None or this_percent > worst_percent):
+                worst_percent, worst_cap, worst_pattern = this_percent, this_cap, pattern
+        models_out.sort(key=lambda row: -(row["percent"] or 0))
+        day_capacity = worst_cap if worst_percent is not None else cap
+        percent = worst_percent if worst_percent is not None else (
+            round(100.0 * entry["calls"] / cap, 1) if cap else None)
+        out.append({
+            "provider": key,
+            "served_as": sorted(entry["served"]),
+            # "the policy has something to say about this basket". Until version 2 this asked only the
+            # capacity table and the auto-route list, so it read `null` for `opencode-go` - a lane the
+            # policy carries a `paid:` entry and a purse ceiling for. The paid map answers too.
+            "policy_name": key if key in per_day or key in auto_routed or key in paid_lanes else None,
+            "calls": entry["calls"],
+            "failed": entry["failed"],
+            "tok_in": entry["tok_in"],
+            "day_capacity": day_capacity,
+            "percent": percent,
+            "request_cap": request_cap.get(key),
+            "rpm": rpm.get(key),
+            "free": key in free,
+            "auto_routed": key in auto_routed,
+            "source": "counted by us (no quota endpoint)",
+            "capacity_source": ("model_capacity: %s" % worst_pattern) if worst_pattern else "provider capacity",
+            "models": models_out,
+            **day_fields(key, now),
+        })
+    # A service the policy enables but that made no call today still belongs on the page: zero is a fact.
+    for key in sorted(auto_routed):
+        if any(row["provider"] == key for row in out):
+            continue
+        out.append({"provider": key, "served_as": [], "policy_name": key,
+                    "calls": 0, "failed": 0, "tok_in": 0,
+                    "day_capacity": per_day.get(key), "percent": 0.0,
+                    "request_cap": request_cap.get(key), "rpm": rpm.get(key),
+                    "free": key in free, "auto_routed": True,
+                    "source": "counted by us (no quota endpoint)",
+                    "capacity_source": "provider capacity", "models": [], **day_fields(key, now)})
+    out.sort(key=lambda row: -row["calls"])
+    return out
+
+
+def router_cooldowns():
+    """usage.json `cooldowns`: the router's own cooldown list, from `model-cooldowns --json`.
+
+    Additive (docs/contract.md section 2, no version bump). The allowances above count calls, and a
+    deployment in cooldown makes none - on 2026-09-22 this file said `review`'s providers had 96% of the
+    day left while the router held four of its deployments out for 19.8 days. `chains_out` is the field a
+    dispatcher needs: a lane whose head and every fallback link are cooled.
+    """
+    try:
+        done = subprocess.run(["/usr/local/bin/model-cooldowns", "--json"],
+                              capture_output=True, text=True, timeout=30)
+        return json.loads(done.stdout or "{}") or {"known": False, "why": "model-cooldowns printed nothing"}
+    except Exception as error:                                    # noqa: BLE001 - unknown, not zero
+        return {"known": False, "why": "model-cooldowns could not run: %s" % str(error)[:100]}
+
+
+def cache_share_section(rules):
+    """usage.json `cache_share`: per served model over seven days, how much of a room's prompt (successful agent-lane calls over
+    20k tokens) came from the provider's prompt cache, and for a model with a real share of the tokens and many calls with none
+    which of three causes it is (`cache_share.py`). Additive (docs/contract.md section 2, no version bump). An unreadable log is a
+    section with the reason, never an all-clear."""
+    try:
+        import cache_share
+    except ImportError:
+        return {"error": "cache_share.py is not installed"}
+    return cache_share.section(cache_share.agent_lanes(rules))
+
+
+def room_switches_section(rules):
+    """usage.json `room_switches`: per room lane over seven days, how many of a room's calls were answered by another model than its
+    previous call, with and without a failure before them, and the cached share after them (`room_switches.py`). Additive
+    (docs/contract.md section 2, no version bump). An unreadable log is a section with the reason, never an all-clear."""
+    try:
+        import cache_share
+        import room_switches
+    except ImportError:
+        return {"error": "room_switches.py is not installed"}
+    return room_switches.section(cache_share.agent_lanes(rules))
+
+
+history =rows_of(HISTORY_SQL, ("hour", "calls", "failed", "tok_in"))
+FAILURE_COLUMNS = ("alias", "reason", "message", "failures", "tok_in")
+failures_hour = rows_of(FAILURES_SQL % 1, FAILURE_COLUMNS)
+failures_day = rows_of(FAILURES_SQL % 24, FAILURE_COLUMNS)
+room_share_columns = ("total", "room", "bridge", "healthcheck", "other")
+room_share_hour = rows_of(room_share_sql(bridge_patterns()) % 1, room_share_columns)
+room_share_day = rows_of(room_share_sql(bridge_patterns()) % 24, room_share_columns)
+
+# What the last-chance queue
+# has spent, per room and per provider, and the rung that put the room there. Additive (docs/contract.md
+# section 2, no version bump). A room's rows are found by the `room` and `rung` fields of the
+# `x-litellm-spend-logs-metadata` header the ladder's switch sends (the caller's spend-metadata header);
+# `model_group LIKE 'last-chance%%'` is the lane and its `-fbN` links. The provider is `identity`'s answer, as the account (the registry id and
+# allowance a reader matches against each account), `unknown` for a call nothing proves.
+LAST_CHANCE_SQL = ("SELECT coalesce(nullif(metadata->'spend_logs_metadata'->>'room',''), nullif(metadata->>'room',''), '?') AS room, " + identity.SPEND_SELECT
+                   + ", coalesce(nullif(metadata->'spend_logs_metadata'->>'rung',''), nullif(metadata->>'rung',''), '') AS rung, count(*) AS calls, "
+                   "coalesce(sum(prompt_tokens), 0) AS tok_in, coalesce(round(sum(spend)::numeric, 5), 0) AS spend FROM \"LiteLLM_SpendLogs\" "
+                   "WHERE model_group LIKE 'last-chance%%' AND \"startTime\" > (now() AT TIME ZONE 'UTC') - interval '%d hours' "
+                   "GROUP BY 1, " + identity.SPEND_GROUP + ", 8;")
+LAST_CHANCE_COLUMNS = ("room", "api_base", "provider", "model", "model_id", "model_group", "status", "rung", "calls", "tok_in", "spend")
+
+
+def written_links(lane):
+    """The links of `lane` as the planner last wrote them, head first (guard.json `lane_order`, `modelplan.lane_rules.publish_order`); [] when it is not published."""
+    try:
+        doc = (gateway_store.read_json(gateway_store.store_path("guard", beside=gateway_store.CONFIG), {}) or {}).get("lane_order") or {}
+    except Exception:                                             # noqa: BLE001 - no published order: the policy's marks alone
+        return []
+    links = (doc.get("lanes") or {}).get(lane) if isinstance(doc, dict) else None
+    return links if isinstance(links, list) else []
+
+
+def last_chance_section(rules):
+    """usage.json `last_chance`: the queue in the lane's written order (`lane_policy.written_queue`), and the spend of the last day and week."""
+    def rows(hours):
+        out = provider_rows(rows_of(LAST_CHANCE_SQL % hours, LAST_CHANCE_COLUMNS), ("room", "provider", "rung"))
+        out = sorted(out, key=lambda row: -float(row["spend"]))[:40]
+        for row in out:
+            row["spend"] = float(row.get("spend") or 0)
+        return out
+    queue = lane_policy.written_queue(written_links("last-chance"), rules.get("last_chance"))
+    return {"queue": queue, "day": rows(24), "week": rows(168)}
+
+# What the presiding lane `lead` has
+# spent, per provider and per caller kind (split, review, scout). Additive (no version bump). The caller is the
+# `caller` field of the `x-litellm-spend-logs-metadata` header the single-shot callers send
+# (the caller's spend-metadata header, on its split and review calls); `model_group` is the lane and its links.
+LEAD_SQL = ("SELECT coalesce(nullif(metadata->'spend_logs_metadata'->>'caller',''), nullif(metadata->>'caller',''), '?') AS caller, " + identity.SPEND_SELECT
+            + ", count(*) AS calls, coalesce(sum(prompt_tokens), 0) AS tok_in, coalesce(round(sum(spend)::numeric, 5), 0) AS spend FROM \"LiteLLM_SpendLogs\" "
+            "WHERE (model_group = 'lead' OR model_group LIKE 'lead-fb%%') AND \"startTime\" > (now() AT TIME ZONE 'UTC') - interval '%d hours' "
+            "GROUP BY 1, " + identity.SPEND_GROUP + ";")
+LEAD_COLUMNS = ("caller", "api_base", "provider", "model", "model_id", "model_group", "status", "calls", "tok_in", "spend")
+LEAD_KINDS = {"rig-autodispatch-split": "split", "lead-review": "review", "lead-scout": "scout"}
+
+
+def lead_section(rules):
+    """usage.json `lead`: the lead providers in the lane's written order (`lane_policy.written_queue`: the head's provider first, then a marked one
+    with nothing written), and the spend of the last day and week per caller kind."""
+    def rows(hours):
+        out = provider_rows(rows_of(LEAD_SQL % hours, LEAD_COLUMNS), ("caller", "provider"))
+        out = sorted(out, key=lambda row: -float(row["spend"]))[:60]
+        for row in out:
+            row["spend"] = float(row.get("spend") or 0)
+            row["kind"] = LEAD_KINDS.get(str(row.get("caller") or ""), "other")
+        return out
+    queue = lane_policy.written_queue(written_links("lead"), rules.get("lead"))
+    return {"queue": queue, "day": rows(24), "week": rows(168)}
+
+
+def served_section(rules):
+    """usage.json `served`: per room lane, who answered its successful calls over 24 hours and 7 days - the figure the panel shows and the room
+    ladder reads (`dominant` per lane, and `serves`: whether it had enough calls and share to count; the bridge gateway client). `families` maps
+    every deployment string seen to its family, so a consumer holding only a model's name (a room's own per-model count) can name the family;
+    `min_share` is the share a model needs to count as a consumer's dominant one. The reading is `lane_served`. An unreadable log is a section
+    with the reason, never an all-clear."""
+    if lane_served is None:
+        return {"error": "lane_served.py is not installed"}
+    lanes = lane_served.room_lanes(rules)
+    day, week = lane_served.fetch(24, lanes=lanes), lane_served.fetch(168, lanes=lanes)
+    if day is None or week is None:
+        return {"error": "the spend log could not be read"}
+    return {"day": lane_served.compact(day), "week": lane_served.compact(week), "window_hours": {"day": 24, "week": 168},
+            "families": lane_served.family_map(day, week), "min_share": lane_served.MIN_SHARE}
+
+
+snapshot = {
+    "version": CONTRACT_VERSION,
+    "written": int(time.time()),
+    "history": history,
+    "failures": {"hour": failures_hour, "day": failures_day},
+    "error": error_hour or error_day,
+    "hour": {"rows": hour, "totals": totals(hour)},
+    "day": {"rows": day, "totals": totals(day)},
+    "room_share": {"hour": room_share(room_share_hour), "day": room_share(room_share_day)},
+    "last_chance": last_chance_section(rules),
+    "served": served_section(rules),
+    "lead": lead_section(rules),
+    "allowances": allowances(rules),
+    "cooldowns": router_cooldowns(),
+    "limits": {
+        # The list is the interface: the page renders whatever rows it is given, so a new provider is a
+        # change here and nothing there.
+        "rows": limits,
+        "caps": caps,
+        "paid": paid_lanes,
+        # What the dispatcher reads: the windows given as a share used, of the first basket that has any.
+        "purse": quota_rows.purse_of(quota),
+    },
+    # additive, no version bump (docs/contract.md section 2): which lanes each provider is a link of
+    "lanes": lanes(),
+    "cache_share": cache_share_section(rules),
+    "room_switches": room_switches_section(rules),
+}
+
+gateway_store.write_json(OUT, snapshot)                        # atomic: litellm-usage-push copies this file to the panel host
+day_share = snapshot["room_share"]["day"]
+print("wrote %s: %d rows in the last hour, %d in the last day, %d hours of history, %d failure kinds, "
+      "%d services, room-keyed %s of %d spend rows today (%s%%)%s"
+      % (OUT, len(hour), len(day), len(history), len(failures_day), len(snapshot["allowances"]),
+         day_share["room"], day_share["total"],
+         day_share["share_pct"] if day_share["share_pct"] is not None else "?",
+         (" (error: %s)" % snapshot["error"]) if snapshot["error"] else ""))

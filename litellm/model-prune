@@ -1,0 +1,324 @@
+#!/usr/bin/env python3
+"""Take an alias out of the live config once it has been dead for days, not once it looked dead.
+
+Removing on the first failure would have deleted the local model this morning: `agent` answered a probe with
+a 500 because ollama was loading weights, and a minute later it did arithmetic without complaint. Providers
+also go down and come back — a config that reacts to the first bad minute ends up smaller every week and
+never recovers, because nothing puts anything back.
+
+So two conditions have to hold together: the provider must state that the model is gone — a 404, a 410,
+«no such model» — and it must say so on three separate days. A timeout never counts, whatever it looks
+like: the slowest models here take minutes on a cold call, and they are the good ones.
+
+What is removed is written to the quarantine file with its date and the error, and the config is backed up
+first. Restoring is one command — `model-prune --restore <alias>` — because a model that comes back after a
+provider fixes it should not require reconstructing yaml from memory.
+
+Three things are never removed, whatever the probes say:
+  * the local floor, which is the last resort of every chain and fails only when ollama is busy;
+  * the last remaining deployment of an alias, which would turn «slow» into «no such model»;
+  * anything named in `keep` in the quarantine file, for cases the rules above do not cover.
+"""
+import argparse
+import datetime
+import json
+import os
+import subprocess
+import sys
+import urllib.error
+import urllib.request
+
+
+# One identity for every outbound request in this process. `urllib` otherwise announces
+# `Python-urllib/3.x`, which a CDN in front of a provider's API answers with 403 - Cerebras did, with a key
+# that works. Installed as the default opener so helper functions get it too.
+def _install_user_agent():
+    opener = urllib.request.build_opener()
+    opener.addheaders = [("User-Agent", "free-llm/1.0 (+https://github.com/free-llm; model routing gateway)")]
+    urllib.request.install_opener(opener)
+
+
+_install_user_agent()
+
+sys.path.insert(0, "/usr/local/lib/free-llm")
+for _base in (os.path.dirname(os.path.abspath(__file__)), "/etc/litellm"):   # the gateway's modules sit beside a checkout's tools, in /etc/litellm on a host
+    if os.path.isfile(os.path.join(_base, "provider_map.py")):
+        sys.path.insert(0, _base)
+        break
+import prune_guard                                           # noqa: E402
+import gateway_store                                         # noqa: E402  (the only writer of config.yaml and providers.yaml)
+# The gateway's env-file reader (`lib/env.py`): the one place a key or an address is read from `.env`.
+for _lib in (os.environ.get("FREE_LLM_LIB"), os.path.join(os.path.dirname(os.path.abspath(__file__)), "lib"),
+             "/usr/local/lib/free-llm"):
+    if _lib and os.path.isfile(os.path.join(_lib, "env.py")):
+        sys.path.append(_lib)
+        break
+import env                                                         # noqa: E402
+
+CONFIG = "/etc/litellm/config.yaml"
+# One literal, in the module that reads it and in the tool that writes it.
+QUARANTINE = prune_guard.QUARANTINE
+STATE = "/var/lib/model-prune/state.json"
+RUN_LOCK = "/run/model-prune.lock"                           # one run at a time: a run reads the strike counters, probes for minutes, writes them back
+LOG = "/var/log/model-prune.log"
+BASE = os.environ.get("LITELLM_URL", "http://localhost:4000").rstrip("/")
+STRIKES = int(os.environ.get("PRUNE_STRIKES", "3"))
+FIRST_TIMEOUT = int(os.environ.get("PRUNE_TIMEOUT", "30"))
+NON_CHAT = ("transcribe", "image", "image-pro", "whisper", "embed")
+
+try:
+    import yaml
+except ImportError:                                          # noqa: BLE001
+    sys.exit("python3-yaml is required")
+
+
+def log(line):
+    stamp = datetime.datetime.now().strftime("%Y-%m-%dT%H:%M:%S")
+    print(line)
+    try:
+        gateway_store.append_line(LOG, "%s %s" % (stamp, line))
+    except OSError:
+        pass
+
+
+def ask(alias, key, timeout):
+    """One real completion. The answer's content does not matter — only that something answered."""
+    body = json.dumps({"model": alias, "max_tokens": 8,
+                       "messages": [{"role": "user", "content": "ping"}]}).encode()
+    req = urllib.request.Request(BASE + "/v1/chat/completions", body,
+                                 {"Content-Type": "application/json",
+                                  "Authorization": "Bearer " + key})
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            json.load(resp)
+        return True, ""
+    except urllib.error.HTTPError as exc:
+        return False, "HTTP %s %s" % (exc.code, exc.read().decode()[:120])
+    except Exception as exc:                                 # noqa: BLE001 - recorded, not handled
+        return False, "%s %s" % (type(exc).__name__, str(exc)[:120])
+
+
+def probe(alias, key):
+    """Failure, retried once with a patient timeout: a cold model is not a dead one."""
+    ok, err = ask(alias, key, FIRST_TIMEOUT)
+    if ok:
+        return True, ""
+    ok2, err2 = ask(alias, key, max(FIRST_TIMEOUT * 6, 180))
+    return (True, "") if ok2 else (False, err2 or err)
+
+
+# What a provider says when a model has been withdrawn. These come back fast and unambiguously; anything
+# else — timeouts, 500s, rate limits — describes the moment, not the model.
+GONE_MARKERS = ("404", "410", "not found", "notfounderror", "does not exist", "no such model",
+                "unknown model", "invalid model", "model_not_found", "decommissioned", "deprecated")
+
+
+def is_gone(err):
+    """Whether the error is the provider stating the model no longer exists."""
+    low = (err or "").lower()
+    if "timeout" in low or "timed out" in low:
+        return False
+    return any(mark in low for mark in GONE_MARKERS)
+
+
+def load_state():
+    return gateway_store.read_json(STATE, {})
+
+
+def save_state(state):
+    gateway_store.write_json(STATE, state)
+
+
+def load_quarantine():
+    try:
+        with open(QUARANTINE, encoding="utf-8") as fh:
+            return yaml.safe_load(fh) or {}
+    except (OSError, ValueError):
+        return {}
+
+
+def edit_quarantine(change, why):
+    """Edit the quarantine file as it is NOW: under the plan lock, from a fresh read, installed atomically. The run reads it once at the
+    start and probes for minutes; writing that copy back whole erased a `keep:` entry added, or a `--restore`, in between. A refusal
+    (the lock held, the file not a mapping) is a sentence in the log and a non-zero exit: the config edit it records already happened."""
+    refusal = gateway_store.update_yaml(
+        QUARANTINE, change, why,
+        header="# Aliases removed by model-prune after %d failed checks on separate days in a row.\n"
+               "# To bring one back: model-prune --restore <alias>\n"
+               "# `keep:` — the aliases never to touch.\n\n" % STRIKES)
+    if refusal:
+        log("the quarantine was not updated: %s" % refusal)
+        sys.exit(1)
+
+
+def reload_litellm():
+    """LiteLLM reads the file at startup; a removal that is not reloaded has not happened. Through `litellm-reload`, the one door."""
+    done = gateway_store.reload_gateway("model-prune", now=True)
+    return "litellm-reload" if done.returncode == 0 else ""
+
+
+def drop(config, alias):
+    """Remove the alias and every reference to it from the fallback chains."""
+    kept = [e for e in config.get("model_list") or [] if e.get("model_name") != alias]
+    removed = [e for e in config.get("model_list") or [] if e.get("model_name") == alias]
+    config["model_list"] = kept
+
+    router = config.get("router_settings") or {}
+    for field in ("fallbacks", "context_window_fallbacks", "content_policy_fallbacks"):
+        chains = router.get(field)
+        if not isinstance(chains, list):
+            continue
+        rebuilt = []
+        for chain in chains:
+            if not isinstance(chain, dict):
+                rebuilt.append(chain)
+                continue
+            fixed = {k: [v for v in vs if v != alias] for k, vs in chain.items()}
+            # A chain whose primary is gone goes with it; one that merely lost a link stays.
+            fixed = {k: vs for k, vs in fixed.items() if k != alias and vs}
+            if fixed:
+                rebuilt.append(fixed)
+        router[field] = rebuilt
+    return removed
+
+
+def restore(alias):
+    with gateway_store.plan_lock():                       # the row goes back and the quarantine forgets it in one hold of the lock
+        entries = (load_quarantine().get("removed") or {}).get(alias)
+        if not entries:
+            sys.exit("'%s' is not in quarantine" % alias)
+        # The owner's own command, bringing back rows the planner once wrote: the one write here that adds, so no order check.
+        gateway_store.update_config(lambda config: config.setdefault("model_list", []).extend(entries["entries"]),
+                                    "model-prune-restore", path=CONFIG, preserve_order=False)
+        edit_quarantine(lambda data: data.update(removed={k: v for k, v in (data.get("removed") or {}).items() if k != alias}),
+                        "prune-restore")
+    log("restored from quarantine: %s (restart: %s)" % (alias, reload_litellm() or "failed"))
+
+
+def doomed_now(state, doomed, today):
+    """The removal itself: backup, drop, quarantine, verify the file still parses, reload."""
+    removed_now = {}
+
+    def take_out(cfg):
+        for alias, record in doomed:
+            removed_now[alias] = {"date": today, "error": record["last_error"], "entries": drop(cfg, alias)}
+
+    def record(data):
+        data["removed"] = dict(data.get("removed") or {}, **removed_now)
+
+    with gateway_store.plan_lock():                       # the rows leave the config and enter the quarantine in one hold of the lock
+        # A removal leaves the rest in the planner's own order; the store checks that, backs up and writes in one step.
+        gateway_store.update_config(take_out, "model-prune", path=CONFIG)
+        edit_quarantine(record, "prune")
+    for alias in removed_now:
+        state.pop(alias, None)
+    save_state(state)
+    log("removed from the config: %s (restart: %s). To bring back: model-prune --restore <alias>"
+        % (", ".join(removed_now), reload_litellm() or "failed"))
+
+
+def main():
+    parser = argparse.ArgumentParser(description="Removes aliases that have not answered for several days in a row")
+    parser.add_argument("--restore", metavar="ALIAS", help="bring an alias back from quarantine")
+    parser.add_argument("--dry-run", action="store_true", help="show the decisions, change nothing")
+    parser.add_argument("--force", metavar="ALIAS", nargs="+",
+                        help="remove now without waiting for the counter (it still checks the alias really is silent)")
+    args = parser.parse_args()
+
+    if args.restore:
+        restore(args.restore)
+        return
+
+    run_lock = gateway_store.hold_the_lock(RUN_LOCK)         # kept open until the process ends
+    if run_lock is None:
+        sys.exit("another model-prune run is in progress - a second one would overwrite its strike counters")
+
+    with open(CONFIG, encoding="utf-8") as fh:
+        config = yaml.safe_load(fh)
+    quarantine = load_quarantine()
+    keep = prune_guard.keep_aliases(quarantine)
+    local = prune_guard.local_aliases(config)
+
+    counts = {}
+    for entry in config.get("model_list") or []:
+        counts[entry.get("model_name")] = counts.get(entry.get("model_name"), 0) + 1
+
+    key = env.master_key(CONFIG)
+    if not key:
+        sys.exit("no master key found — the check is impossible")
+
+    state = load_state()
+    today = datetime.date.today().isoformat()
+    doomed = []
+
+    if args.force:
+        for alias in args.force:
+            if alias not in counts:
+                log("no such alias: %s" % alias)
+                continue
+            why = prune_guard.protected_by(alias, keep, local)
+            if why:
+                log("%s is %s — not touched even on demand" % (alias, why))
+                continue
+            ok, err = probe(alias, key)
+            if ok:
+                log("%s answers — not removing it" % alias)
+                continue
+            doomed.append((alias, {"strikes": STRIKES, "days": [today],
+                                   "last_error": "on demand: " + err}))
+        if not doomed:
+            return
+        args.dry_run = False
+        doomed_now(state, doomed, today)
+        return
+
+    for alias in sorted(counts):
+        if any(word in (alias or "") for word in NON_CHAT):
+            continue
+        ok, err = probe(alias, key)
+        record = state.get(alias) or {"strikes": 0, "days": [], "last_error": ""}
+        if not ok and not is_gone(err):
+            # Slow, overloaded, misconfigured — all worth reporting, none worth deleting. The counter is
+            # left as it is: neither a strike nor a reset, because nothing was learned about the model.
+            log("%s did not answer, but this is not \"gone\" (%s) — not counted" % (alias, err[:70]))
+            continue
+        if ok:
+            if record["strikes"]:
+                log("%s answers again — the counter is reset" % alias)
+            state[alias] = {"strikes": 0, "days": [], "last_error": ""}
+            continue
+        if today not in record["days"]:
+            record["days"].append(today)
+            record["strikes"] = len(record["days"])
+        record["last_error"] = err
+        state[alias] = record
+        log("%s is not answering (%d/%d, days: %s): %s"
+            % (alias, record["strikes"], STRIKES, ",".join(record["days"][-STRIKES:]), err[:90]))
+        if record["strikes"] >= STRIKES:
+            # The last-route guard is now asked of the aliases that would remain, which is what
+            # this tool's own docstring always claimed it asked. The old test additionally
+            # required the alias to have a single deployment, so a lone alias with two of them
+            # slipped past it. Neither test can fire against a config with dozens of aliases, so
+            # this changes nothing here - and where they differ, refusing is the safe side.
+            why = prune_guard.refusal(alias, [name for name in counts if name != alias],
+                                      keep, local)
+            if why:
+                log("  but %s is %s — left alone" % (alias, why))
+            else:
+                doomed.append((alias, record))
+
+    if not doomed:
+        save_state(state)
+        return
+
+    if args.dry_run:
+        log("would remove: %s" % ", ".join(a for a, _ in doomed))
+        return
+
+    doomed_now(state, doomed, today)
+
+
+try:
+    main()
+except gateway_store.PlanBusy as busy:                            # the planner's run outlasted the wait: a sentence, not a traceback
+    sys.exit("model-prune: nothing was changed - %s" % busy)

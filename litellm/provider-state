@@ -1,0 +1,883 @@
+#!/usr/bin/env python3
+"""Write down what is true about each provider, so a panel does not have to guess it from traffic.
+
+The providers page called a provider "not added" whenever it had no calls today. That is wrong in the one
+case that matters: a key was just entered, nothing has routed to it yet, and the page says the key is not
+there. Somebody adds it again. And again.
+
+The panel cannot know better on its own - the keys live here and it reads a mirror - so this writes the
+facts, and the carrier copies them across:
+
+    key_present    is there a non-empty value for the provider's env variable (**names only, never values**)
+    paid_on        does the policy have paid requests switched on for it
+    in_catalogue   how many of its models the catalogue knows
+    calls / failed today, and the last error class, from the spend log
+    state          not_added | waiting | working | failing, decided here rather than in a page: failing when today's calls all failed,
+                   or when the last hour's did (`recent_failure`) - a morning's answers do not keep a provider working all day
+
+`waiting` is the honest state for "the key is in and nothing has used it yet" - which is most of the first
+hour of a new provider's life.
+"""
+# The spend log's `startTime` is naive UTC while this database's session is local time (+03).
+# Every window over that column therefore uses `(now() at time zone 'UTC')`:
+# with a bare `now()` the last 30 minutes selected 0 rows while 300 requests
+# were in it, and "today" began at 21:00 the previous day.
+import argparse
+import io
+import json
+import os
+import re
+import subprocess
+import urllib.error
+import urllib.request
+import sys
+import time
+
+for _base in (os.path.dirname(os.path.abspath(__file__)), "/usr/local/lib/free-llm", "/etc/litellm"):
+    if os.path.isfile(os.path.join(_base, "provider_map.py")):
+        sys.path.insert(0, _base)
+        break
+import provider_map                                                # noqa: E402
+import identity                                                    # noqa: E402  (the spend log's provider column is named there)
+import day_window                                                  # noqa: E402  (a provider's day: its registry `adapter.day_zone`, UTC by default)
+import quota_state                                                 # noqa: E402
+import gateway_store                                               # noqa: E402  (the one door to the JSON stores)
+sys.path.append("/usr/local/lib/free-llm")
+import tool_probe                                                  # noqa: E402  (the probe-spend ledger and the bench store have one owner)
+import lane_policy                                                 # noqa: E402
+# The consumer's notice hook (`lib/notify.py`): the gateway tells nobody by itself, it runs the hook FREE_LLM_NOTIFY names.
+for _lib in (os.environ.get("FREE_LLM_LIB"), os.path.join(os.path.dirname(os.path.abspath(__file__)), "lib"),
+             "/usr/local/lib/free-llm"):
+    if _lib and os.path.isfile(os.path.join(_lib, "notify.py")):
+        sys.path.append(_lib)
+        break
+import notify as hook                                              # noqa: E402
+import env                                                         # noqa: E402  (lib/env.py, beside notify.py: the one reader of `.env`)
+try:
+    import key_health                                             # noqa: E402  (is the KEY the problem: the one table and the episode of a provider)
+except ImportError:                                                # pragma: no cover - a partial install: no key verdicts, everything else still runs
+    key_health = None
+try:
+    import quota_gate                                              # noqa: E402  (the ONE derivation of "spent until a reset": quota-state, a 402, a pause)
+except Exception:                                                  # noqa: BLE001 - without it only the quota state's own windows say a provider is spent
+    quota_gate = None
+try:
+    import free_tier                                               # noqa: E402  (a free tier behind a card or a top-up: which models, which limits)
+except Exception:                                                  # noqa: BLE001 - without it a probe asks with the catalogue's first model
+    free_tier = None
+try:
+    import plan_limits                                             # noqa: E402  (a model ONE account refuses: the one reading, and the store the planner reads)
+except Exception:                                                  # noqa: BLE001 - without it every failure counts against the account, as before
+    plan_limits = None
+PROBE_TRIES = 3                    # models one probe may ask when the first ones are refused by the account (each refusal is filed)
+PROBE_SECONDS = 120                # one probe call's patience: a reasoning free model thinks for over a minute before its first answer (measured 2026-11-05: 200 after >60 s)
+
+# One identity for every outbound request in this process. `urllib` otherwise announces
+# `Python-urllib/3.x`, which a CDN in front of a provider's API answers with 403 - Cerebras did, with a key
+# that works. Installed as the default opener so helper functions get it too.
+def _install_user_agent():
+    opener = urllib.request.build_opener()
+    opener.addheaders = [("User-Agent", "free-llm/1.0 (+https://github.com/free-llm; model routing gateway)")]
+    urllib.request.install_opener(opener)
+
+
+_install_user_agent()
+
+REGISTRY = os.environ.get("PROVIDER_REGISTRY", "/etc/litellm/providers-registry.json")
+POLICY = "/etc/litellm/providers.yaml"
+ENV_FILE = "/etc/litellm/.env"
+CATALOGUE = gateway_store.store_path("model-catalog")
+OUT = gateway_store.store_path("providers-state")
+# This probe answers "is the provider itself reachable", direct - a direct call spends a real, account-level quota that
+# `model-daily-cap`'s cap check cannot see (measured 2026-09-14, llm7). What a direct probe spent goes to the ledger through
+# `tool_probe.record_probe_spend` - the one writer.
+
+
+def say(text):
+    print(text)
+    sys.stdout.flush()
+
+
+def env_present():
+    """Which variables have a non-empty value. Names only - a value never leaves this host."""
+    out = set()
+    try:
+        for line in io.open(ENV_FILE, encoding="utf-8"):
+            if "=" not in line or line.strip().startswith("#"):
+                continue
+            name, _, value = line.partition("=")
+            if value.strip().strip('"').strip("'"):
+                out.add(name.strip())
+    except OSError:
+        pass
+    return out
+
+
+def policy_doc():
+    """The policy with the old views `lanes:` implies laid over it; {} when it cannot be read."""
+    try:
+        import yaml
+        return lane_policy.normalise(yaml.safe_load(io.open(POLICY, encoding="utf-8").read()) or {})
+    except Exception:                                             # noqa: BLE001
+        return {}
+
+
+def paid_map(pol=None):
+    data = policy_doc() if pol is None else pol
+    return lane_policy.paid_switches(data)
+
+
+def recommended(basket, pol, stores, now):
+    """What the orchestrator recommends for this provider's two price classes (`lane_policy.recommend_for`, the one recommender), published
+    for the panel's card; None when it cannot be worked out."""
+    try:
+        return lane_policy.recommend_for(basket, pol, stores, now)
+    except Exception:                                             # noqa: BLE001 - no recommendation is not a broken card
+        return None
+
+
+def tools_by_basket():
+    """`{basket: summary}` of how each provider's models stand on tool calling - measured (the gateway bench, or the one probe that made
+    an inherited model call a tool), inherited from the same model elsewhere and not yet shown, refused - from
+    `capability_carry.tools_summary`, for the card. {} when the module, the catalogue or the store is not there."""
+    try:
+        for base in ("/etc/litellm", os.path.dirname(os.path.abspath(__file__))):
+            if base not in sys.path:
+                sys.path.insert(0, base)
+        import capability_carry
+        import plan_limits
+        catalogue = gateway_store.read_json(CATALOGUE, {})
+        bench = capability_carry.bench_verdict(tool_probe.load_store())
+    except Exception:                                             # noqa: BLE001
+        return {}
+    limits, now, out = plan_limits.load(), time.time(), {}
+    for basket, rows in (catalogue.get("models") or {}).items():
+        summary = capability_carry.tools_summary(rows if isinstance(rows, list) else [], basket, limits, now, bench)
+        if summary:
+            out[basket] = summary
+    return out
+
+
+def spent_providers(now):
+    """`{provider: (until, why, free_only)}` - every provider the gateway holds out until a known reset, from the quota gate's own
+    derivation (a spent window in quota-state.json, an allowance a 402 says is spent, a pause in the policy). One reading for the card
+    and for the gate, so the card cannot call a provider failing for what the gate calls a spent allowance. `{}` without the module."""
+    try:
+        return quota_gate.spent_now(now) if quota_gate is not None else {}
+    except Exception:                                             # noqa: BLE001 - no reading, no verdict
+        return {}
+
+
+def quota_of(item, rows, now, spent=None):
+    """The `quota` object of a provider's row, for the card: what `quota-watch` last read for its basket
+    (`quota-state.json`), the same shape for every provider; `spent` / `spent_until` / `spent_why` say whether the allowance is used
+    up until a known reset, from `spent_providers` (the quota gate's derivation: it covers a provider with no windows of its own, one a
+    402 says is spent). None when neither the state nor the gate knows the provider. Public fields only."""
+    basket = item.get("allowance") or item["id"]
+    row = (rows or {}).get(basket) or {}
+    gate = (spent or {}).get(quota_gate._name(basket)) if quota_gate is not None else None
+    if not row and not gate:
+        return None
+    threshold = (((item.get("adapter") or {}).get("quota") or {}).get("scarce_monthly"))
+    hit = quota_state.spent(row, now) if row else None
+    hit = gate or hit
+    keep = ("kind", "unit", "percent", "left", "limit", "reset", "status", "free_only", "estimated", "day_used", "day_budget", "hold_kind", "used", "source", "source_why", "unpriced_calls")
+    # paced: held only by today's share of a longer window (the quota state's own verdict, no 402, pause or 429 hold beside it)
+    paced = bool(hit and row and quota_state.paced(row, now) and (not gate or abs(float(gate[0]) - float(quota_state.spent(row, now)[0])) < 1))
+    return {"billing": row.get("billing"), "scarce": quota_state.is_scarce(row, threshold, now) if row else False,
+            "spent": bool(hit), "spent_until": hit[0] if hit else None, "spent_why": hit[1] if hit else "",
+            "spent_scope": quota_state.scope(hit) if hit else None,      # `free` (a free band), `paid` (money or a paid budget: the free models are not held) or `all`
+            "spent_kind": "paced" if paced else None,
+            "per_day": quota_state.per_day(row) if row else None, "plan": row.get("plan"), "read_at": row.get("read_at"),
+            "windows": [{key: window.get(key) for key in keep} for window in quota_state.windows_of(row)]}
+
+
+def catalogue_counts():
+    data = gateway_store.read_json(CATALOGUE, {})
+    return {basket: len(items) for basket, items in (data.get("models") or {}).items()
+            if isinstance(items, list)}
+
+
+def live_deployments():
+    """The live config's `model_list` (what `identity.of_spend` joins a row's `model_id` to and `identity.of_route` reads a route by), or []."""
+    try:
+        import yaml
+        return (yaml.safe_load(io.open("/etc/litellm/config.yaml", encoding="utf-8").read()) or {}).get("model_list") or []
+    except Exception:                                             # noqa: BLE001 - the rows' own endpoints still say most of it
+        return []
+
+
+RECENT_SECONDS = 3600              # the window a provider's state is judged in when it had answers earlier in its day
+RECENT_MIN_FAILED = 3              # failures in that window, none answered, that make it failing (one 402 "budget exhausted" is enough)
+# The columns of one spend-log group: `identity.SPEND_SELECT` (who it was spent at: `bucket_by`), the count and the error text. The
+# 402 window (`|` replaced) is the seventh; the last (the whole text) is rejoined on read.
+SPEND_FIELDS = ("api_base", "provider", "model", "model_id", "model_group", "status", "count", "sample")
+
+
+def spend_query():
+    """The spend groups of a window: `identity.SPEND_SELECT` (the columns every reader of who a row was spent at takes, `status` as `success` or
+    `failure`), the count, the 402 window and the whole metadata text."""
+    sample = "replace(cast(metadata as text), '|', ' ')"
+    return ("select " + identity.SPEND_SELECT + ", count(*), "
+            "max(case when cast(metadata as text) ~ '(^|[^0-9])402([^0-9]|$)' "
+            "then substr(%s, greatest(1, position('402' in %s) - 300), 900) end), "
+            "max(coalesce(cast(metadata as text), '')) "
+            "from \"LiteLLM_SpendLogs\" where \"startTime\" >= @SINCE@ "
+            "group by " + identity.SPEND_GROUP + ";") % (sample, sample)
+
+
+def spend_fields(parts):
+    """One group of `spend_query` as `{field: text}` plus `detail` (the metadata text, `|` restored), or None for a line that is not one."""
+    if len(parts) < len(SPEND_FIELDS):
+        return None
+    row = {name: parts[index].strip() for index, name in enumerate(SPEND_FIELDS)}
+    row["detail"] = "|".join(parts[len(SPEND_FIELDS):]).strip()
+    return row
+
+
+def tally(found, bucket_of):
+    """`{bucket: {"calls", "failed", "last_error", ...}}` of the spend groups `found` (`spend_fields` rows): a row the gateway answered itself
+    (no deployment chosen, no address called: `provider_map.spend_upstream`) is no call of any provider and is not counted."""
+    out = {}
+    for fields in found:
+        if fields is None or not provider_map.spend_upstream(fields):
+            continue
+        route, status, count, sample, detail = fields["model"], fields["status"], fields["count"], fields["sample"], fields["detail"]
+        bucket = bucket_of(fields)
+        row = out.setdefault(bucket, {"calls": 0, "failed": 0, "last_error": ""})
+        try:
+            number = int(count)
+        except ValueError:
+            continue
+        row["calls"] += number
+        if status != "success" and refused_model(detail):
+            # The account answered that it does not serve THIS model (a 402 "not included in your plan", a 400 "no provider"): a fact
+            # about the model, not the account - counted apart, and its words are not the account's last error, so the account is
+            # judged by the calls of the models it serves (the gateway's quota gate refuses the model itself, `plan_limits.refuse`).
+            row["failed"] += number
+            row["model_refused"] = row.get("model_refused", 0) + number
+            row.setdefault("refused_models", []).append(route.split("/")[-1])
+            continue
+        if status != "success":
+            row["failed"] += number
+            if not sample and quota_gate is not None:
+                own = quota_gate.own_words(error_message(detail))     # this call's own answer, not the fallbacks' tail (other accounts' words)
+                if quota_gate.spent_month(own):     # a monthly allowance used says so with no 402 (a trial key's 500): its words are the sample
+                    sample = own
+            if sample and not row.get("error_text"):
+                row["error_text"] = " ".join(sample.split())[:600]
+            if detail and not row["last_error"]:
+                # The class, not the whole payload: `429`, `402`, `401` is what a reader needs.
+                for code in ("402", "401", "403", "404", "429", "500", "503"):
+                    if code in detail:
+                        row["last_error"] = "HTTP " + code
+                        break
+                else:
+                    row["last_error"] = detail[:60]
+    return out
+
+
+def bucket_by(deployments, known):
+    """The bucket of one spend group (`spend_fields`): the account `identity.of_spend` names (its endpoint, else its non-generic route, else where its
+    deployment answered - `known`, the endpoints the answered rows prove, since a failed row's own address is the last link's - else the deployment its
+    `model_id` joins to), else the one provider the live config carries its route at (`identity.of_route`), else `unknown`. Never the head of a route
+    by itself: that was wrong for every OpenAI-compatible provider, and by a lane's name a row read as whichever provider the config listed last."""
+    registry = provider_map.load().registry
+
+    def bucket_of(fields):
+        who = identity.of_spend(registry, fields, deployments, known)
+        if not identity.spend_account(who) and not who.lane:
+            who = identity.of_route(registry, fields["model"], deployments)
+        return identity.spend_account(who) or "unknown"
+    return bucket_of
+
+
+def spend_today(now=None):
+    """Per provider: successes, failures and the last error text, in the provider's own day so far (`day_window`), and the same of the last
+    RECENT_SECONDS under `recent` (`recent_failure` judges by it)."""
+    url = ""
+    try:
+        for line in io.open(ENV_FILE, encoding="utf-8"):
+            if line.startswith("DATABASE_URL="):
+                url = line.split("=", 1)[1].strip().strip('"')
+    except OSError:
+        pass
+    match = re.match(r".*://([^:]+):([^@]+)@([^:/]+):?(\d*)/(\S+)", url or "")
+    if not match:
+        return {}, "no spend log configured"
+    user, password, host, port, database = match.groups()
+    query = spend_query()
+    errors = []
+
+    def fetch(since):
+        result = subprocess.run(["psql", "-h", host, "-p", port or "5432", "-U", user, "-d", database,
+                                 "-tAc", query.replace("@SINCE@", day_window.since_sql(since))], capture_output=True, text=True,
+                                env={"PGPASSWORD": password, "PATH": "/usr/bin:/bin"}, timeout=180)
+        if result.returncode:
+            errors.append((result.stderr or "").strip()[:100])
+            return None
+        return [fields for fields in (spend_fields(line.split("|")) for line in result.stdout.splitlines()) if fields is not None]
+
+    now = time.time() if now is None else now
+    known = {}
+
+    def fetch_known(since):
+        rows = fetch(since)
+        known.update(identity.known_endpoints(rows or []))
+        return rows
+    bucket_of = bucket_by(live_deployments(), known)
+    # each row counts in ITS provider's day: the query runs once per distinct day start (two with one non-UTC provider)
+    found, readable = day_window.by_day(fetch_known, bucket_of, now)
+    if not readable and not found:
+        return {}, errors[0] if errors else ""
+    out = tally(found, bucket_of)
+    for bucket, row in tally(fetch_known(now - RECENT_SECONDS) or [], bucket_of).items():
+        out.setdefault(bucket, {"calls": 0, "failed": 0, "last_error": ""})["recent"] = row
+    return out, ""
+
+
+def recent_failure(row):
+    """The note for a provider whose calls of the last RECENT_SECONDS all failed, else '': at least RECENT_MIN_FAILED of them, or one whose 402 says
+    the account's budget is spent (`quota_gate.spent_budget`, the reading that holds the account at the gateway at once). A day's totals kept a
+    provider `working` all day on its morning: measured 2026-11-05, one account answered 390 calls, then from 08:21 UTC only 402 "API budget
+    exhausted" (58 in the next hour, 129 in the busiest), and its card and the planner's pause read it working until midnight. Calls refused for a
+    model outside the account's plan are the model's, not the account's (`refused_model`)."""
+    recent = (row or {}).get("recent") or {}
+    refused = int(recent.get("model_refused") or 0)
+    calls, failed = int(recent.get("calls") or 0) - refused, int(recent.get("failed") or 0) - refused
+    if calls <= 0 or failed < calls:
+        return ""
+    words = "%s %s" % (recent.get("last_error") or "", recent.get("error_text") or "")
+    if failed < RECENT_MIN_FAILED and not (quota_gate is not None and quota_gate.spent_budget(words)):
+        return ""
+    return "all %d call(s) of the last %d minutes failed%s" % (calls, RECENT_SECONDS // 60,
+                                                              (" (%s)" % recent["last_error"]) if recent.get("last_error") else "")
+
+
+def served_state(row):
+    """`(state, note, row)` of a provider that holds a key and served calls today, by the spend log alone (`spend_today`'s row): `failing` when
+    today's calls all failed, or the last hour's did (`recent_failure`: the note says so, and the row returned carries that hour's last error and
+    402 words, which the card, `quota_gate.quota_402` and the planner's pause read); else `working`."""
+    refused = int(row.get("model_refused") or 0)
+    served_calls, served_failed = int(row.get("calls") or 0) - refused, int(row.get("failed") or 0) - refused
+    if served_failed and served_failed >= served_calls:
+        return "failing", "", row
+    lately = recent_failure(row)
+    if not lately:
+        return "working", "", row
+    recent = row["recent"]
+    return "failing", lately, dict(row, last_error=recent.get("last_error") or row.get("last_error"),
+                                   error_text=recent.get("error_text") or row.get("error_text"))
+
+
+def error_message(detail):
+    """The `error_information.error_message` of one failed spend-log group's metadata, else the text itself."""
+    try:
+        return str(((json.loads(detail) or {}).get("error_information") or {}).get("error_message") or "")
+    except Exception:                                             # noqa: BLE001 - not JSON: the words alone
+        return str(detail or "")
+
+
+def refused_model(detail):
+    """`plan_limits.model_refusal` of one failed spend-log group's metadata: its `error_information` code and message, else the text."""
+    if plan_limits is None:
+        return ""
+    try:
+        info = (json.loads(detail) or {}).get("error_information") or {}
+        return plan_limits.model_refusal(info.get("error_code"), info.get("error_message"))
+    except Exception:                                             # noqa: BLE001 - not JSON: the words alone
+        return plan_limits.model_refusal(None, detail)
+
+
+def refusal_402(*texts):
+    """`{"kind", "billing_url", "reason"}` (`quota_gate.classify_402`) when any of the texts carries a 402, or words that say a monthly allowance
+    is used (`quota_gate.spent_month`, whatever the status: a trial key's "limited to 1000 API calls / month" arrived as a 500), else None."""
+    text = " ".join(str(t or "") for t in texts)
+    if quota_gate is None or not (re.search(r"(^|[^0-9])402([^0-9]|$)", text) or quota_gate.spent_month(text)):
+        return None
+    return quota_gate.classify_402(text)
+
+
+def needs_owner_text(*texts):
+    found = refusal_402(*texts)
+    return bool(found and found["kind"] == "needs_owner")
+
+
+def tier_first(item, ids):
+    """The catalogue ids with the models a free tier behind a card covers first (see `free_tier.probe_first`)."""
+    if free_tier is None:
+        return ids
+    return free_tier.probe_first(ids, free_tier.spec_of(item))
+
+
+def probe(item, basket, catalogue_ids):
+    """One ten-token completion, to turn "waiting" into an answer. Returns (ok, note)."""
+    return probe_full(item, basket, catalogue_ids)[:2]
+
+
+def probe_full(item, basket, catalogue_ids):
+    """`probe`, and as a third value what a refusal said: `(status, body text)`, else None. Returns (ok, note, refusal).
+
+    The first catalogue model the account has not refused is asked (`catalogue_ids` in their order); `basket` attributes the tokens
+    (`record_probe_spend`) and files a refusal of one model (`plan_limits.refuse`).
+    """
+    base = item.get("api_base")
+    if str(base or "").startswith("os.environ/"):
+        # The registry may name the base by its env var, as config.yaml does (Cloudflare's holds the account id).
+        base = env.env_value(str(base).split("/", 1)[1], ENV_FILE)
+    if not base:
+        return None, "", None
+    if not catalogue_ids:
+        return None, "no model to ask with", None
+    key = ""
+    for name in item.get("env") or []:
+        key = env.env_value(name, ENV_FILE)
+        if key:
+            break
+    if not key and item.get("secret") is not False:
+        return None, "", None
+    # A model the account refuses (a 402 "not included in your plan", a 400 "no provider") says nothing about the account: it is
+    # not asked, and a refusal of that kind met here is filed (`plan_limits.refuse`) and the next model is asked, PROBE_TRIES at most.
+    owner = provider_map.env_of(basket) if plan_limits is not None else None
+    store = plan_limits.load() if owner else None
+    now = time.time()
+    models = [m for m in catalogue_ids if not (store and plan_limits.unusable(plan_limits.row_for(store, owner, m, now), now))]
+    if not models:
+        return None, "the account refuses every catalogued model it was asked", None
+    result = (None, "", None)
+    for model in models[:PROBE_TRIES]:
+        result = ask_once(base, key, model, basket)
+        why = plan_limits.model_refusal(*result[2]) if owner and result[2] else ""
+        if not why:
+            return result
+        plan_limits.update(lambda rows, model=model, why=why: plan_limits.refuse(rows, owner, model, basket, why, now))
+        say("  %s: the account refuses %s (%s) - filed, the next model is asked" % (basket, model, why[:80]))
+    return result
+
+
+def ask_once(base, key, model, basket):
+    """One ten-token completion of `model` at `base`: `(ok, note, refusal)` as `probe_full` returns them."""
+    body = json.dumps({"model": model, "max_tokens": 10,
+                       "messages": [{"role": "user", "content": "say ready"}]}).encode()
+    request = urllib.request.Request(base.rstrip("/") + "/chat/completions", data=body,
+                                     headers={"Content-Type": "application/json"})
+    # An endpoint that refuses a request without its session header (`400 - Request is missing <header> and cannot be routed
+    # efficiently`; measured 2026-09-13, the same three models answer 200 with it) is told by its host, in one table:
+    # `provider_map.serving_headers`. This prober once lacked it and so called a paid account dead.
+    for name, value in provider_map.serving_headers(base).items():
+        request.add_header(name, value)
+    if key:
+        request.add_header("Authorization", "Bearer " + key)
+    try:
+        with urllib.request.urlopen(request, timeout=PROBE_SECONDS) as response:
+            answer = json.load(response)
+        text = ((answer.get("choices") or [{}])[0].get("message") or {}).get("content")
+        tool_probe.record_probe_spend(basket, (answer.get("usage") or {}).get("total_tokens"))
+        return True, (("answered: %s" % str(text)[:40]) if text else "answered with no text"), None
+    except urllib.error.HTTPError as error:
+        detail, raw = "", b""
+        try:
+            raw = error.read() or b""
+            payload = json.loads(raw.decode("utf-8", "replace"))
+            detail = str((payload.get("error") or payload).get("message") or "")[:70]
+        except Exception:                                         # noqa: BLE001
+            detail = ""
+        words = raw.decode("utf-8", "replace")
+        if raw and (error.code == 402 or (quota_gate is not None and quota_gate.spent_month(words))):
+            # The whole refusal, not 70 characters: what a 402 asks for (a payment method, a billing page) is in its words and its
+            # URL, and the card must say it (`quota_gate.classify_402`); so is a monthly allowance that is used, whatever its status.
+            return False, "HTTP %s - %s" % (error.code, " ".join(words.split())[:500]), (error.code, words[:2000])
+        return False, ("HTTP %s%s" % (error.code, (" - " + detail) if detail else "")), (error.code, raw.decode("utf-8", "replace")[:2000])
+    except Exception as error:                                    # noqa: BLE001
+        return False, str(error)[:70], None
+
+
+def catalogue_ids_for(basket, paid_on=None):
+    """The catalogue ids of `basket` in the order a probe should ask them: the models marked free first, then the ones the catalogue
+    does not price (`free` unknown), and the priced ones (`free` False) only when the provider's paid switch is on - a probe of a
+    priced model on a free-only account answers 402 for the balance and says nothing about the account. `paid_on` None reads the policy."""
+    data = gateway_store.read_json(CATALOGUE, {})
+    items = [i for i in (data.get("models") or {}).get(basket) or [] if isinstance(i, dict) and i.get("id")]
+    if paid_on is None:
+        paid_on = bool(paid_map().get(basket))
+    free = [str(i["id"]) for i in items if i.get("free") is True]
+    unknown = [str(i["id"]) for i in items if i.get("free") is None]
+    priced = [str(i["id"]) for i in items if i.get("free") is False] if paid_on else []
+    return free + unknown + priced
+
+
+def local_endpoint_state(item):
+    """(state, note) for a provider that runs on this machine. `None` when it is not a local one."""
+    if item.get("class") != "local":
+        return None, ""
+    base = item.get("api_base") or ""
+    for name in item.get("env") or []:
+        value = env.env_value(name, ENV_FILE)
+        if value:
+            base = value
+            break
+    if not base:
+        return "not_added", "no endpoint configured: give it the URL of the local server"
+    detail = "nothing answered"
+    for path in ("/api/tags", "/models", "/v1/models"):
+        try:
+            with urllib.request.urlopen(base.rstrip("/") + path, timeout=6) as response:
+                payload = response.read(65536)
+        except urllib.error.HTTPError as error:
+            # A wrong path is not a refusal: Ollama answers 404 at `/models` and lists at `/api/tags`.
+            if error.code in (404, 405):
+                detail = "HTTP %s at %s" % (error.code, path)
+                continue
+            return "failing", "HTTP %s at %s" % (error.code, path)
+        except Exception as error:                                # noqa: BLE001 - try the next path
+            detail = str(error)[:60]
+            continue
+        # It has to look like a model list. Counting `"id"` in the body called an unrelated service on
+        # port 8080 a working llama.cpp.
+        try:
+            answer = json.loads(payload.decode("utf-8", "replace"))
+        except ValueError:
+            detail = "answered at %s but not with JSON" % path
+            continue
+        models = answer.get("models") if isinstance(answer, dict) else None
+        if models is None and isinstance(answer, dict):
+            models = answer.get("data")
+        if isinstance(models, list):
+            return "working", "answers at %s with %d model(s)" % (path, len(models))
+        detail = "answered at %s with no model list" % path
+
+    return "not_added", "nothing usable at %s (%s) - the server is not running" % (base, detail)
+
+
+def connected_account_state(item):
+    """(state, note, signin) for the two device-code sign-in providers. `None` state when this is not one
+    of them - `vertex` also carries `auth: connected_account` in the registry but is a service-account
+    file to place, not a sign-in, so it is excluded by id here rather than by that field alone (matching
+    the "two members, not a generic `auth` switch" scope).
+
+    `key_present` cannot be answered by `env_present()` for either of these: both carry `env: []`, because
+    the credential is a token file on disk, not an environment variable. Without this, `key_present` would
+    read False for ever regardless of a real sign-in - which is the registry-wiring gap that still
+    had to be closed.
+    """
+    flow = provider_map.signin(item)                       # registry `adapter.signin` (the one table of sign-in providers)
+    auth_provider = flow.get("auth_provider")
+    if not auth_provider:
+        return None, "", None
+    try:
+        result = subprocess.run(["/usr/local/bin/copilot-signin", str((flow.get("verbs") or {}).get("status") or "status"), auth_provider],
+                                capture_output=True, text=True, timeout=20)
+        signin = json.loads((result.stdout or "").strip() or "{}")
+    except Exception as error:                                       # noqa: BLE001 - status must not crash us
+        return "not_added", "sign-in status unavailable: %s" % str(error)[:80], None
+    if not signin.get("ok"):
+        return "not_added", str(signin.get("error") or "sign-in status unavailable")[:100], signin
+
+    kind = signin.get("state")
+    state = {"signed-in": "working", "pending": "waiting", "no-plan": "failing",
+             "absent": "not_added"}.get(kind, "not_added")
+    if kind == "signed-in":
+        note = ("signed in as %s" % signin["account"]) if signin.get("account") else "signed in"
+    elif kind == "pending":
+        note = "waiting for the device code to be authorised"
+    elif kind == "no-plan":
+        note = str(signin.get("detail") or "signed in, but no active plan on that account")
+    else:
+        note = "not signed in"
+    return state, note, signin
+
+
+def key_fingerprints(item):
+    """The fingerprints of the key values this provider's env names hold now, the one probe uses first."""
+    return [key_health.fingerprint(env.env_value(name, ENV_FILE)) for name in item.get("env") or [] if env.env_value(name, ENV_FILE)]
+
+
+def key_check(item, basket, keys, touched, refusal, now):
+    """The key-health row of one provider that holds a key, updated in `keys` (the rows read from the store; `touched` collects
+    the baskets changed, for the write-back). Returns the row when the provider's key is held invalid, else None.
+
+      * the key was replaced (the row was learned under another fingerprint): the episode is over;
+      * a probe of this run was refused for the KEY (`refusal`): a direct call with only this key, counted as decisive;
+      * a provider already held invalid gets no traffic (the planner dropped it), so it is asked directly: an answer clears the
+        episode, another refusal of the key refreshes its words.
+    """
+    fps = key_fingerprints(item)
+    row = keys.get(basket)
+    if row and key_health.forget_changed(keys, basket, fps):
+        touched.add(basket)
+        row = None
+    if row and key_health.expired(row, now):
+        del keys[basket]                       # nothing refreshed the episode for the TTL: let real traffic test the key again
+        touched.add(basket)
+        row = None
+    if refusal is None and row and key_health.invalid(row) and fps:
+        ok, _note, refusal = probe_full(item, basket, tier_first(item, catalogue_ids_for(basket)))
+        if ok:
+            key_health.note_success(keys, basket)
+            touched.add(basket)
+            return None
+        if refusal and key_health.authenticated(*refusal):
+            key_health.note_success(keys, basket)          # refused, but not for the key: it was accepted
+            touched.add(basket)
+            return None
+    code = key_health.classify(*refusal) if refusal else None
+    if code and fps:
+        key_health.note_failure(keys, basket, fps[0], code, refusal[1], now, decisive=True)
+        touched.add(basket)
+        row = keys.get(basket)
+    return row if key_health.invalid(row) else None
+
+
+def other_keys(item, basket, keys, touched, present, now, quiet=False):
+    """`[{"slot", "name", "invalid", "code", "error"}]` for every account this provider holds whole (`key_slots.keys_held`), when it holds more
+    than one; [] otherwise. An account of several settings also names them in its slot (`settings`). The first key is judged by `key_check` (its row decides the provider's state); a second key's row (`key_health.row_id`) is
+    dropped when that key was replaced, removed or its episode went stale, and an open episode is told to the owner ONCE - the provider keeps
+    working through its other keys, so its state does not change. No value is read but to fingerprint it."""
+    key_slots = key_health.key_slots
+    if key_slots is None:                                         # a library older than several keys
+        return []
+    held = key_slots.keys_held(item, present)
+    out = []
+    for slot, name in enumerate(key_slots.key_slots(held[0]) if held else (), 1):
+        rid = key_health.row_id(basket, name)
+        row = keys.get(rid) if slot > 1 else keys.get(basket)
+        if slot > 1 and row is not None and (name not in held or row.get("key") != key_health.fingerprint(env.env_value(name, ENV_FILE)) or key_health.expired(row, now)):
+            del keys[rid]
+            touched.add(rid)
+            row = None
+        if name not in held:
+            continue
+        bad = key_health.invalid(row)
+        out.append({"slot": slot, "name": name, "invalid": bad, "code": (row or {}).get("code") if bad else None,
+                    "error": (row or {}).get("error") if bad else None})
+        if len(key_slots.required_names(item)) > 1:               # an account of several settings: their names in this slot, never a value
+            out[-1]["settings"] = [key_slots.slot_name(field, slot) for field in key_slots.required_names(item)]
+        if slot > 1 and bad and not row.get("noticed") and not quiet:
+            text = "provider %s: its key %s is rejected (%s) - the provider works through its other keys; replace or remove this one on the providers page" % (
+                item["id"], name, row.get("code") or "unauthorized")
+            if hook.notify(text, "key-health", urgent=True, kind="key-invalid-" + rid, category="models"):
+                row["noticed"] = now
+                touched.add(rid)
+    return out if len(out) > 1 else []
+
+
+def tell_owner(name, basket, row):
+    """The ONE notice of an episode (`row["noticed"]` says it was sent). True when the hook kept it or it was recorded locally."""
+    if hook.notify(key_health.notice_text(name, row), "key-health", urgent=True, kind="key-invalid-" + basket, category="models"):
+        return True
+    say("  (the notice hook did not run)")
+    return False
+
+
+def scan_keys():
+    """`--keys`: ask every provider that holds a key one question, and say which ones refuse the KEY. Writes and sends nothing."""
+    try:
+        registry = provider_map.read_registry(REGISTRY)
+    except Exception as error:                                    # noqa: BLE001
+        say("the registry could not be read: %s" % str(error)[:100])
+        return 1
+    present, flagged = env_present(), 0
+    for item in registry.get("providers") or []:
+        basket = item.get("allowance") or item["id"]
+        if item.get("secret") is False or item.get("class") == "local" or not any(name in present for name in (item.get("env") or [])):
+            continue
+        ok, note, refusal = probe_full(item, basket, tier_first(item, catalogue_ids_for(basket)))
+        code = key_health.classify(*refusal) if refusal else None
+        flagged += bool(code)
+        say("  %-16s %-8s %s" % (item["id"], "KEY BAD" if code else ("ok" if ok else "-"),
+                                  ("%s: %s" % (code, key_health.trim(key_health.message_of(refusal[1])))) if code else (note or "")[:90]))
+    say("%d provider(s) refuse their key" % flagged)
+    return 0
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument("--print", action="store_true", help="show the table and write nothing")
+    parser.add_argument("--keys", action="store_true", help="probe every provider that holds a key and say which refuse the KEY; writes nothing")
+    args = parser.parse_args()
+    if args.keys:
+        if key_health is None:
+            say("key_health.py is not installed beside this tool")
+            return 1
+        return scan_keys()
+
+    try:
+        registry = provider_map.read_registry(REGISTRY)
+    except Exception as error:                                    # noqa: BLE001
+        say("the registry could not be read: %s" % str(error)[:100])
+        return 1
+
+    present = env_present()
+    pol = policy_doc()
+    paid = paid_map(pol)
+    stores = lane_policy.fact_stores()
+    counts = catalogue_counts()
+    tools = tools_by_basket()
+    quota_rows = quota_state.load()
+    spend, spend_note = spend_today()
+    if spend_note:
+        say("  spend log: %s" % spend_note)
+
+    out = {"version": 1, "written": int(time.time()), "providers": {}}
+    keys, touched = (key_health.load() if key_health else {}), set()                       # the refusals of each provider's key (written by the gateway's hook)
+    spent_now = spent_providers(out["written"])
+    for item in registry.get("providers") or []:
+        basket = item.get("allowance") or item["id"]
+        needs_key = item.get("secret") is not False
+        # The device-code sign-in providers carry `env: []` - there is no variable to find in `.env`, so
+        # the ordinary check below would read `key_present=False` for ever regardless of a real sign-in.
+        # Ask `copilot-signin status` instead, before that check runs, so the zeroing two lines down does
+        # not also erase a working lane's traffic count.
+        signin_state, signin_note, signin = connected_account_state(item)
+        if signin_state:
+            key_present = bool(signin) and signin.get("state") == "signed-in"
+        else:
+            key_present = (not needs_key) or any(name in present for name in (item.get("env") or []))
+        row = spend.get(basket) or {}
+        if needs_key and not key_present:
+            # Traffic is attributed by the first segment of the model name, and that name is not always a
+            # provider of ours: OpenCode Zen resells under the vendors' own names, so the log holds
+            # `poolside/...` and `cohere/...` rows that belong to OpenCode. Without a key nothing of ours
+            # could have called this provider, so the counters are zero regardless of what matched.
+            row = {}
+        calls, failed = int(row.get("calls") or 0), int(row.get("failed") or 0)
+        refused = int(row.get("model_refused") or 0)       # calls refused for a model outside the account's plan: not the account's failures
+        served_calls, served_failed = calls - refused, failed - refused
+
+        note = ""
+        answers = False                    # a real call or a probe has been answered: what a free tier behind a card waits for
+        refusal = None                     # what this run's probe was refused with, for `key_check`
+        local_state, local_note = local_endpoint_state(item)
+        if signin_state:
+            # Judged by what the device-code flow answered, the same way a local provider is judged by
+            # its port rather than by an environment variable that does not exist for either kind.
+            state, note = signin_state, signin_note
+            if state == "working" and not (row.get("calls") or 0):
+                state = "waiting"
+                # Two different reasons calls are zero, and only one of them is bounded. A provider the
+                # catalogue already knows about is "first hour of its life" - the probe/traffic loop will
+                # reach it soon. A provider with zero catalogue entries (`in_catalogue: 0`, `github_copilot`
+                # measured 2026-09-15: signed in 22h+ with no route in `config.yaml` and nothing to change
+                # that) cannot ever pick up a call on its own - `waiting` for that case read exactly like
+                # the bounded kind, and an operator has no way to tell "any minute now" from "stuck until
+                # somebody presses Save" without opening `journalctl` and reading `config.yaml` by hand.
+                note = note + ("; nothing has routed here yet" if counts.get(basket, 0)
+                               else "; not yet added to the model list - press Save to route it")
+        elif local_state:
+            # A local provider is judged by its port. `key_present` is meaningless here: the variable holds
+            # a URL, and a URL in a file is not a running server.
+            state, note = local_state, local_note
+            if state == "working" and not (row.get("calls") or 0):
+                state = "waiting"
+                note = note + "; nothing has routed here yet"
+            elif state == "working" and failed and failed >= calls:
+                # The port answers, the calls do not: a runtime that refuses every load (no memory for the model) is up and useless.
+                # Measured 2026-10-05: `working`, 18 calls, 18 failed, while the planner kept placing it.
+                state = "failing"
+                note = "%s; but all %d call(s) today failed - the runtime answers and refuses the model" % (note, calls)
+            elif state == "working" and recent_failure(row):
+                state = "failing"
+                note = "%s; but %s - the runtime answers and refuses the model" % (note, recent_failure(row))
+        elif not key_present:
+            state = "not_added"
+        elif served_calls == 0:
+            # Nothing has routed here (or only to models the account refuses), so ask once: `waiting` for ever is as unhelpful as `not added`.
+            ok, note, refusal = probe_full(item, basket, tier_first(item, catalogue_ids_for(basket)))
+            if ok is False:
+                state = "failing"
+            elif ok is True:
+                state = "waiting"
+                answers = True
+                note = note or "answered a probe; nothing has routed here yet"
+            else:
+                state = "waiting"
+        else:
+            state, note, row = served_state(row)
+            if state == "working":
+                answers = served_calls > served_failed
+            elif needs_owner_text(row.get("last_error"), row.get("error_text")):
+                # Today's (or the last hour's) calls all failed with a 402 that asked for the owner (a payment method). The owner may have done
+                # it since: one probe says so, and a real call is not needed to find out.
+                ok, again = probe(item, basket, tier_first(item, catalogue_ids_for(basket)))
+                if ok:
+                    state, note, answers = "working", "answers a probe after today's 402 (%s)" % (again or "ok"), True
+        if refused:
+            note = "; ".join(part for part in (note, "%d call(s) refused for model(s) outside the account's plan: %s"
+                                               % (refused, ", ".join(sorted(set(row.get("refused_models") or []))[:4]))) if part)
+
+        held = None
+        if key_health and needs_key and key_present and not signin_state and not local_state:
+            held = key_check(item, basket, keys, touched, refusal, out["written"])
+        if held:
+            # The provider's own answers say the KEY is bad (HTTP 401, or a 403 that names the key): whatever the fallbacks made of its
+            # calls, it is not "working". The planner leaves it out and the card asks the owner for a new key, until it answers again.
+            state, answers = "key_invalid", False
+            note = "key rejected (%s): %s" % (held.get("code"), held.get("error"))
+
+        out["providers"][item["id"]] = {
+            "basket": basket,
+            "key_present": bool(key_present),
+            "needs_key": bool(needs_key),
+            "paid_on": bool(paid.get(basket)),
+            "in_catalogue": counts.get(basket, 0),
+            "calls": calls,
+            "failed": failed,
+            "last_error": note if state == "key_invalid" else (row.get("last_error") or (note if state == "failing" else "")),
+            "note": note,
+            "state": state,
+            "answers": bool(answers),
+        }
+        if key_health and needs_key and key_present and not signin_state and not local_state:
+            several = other_keys(item, basket, keys, touched, present, out["written"], quiet=args.print)
+            if several:                                # a provider with one key carries no `keys` field: its row reads as it always did
+                out["providers"][item["id"]]["keys"] = several
+        if held:
+            out["providers"][item["id"]]["key_error"] = {"code": held.get("code"), "error": held.get("error"), "since": held.get("since")}
+            if not held.get("noticed") and not args.print and tell_owner(item["id"], basket, held):
+                held["noticed"] = out["written"]               # one notice per episode: the row remembers it was said
+                touched.add(basket)
+        if state == "failing":
+            # What a 402 asks for, for the card: `error_kind` is `needs_owner` (a payment method, a card, an invoice, a billing page:
+            # only the owner can answer it) or `spent` (an allowance that comes back); the URL is the page to go to.
+            fault = refusal_402(row.get("last_error"), row.get("error_text"), note)
+            if fault:
+                out["providers"][item["id"]].update(
+                    error_kind=fault["kind"], billing_url=fault["billing_url"], owner_reason=fault["reason"],
+                    error_text=" ".join(str(row.get("error_text") or note).split())[:400])
+        if signin_state:
+            # pending|signed-in|no-plan|absent, account and age - never the token. The panel's card reads
+            # this straight off `providers-state.json` rather than a new request/result round trip.
+            out["providers"][item["id"]]["signin"] = {
+                key: value for key, value in (signin or {}).items()
+                if key in ("state", "account", "age_s", "user_code", "verification_uri",
+                          "expires_in", "elapsed_s", "detail")
+            }
+        quota = quota_of(item, quota_rows, out["written"], spent_now)
+        if quota:
+            out["providers"][item["id"]]["quota"] = quota
+        if tools.get(basket):
+            out["providers"][item["id"]]["tools"] = tools[basket]
+        rec = recommended(basket, pol, stores, out["written"])
+        if rec:
+            out["providers"][item["id"]]["recommended"] = rec
+        ceiling = lane_policy.money_ceiling(pol, basket, out["written"], entry=item)
+        if ceiling:                                    # the owner's daily money ceiling and when the provider's own day ends: the card words the end from it
+            out["providers"][item["id"]]["money_ceiling"] = ceiling
+
+    for name, row in sorted(out["providers"].items()):
+        say("  %-14s %-10s key=%-5s catalogue=%-4s %s/%s%s"
+            % (name, row["state"], "yes" if row["key_present"] else "no", row["in_catalogue"],
+               row["calls"], row["failed"],
+               ("  " + row["last_error"]) if row["last_error"] else ""))
+
+    if args.print:
+        return 0
+    if touched:
+        key_health.update(lambda rows: [rows.__setitem__(b, keys[b]) if b in keys else rows.pop(b, None) for b in touched])
+    gateway_store.write_json(OUT, out)
+    say("  written: %s" % OUT)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -1,0 +1,38 @@
+{
+  "name": "fl-orchestrate",
+  "version": "0.2.0",
+  "private": true,
+  "type": "module",
+  "main": "dist/index.js",
+  "exports": {
+    ".": "./dist/index.js",
+    "./gui-experimental": "./dist/gui-experimental.cjs"
+  },
+  "files": [
+    "dist",
+    "README.md"
+  ],
+  "scripts": {
+    "clean": "node -e \"require('node:fs').rmSync('dist',{recursive:true,force:true})\"",
+    "build:gui": "vite build",
+    "build:server": "vite build -c vite.server.config.js",
+    "build": "npm run clean && npm run build:server && npm run build:gui",
+    "prepack": "npm run build",
+    "pack": "npm pack",
+    "pretest": "node tests/suite-chain-check.js",
+    "test": "node tests/test-contracts.js && node tests/test-run-manager.js && node tests/test-assessment.js && node tests/test-settings.js && node tests/test-v2-adapter.js && node tests/test-model-routes.js && node tests/test-v2-server.js && node tests/test-capabilities.js && node tests/test-gateway-lanes.js && node tests/test-ruleset.js && node tests/test-run-store.js && node tests/test-win-tools.js && node tests/test-durable-runner.js && node tests/test-setup.js && node tests/test-gui-profile.js && node tests/test-gui-cards.js && node tests/test-gates.js && node tests/test-module-shape.js && node tests/test-errors.js && node tests/test-routes.js && node tests/test-p6.js && node tests/test-scenarios.js && node tests/test-p8.js && node tests/test-sync-local.js && node tests/test-managed-config.js && node tests/test-questions.js && node tests/test-tiers.js && node tests/test-restrictive.js && node tests/test-v2-agents.js && node tests/test-classification.js && node tests/test-classification-reask.js && node tests/test-verification.js && node tests/test-route-migration.js && node tests/test-paid-policy.js && node tests/test-eval.js && node tests/test-runner-shape.js && node tests/test-stage-timeout.js && node tests/test-orchestration-boundaries.js && node tests/test-problems.js && node tests/test-child-retry.js && node tests/test-resume-and-locks.js && node tests/test-role-stages.js && node tests/test-new-tests-fail-on-base.js && node tests/test-test-content-check.js && node tests/test-qa-explorer.js && node tests/test-security-reviewer-beside-general.js && node tests/test-package.js",
+    "sync:local": "node sync-local.js",
+    "setup": "node setup.js install",
+    "check:setup": "node setup.js check"
+  },
+  "peerDependencies": {
+    "@opencode/plugin": "^2.3.0"
+  },
+  "devDependencies": {
+    "@opencode/plugin": "2.3.0",
+    "solid-js": "^1.9.17",
+    "vite": "^7.3.7",
+    "vite-plugin-solid": "^2.11.10"
+  },
+  "description": "OpenCode Desktop 2.x plugin with GUI, configurable lane and model routing, single Task Assessment per brief, and bounded orchestration."
+}

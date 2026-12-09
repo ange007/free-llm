@@ -1,0 +1,1129 @@
+#!/usr/bin/env python3
+"""Build the quality index from BenchLM instead of copying a leaderboard by hand.
+
+The index the planner used was 23 rows typed out of artificialanalysis.ai, which has no API. It could not
+rank `deepseek-v4-pro`, `ling-3.0-flash` or `nemotron-3-nano-omni` at all, and its single number stood in for
+every kind of capability at once. BenchLM publishes ~500 models as JSON (CC BY-NC 4.0 since 2026-09; see
+LICENCE below), refreshed several times a week, with per-category scores — coding, reasoning, agentic,
+knowledge — which is what lets a tier be ranked on the dimension it actually needs:
+
+    Gemma 4 31B      overall 46   coding 18.5     <- our own benchmark gave it 1/4, which agrees
+    Nemotron 3 Ultra overall 54   reasoning 79.8  <- which is why it holds `plan` in our config
+    Gemini 3.6 Flash overall 69   coding 61.9     <- the hand-typed table said 50
+
+Output is /etc/litellm/quality-index.json, keyed by the normalised model name, holding the categories plus
+the source and date. The old format (name -> number) stays readable, so a hand-added entry still works for a
+model no leaderboard covers.
+
+The 2026-09-23 change (two hundred rated models were lost to name matching) changed four things, each measured
+on the live gateway that day:
+
+  * Every source is cached raw in /etc/litellm/ratings/<source>.json with its fetch time and its own date,
+    and the index is built from those copies. A failed download, a non-2xx, a parse error, or fewer than
+    half the rows of the previous copy keeps the previous copy and says so. Before, a BenchLM failure with
+    EvalPlus up rewrote 553 entries as ~115. A whole index under half the previous one is not written either.
+  * /etc/litellm/ratings/aliases.json: every name each key is known by, and OpenRouter's public
+    /api/v1/models (`canonical_slug`, `hugging_face_id`). `rating_match` reads it; `model-catalog` and
+    `provider-discover` use it to find the key for a deployment id.
+  * EvalPlus is kept, with its age: results.json has not changed since 2024-12-26, so every row it touches
+    carries `as_of` (or `sources: [..., "evalplus@2024-12-26"]`) and it only ever fills a gap.
+  * LMArena (Hugging Face `lmarena-ai/leaderboard-dataset`, CC BY 4.0): text coding / webdev / agent, only
+    as gap-fill, fitted onto BenchLM's scale over shared models and discounted to 0.80. Parquet needs
+    pyarrow, which lives in its own venv (/opt/free-llm-ratings) so LiteLLM's uv environment is untouched;
+    without that venv the source is skipped and the build says so.
+
+A later change (the quality index had no Artificial Analysis scores) added a fourth source:
+
+  * Artificial Analysis (AA) through OpenRouter, `GET /api/v1/benchmarks?source=artificial-analysis
+    &task_type=agentic|coding|intelligence&max_results=100`, one call per task_type (three a week; the
+    limits are 30 a minute and 500 a day). It needs any OpenRouter key: OPENROUTER_API_KEY from the
+    environment or /etc/litellm/.env, never printed. A row carries `model_permaslug`, `display_name`,
+    `intelligence_index`, `coding_index`, `agentic_index` and `pricing`; the response `meta` carries `as_of`
+    and the citation. Each call returns the top 100 of its task_type, and the three overlap (131 distinct
+    models on 2026-10-01), so the rows are merged by permaslug. A model outside every top 100 is simply not
+    in the data, and that says nothing about it: it stays as the other sources rate it, or unrated.
+    The AA direct API (artificialanalysis.ai/api/v2) is not used: no key exists, and the relay had every
+    model the planner needed (nemotron-3-super/-ultra, deepseek-v4-*, gpt-oss, glm, kimi, qwen3.8).
+
+  Scale rule (AA vs BenchLM). AA runs 0..~60 (Intelligence), 0..~82 (Coding), 0..~57 (Agentic); BenchLM
+  runs 0..100 with its own categories. The two are never averaged raw. For each of intelligence ->
+  `overall`, coding -> `coding`, agentic -> `agentic`, a least-squares line y = a*x + b is fitted over the
+  models both sources rate under the same name (exact matches only, a published BenchLM figure only, at
+  least 10 models and a > 0), and every AA figure is mapped through it onto BenchLM's scale and clamped
+  to 0..100. The shared models are all in AA's top 100 of some task_type, so the line says nothing below
+  the lowest of them: an AA figure under it is put on a straight line from the origin to the line's value
+  at that lowest figure (see aa_map; an extended line gave a 3B model AA 4.8 a BenchLM overall of 48).
+  Then, per category: BenchLM has a published figure -> the mean of it and the mapped AA
+  figure; BenchLM has none, or only one `imputed` from another benchmark -> the mapped AA figure alone
+  (AA measured it; the `imputed` mark for that category is dropped); the model is not in BenchLM -> a new
+  row from the mapped AA figures (`source: artificial-analysis`), whose `overall` is the mapped
+  intelligence index, or 0.85 x the mean of its other mapped figures when AA gives no intelligence index
+  (the raw mean is kept in `overall_raw`). If a line cannot be fitted the category is not used at all and
+  the build says so. The raw AA figures, the permaslug and the AA date stay in the row under `aa`, and
+  `sources` gains `artificial-analysis@<as_of>`.
+
+  Matching never crosses a variant or a size. A row is joined to an existing key only by an exact name
+  (permaslug, its `-YYYYMMDD` form as `-MMDD`, and, for the row that owns the bare name, the bare name),
+  and only when the variant words agree (`lite`, `mini`, `nano`, `flash`, `omni` ...) and no two parameter
+  counts differ. `super`, `ultra` and `nano` are three keys; `flash` and `flash-lite` are two; `20b` and
+  `120b` are two. When one bare name has several snapshots, the bare name belongs to the undated row if
+  there is one, else to the newest snapshot with a full `-YYYYMMDD` date, else to nobody; the dated names
+  always belong to their own snapshot. `nemotron-3-super-120b-a12b` also answers to `nemotron-3-super`
+  (a MoE size tail dropped) only when no other AA model starts with that name. An AA model that cannot
+  be placed is listed in state.json under `aa_unplaced` and printed; a catalogue id that still has no
+  rating is listed by `--unrated`.
+
+  Licence: AA data via OpenRouter is published under CC BY 4.0 (OpenRouter's statement; AA's own free
+  tier says "internal use only with attribution"; routing our own gateway is internal use). Attribution
+  is written to state.json like BenchLM's: "Source: Artificial Analysis (artificialanalysis.ai) via
+  OpenRouter (openrouter.ai/rankings), as of <as_of>".
+
+LICENCE: BenchLM's data page says CC BY-NC 4.0 and that "building a product on it requires a license".
+Routing our own gateway is non-commercial use. Whether this fetcher may ship in the public core is the
+owner's decision (the task file lists the options); this tool does not decide it.
+"""
+import argparse
+import json
+import os
+import re
+import sys
+import time
+import urllib.request
+
+for _base in (os.path.dirname(os.path.abspath(__file__)), "/usr/local/lib/free-llm", "/etc/litellm"):
+    if os.path.isfile(os.path.join(_base, "gateway_store.py")):
+        sys.path.insert(0, _base)
+        break
+import gateway_store                                               # noqa: E402  (the one door to every JSON store: read, atomic write)
+# The consumer's notice hook (`lib/notify.py`): the gateway tells nobody by itself, it runs the hook FREE_LLM_NOTIFY names.
+for _lib in (os.environ.get("FREE_LLM_LIB"), os.path.join(os.path.dirname(os.path.abspath(__file__)), "lib"),
+             "/usr/local/lib/free-llm"):
+    if _lib and os.path.isfile(os.path.join(_lib, "notify.py")):
+        sys.path.append(_lib)
+        break
+import notify as hook                                              # noqa: E402
+
+# One identity for every outbound request in this process. `urllib` otherwise announces
+# `Python-urllib/3.x`, which a CDN in front of a provider's API answers with 403 - Cerebras did, with a key
+# that works. Installed as the default opener so helper functions get it too.
+def _install_user_agent():
+    opener = urllib.request.build_opener()
+    opener.addheaders = [("User-Agent", "free-llm/1.0 (+https://github.com/free-llm; model routing gateway)")]
+    urllib.request.install_opener(opener)
+
+
+_install_user_agent()
+
+# QI_OUT / QI_RATINGS point a trial run (and the tests) at a scratch directory; unset, the live paths
+OUT = os.environ.get("QI_OUT") or gateway_store.store_path("quality-index")
+RATINGS = os.environ.get("QI_RATINGS") or "/etc/litellm/ratings"
+ENV_FILE = os.environ.get("QI_ENV_FILE") or "/etc/litellm/.env"
+CATALOG = os.environ.get("QI_CATALOG") or gateway_store.store_path("model-catalog")
+ALIASES = os.path.join(RATINGS, "aliases.json")
+STATE = os.path.join(RATINGS, "state.json")
+ARENA_PYTHON = "/opt/free-llm-ratings/bin/python"          # a venv of its own: pyarrow, nothing else
+ARENA_BASE = "https://huggingface.co/datasets/lmarena-ai/leaderboard-dataset/resolve/main/%s/latest-00000-of-00001.parquet"
+DAY = 86400
+AA_URL = "https://openrouter.ai/api/v1/benchmarks?source=artificial-analysis"
+AA_TASKS = ("agentic", "coding", "intelligence")
+# every: how often a fresh copy is worth a download; stale: past this age the copy is still used and the
+# build says it is stale. The table is the one in docs/model-rating-sources.md ("Refresh and failure").
+SOURCES = {
+    "benchlm": {"url": "https://benchlm.ai/data/models.json", "every": 0.8 * DAY, "stale": 14 * DAY,
+                "attribution": "Source: BenchLM.ai (https://benchlm.ai), CC BY-NC 4.0, retrieved {fetched}"},
+    "openrouter": {"url": "https://openrouter.ai/api/v1/models", "every": 0.8 * DAY, "stale": 7 * DAY,
+                   "attribution": "Model ids: OpenRouter /api/v1/models, retrieved {fetched}"},
+    # three calls per fetch (one per task_type), so weekly: 3 of the 500 a day, 3 of the 30 a minute
+    "artificial-analysis": {"url": AA_URL, "urls": [AA_URL + "&task_type=" + t + "&max_results=100"
+                                                    for t in AA_TASKS],
+                            "key_env": "OPENROUTER_API_KEY", "every": 6.5 * DAY, "stale": 30 * DAY,
+                            "attribution": "Source: Artificial Analysis (artificialanalysis.ai) via OpenRouter "
+                                           "(openrouter.ai/rankings), as of {source_date}"},
+    "evalplus": {"url": "https://evalplus.github.io/results.json", "every": 30 * DAY, "stale": 30 * DAY,
+                 "attribution": "EvalPlus (evalplus.github.io), results as of {source_date}"},
+    "lmarena-text": {"url": ARENA_BASE % "text_style_control", "every": 7 * DAY, "stale": 30 * DAY,
+                     "arena": "text_style_control", "keep": ("coding", "overall"),
+                     "attribution": "Source: Arena (lmarena.ai), CC BY 4.0, board of {source_date}"},
+    "lmarena-webdev": {"url": ARENA_BASE % "webdev", "every": 7 * DAY, "stale": 30 * DAY,
+                       "arena": "webdev", "keep": ("webdev",),
+                       "attribution": "Source: Arena (lmarena.ai), CC BY 4.0, board of {source_date}"},
+    "lmarena-agent": {"url": ARENA_BASE % "agent", "every": 7 * DAY, "stale": 30 * DAY,
+                      "arena": "agent", "keep": ("overall",),
+                      "attribution": "Source: Arena (lmarena.ai), CC BY 4.0, board of {source_date}"},
+}
+SHRINK = 0.5                 # a copy with fewer than half the previous rows is a broken download, not news
+CATEGORIES = ("coding", "reasoning", "agentic", "knowledge", "math", "instructionFollowing")
+
+sys.path.insert(0, "/usr/local/lib/free-llm")
+for _base in (os.path.dirname(os.path.abspath(__file__)), "/etc/litellm"):   # the gateway's modules sit beside a checkout's tools, in /etc/litellm on a host
+    if os.path.isfile(os.path.join(_base, "provider_map.py")):
+        sys.path.insert(0, _base)
+        break
+import rating_match                                               # noqa: E402
+
+
+def norm(s):
+    """The comparable part of a model name: letters and digits, everything else dropped."""
+    # `+` is a different model (`Command A+` is not `Command A`, `Command-R+` not `Command-R`); dropped
+    # with the rest of the punctuation, the two shared one key and one overwrote the other
+    s = str(s or "").lower().replace("+", "plus")
+    s = s.split("/")[-1]
+    s = re.sub(r":free$|-latest$|-instruct$|-it$", "", s)
+    return re.sub(r"[^a-z0-9.]", "", s)
+
+
+def fetch_raw(url, timeout=90, headers=None):
+    """(body bytes, Last-Modified or None). Raises on a non-2xx."""
+    req = urllib.request.Request(url, headers=dict({"User-Agent": "homelab-model-catalog/1.0"}, **(headers or {})))
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        return resp.read(), resp.headers.get("Last-Modified")
+
+
+def fetch(url):
+    return json.loads(fetch_raw(url)[0].decode())
+
+
+def api_key(var):
+    """The key named `var`: the environment first, else /etc/litellm/.env. None when there is none.
+    The value is only ever put into a request header; it is not logged or returned in an error."""
+    if os.environ.get(var):
+        return os.environ[var].strip()
+    try:
+        with open(ENV_FILE, encoding="utf-8") as fh:
+            for line in fh:
+                line = line.strip()
+                if line.startswith(var + "="):
+                    return line.split("=", 1)[1].strip().strip("\"'") or None
+    except OSError:
+        pass
+    return None
+
+
+def fetch_source(spec):
+    """(body bytes, Last-Modified or None) for one source. A source with `urls` is several calls whose
+    answers are kept together as {task_type: document}; one failing call fails the whole fetch."""
+    if not spec.get("urls"):
+        return fetch_raw(spec["url"])
+    key = api_key(spec["key_env"]) if spec.get("key_env") else None
+    if spec.get("key_env") and not key:
+        raise RuntimeError("no %s in the environment or %s" % (spec["key_env"], ENV_FILE))
+    headers = {"Authorization": "Bearer " + key} if key else {}
+    docs = {}
+    for url in spec["urls"]:
+        task = url.split("task_type=")[1].split("&")[0]
+        try:
+            body, _lm = fetch_raw(url, headers=headers)
+        except Exception as e:                                   # noqa: BLE001 - rewritten without the URL
+            raise RuntimeError("%s: %s %s" % (task, type(e).__name__, str(e)[:60]))
+        docs[task] = json.loads(body.decode())
+        time.sleep(0.5)                                          # 30 a minute is the relay's limit
+    return json.dumps(docs).encode(), None
+
+
+def _arena_rows(body, keep):
+    """Parquet bytes -> the rows we keep, through the venv that has pyarrow. Raises when it cannot."""
+    if not os.path.exists(ARENA_PYTHON):
+        raise RuntimeError("no pyarrow venv at %s (install: uv venv %s && uv pip install --python %s "
+                           "pyarrow)" % (ARENA_PYTHON, os.path.dirname(os.path.dirname(ARENA_PYTHON)),
+                                         ARENA_PYTHON))
+    import subprocess
+    import tempfile
+    reader = ("import json, sys, pyarrow.parquet as pq\n"
+              "keep = set(sys.argv[2].split(','))\n"
+              "rows = [r for r in pq.read_table(sys.argv[1]).to_pylist() if r.get('category') in keep]\n"
+              "json.dump(rows, sys.stdout, default=str)\n")
+    with tempfile.NamedTemporaryFile(suffix=".parquet") as tmp:
+        tmp.write(body)
+        tmp.flush()
+        out = subprocess.run([ARENA_PYTHON, "-c", reader, tmp.name, ",".join(keep)],
+                             capture_output=True, timeout=120)
+    if out.returncode != 0:
+        raise RuntimeError("parquet: " + out.stderr.decode(errors="replace").strip().splitlines()[-1][:90])
+    return json.loads(out.stdout.decode())
+
+
+def _parse(name, spec, body, last_modified):
+    """(data, rows, source date) for one source's raw download."""
+    if name.startswith("lmarena"):
+        rows = _arena_rows(body, spec["keep"])
+        dates = sorted({str(r.get("leaderboard_publish_date") or "") for r in rows} - {""})
+        return rows, len(rows), (dates[-1] if dates else None)
+    doc = json.loads(body.decode())
+    if name == "artificial-analysis":
+        rows, as_of = parse_aa(doc)
+        return rows, len(rows), as_of
+    if name == "benchlm":
+        return doc, len(doc.get("items") or []), doc.get("sourceLastUpdated")
+    if name == "openrouter":
+        # only what the matcher needs: the listing carries prices and descriptions too, 740 KB of them
+        rows = [{k: m.get(k) for k in ("id", "canonical_slug", "hugging_face_id", "name")}
+                for m in (doc.get("data") or []) if m.get("id")]
+        return rows, len(rows), None
+    if name == "evalplus":
+        stamp = None
+        if last_modified:
+            try:
+                stamp = time.strftime("%Y-%m-%d", time.strptime(last_modified[5:16], "%d %b %Y"))
+            except ValueError:
+                stamp = last_modified
+        return doc, len(doc or {}), stamp
+    return doc, len(doc or {}), None
+
+
+def load_source(name, spec, force_fail=(), force_shrink=(), refetch=False):
+    """(data, meta) for one source: a fresh download if one is due and sound, else the last good copy.
+
+    Stale-not-empty, per source: a failed fetch, a parse error, or a row count under
+    half the previous copy keeps the previous copy, and `meta["status"]` says which. The index is then
+    built from copies, so one source going down takes its own contribution to "stale", not to "gone".
+    """
+    path = os.path.join(RATINGS, name + ".json")
+    prev = gateway_store.read_json(path)
+    now = time.time()
+    due = refetch or name in force_fail or name in force_shrink or not prev \
+        or now - float(prev.get("fetched_at") or 0) >= spec["every"]
+    status = "cached"
+    if due:
+        try:
+            if name in force_fail:
+                raise RuntimeError("forced failure (--force-fail)")
+            body, last_modified = fetch_source(spec)
+            data, rows, source_date = _parse(name, spec, body, last_modified)
+            if name in force_shrink:                  # a test: pretend the download came back truncated
+                if isinstance(data, dict) and "items" in data:
+                    data = dict(data, items=data["items"][:max(1, rows // 10)])
+                elif isinstance(data, list):
+                    data = data[:max(1, rows // 10)]
+                elif isinstance(data, dict):
+                    data = dict(list(data.items())[:max(1, rows // 10)])
+                rows = max(1, rows // 10)
+            if not rows:
+                raise RuntimeError("the download parsed to zero rows")
+            if prev and rows < SHRINK * float(prev.get("rows") or 0):
+                raise RuntimeError("%d rows, under half of the previous copy's %d" % (rows, prev.get("rows")))
+            prev = {"source": name, "url": spec["url"], "fetched_at": now,
+                    "fetched": time.strftime("%Y-%m-%d %H:%M", time.localtime(now)),
+                    "source_date": source_date, "rows": rows, "data": data}
+            gateway_store.write_json(path, prev)
+            status = "fetched"
+        except Exception as e:                                    # noqa: BLE001 - the failure is the news
+            why = (type(e).__name__ + " " + str(e))[:110]
+            if prev:
+                status = "kept previous copy (%s)" % why
+            else:
+                status = "unavailable (%s), no previous copy" % why
+    if not prev:
+        return None, {"source": name, "status": status, "rows": 0}
+    # Age is the data's, not our copy's: EvalPlus fetched this morning is still results from 2024-12-26.
+    # The source's own date when it gives one we can read, else the time we fetched it.
+    age = now - float(prev.get("fetched_at") or now)
+    for fmt in ("%Y-%m-%d", "%B %d, %Y"):
+        try:
+            age = max(age, now - time.mktime(time.strptime(str(prev.get("source_date")), fmt)))
+            break
+        except (TypeError, ValueError, OverflowError):
+            continue
+    meta = {"source": name, "status": status, "rows": prev.get("rows"), "fetched": prev.get("fetched"),
+            "source_date": prev.get("source_date"), "age_days": round(age / DAY, 1),
+            "stale": age > spec["stale"]}
+    meta["attribution"] = spec["attribution"].format(fetched=(prev.get("fetched") or "")[:10],
+                                                     source_date=prev.get("source_date") or "?")
+    return prev.get("data"), meta
+
+
+def from_benchlm(doc, names=None):
+    """Every model as {overall, coding, reasoning, ...}, keyed by each name it is known by.
+
+    The score is `scores.displayScore`, not the top-level `displayScore`: the two differ (45.9 against 56
+    for gpt-oss-120b on 2026-09-22) and the nested one is what the categories are consistent with.
+    `names` collects every name a key answers to, for the matcher's family step.
+    """
+    out, updated = {}, doc.get("sourceLastUpdated")
+    for r in doc.get("items") or []:
+        sc = r.get("scores") or {}
+        cats = sc.get("displayCategoryScores") or {}
+        overall = sc.get("displayScore") or r.get("displayScore")
+        if overall is None:
+            continue
+        entry = {"overall": round(float(overall), 1), "source": "benchlm", "updated": updated}
+        for c in CATEGORIES:
+            if cats.get(c) is not None:
+                entry[c] = round(float(cats[c]), 1)
+        # evidence level and release, for the matcher's choice between snapshots and for a later weighting;
+        # `supported` is 130 of 505 rows, `estimated` 102, none 273 (2026-09-22 build)
+        if r.get("evidenceStatus"):
+            entry["evidence"] = r["evidenceStatus"]
+        if r.get("releaseDate"):
+            entry["released"] = r["releaseDate"]
+        if (r.get("family") or {}).get("familyKey"):
+            entry["family_key"] = r["family"]["familyKey"]
+        # a model answers to several names; index all of them so provider ids match something
+        known = [r.get(f) for f in ("slug", "canonicalModelKey", "model") if r.get(f)]
+        for field in ("slug", "canonicalModelKey", "model"):
+            key = norm(r.get(field))
+            if key and (key not in out or len(entry) > len(out[key])):
+                out[key] = entry
+                if names is not None:
+                    names[key] = list(known)
+    return out
+
+
+# For each category, the benchmarks worth using when the rollup is missing, best coverage first.
+FALLBACK_BENCH = {
+    "agentic": ["aaAgenticIndex", "tau2Bench", "terminalBench2", "mcpAtlas", "bfclV4"],
+    "coding": ["aaCodingIndex", "sweVerified", "liveCodeBenchV5", "aaSciCode"],
+    "reasoning": ["lcr", "aaGpqaDiamond", "gpqaDiamond"],
+    "knowledge": ["mmluPro", "aaGpqaDiamond"],
+}
+
+
+def fit_line(pairs):
+    """Least squares y = a*x + b. Returns None when there is not enough to fit."""
+    pairs = [(x, y) for x, y in pairs if x is not None and y is not None]
+    if len(pairs) < 5:
+        return None
+    n = float(len(pairs))
+    sx = sum(x for x, _ in pairs)
+    sy = sum(y for _, y in pairs)
+    sxx = sum(x * x for x, _ in pairs)
+    sxy = sum(x * y for x, y in pairs)
+    denom = n * sxx - sx * sx
+    if abs(denom) < 1e-9:
+        return None
+    a = (n * sxy - sx * sy) / denom
+    b = (sy - a * sx) / n
+    return a, b, len(pairs)
+
+
+MIN_FRESH_CATEGORIES = 2        # a row BenchLM scores nowhere gets an overall only from this many categories fitted from raw benchmarks
+
+
+def impute_categories(rows, out, fresh=None):
+    """Fill missing category scores from raw benchmarks.
+
+    A line is fitted for every candidate benchmark that has enough overlap with the published rollup, and
+    each model then uses the first of those it actually has. Choosing one predictor by sample size looked
+    tidy and filled nothing for `agentic`: the models missing that rollup carry `aaAgenticIndex` and
+    `tau2Bench`, while the best-covered predictor was `terminalBench2`, which they do not have.
+
+    A row BenchLM gives no score at all (684 of 972 on 2026-10-22) is not in `out`. What can be fitted for it is collected in `fresh`
+    (`{id of the row: (row, {category: value})}`) for `add_unscored`, which runs after every other source has had its say.
+    """
+    filled = {}
+    fresh = {} if fresh is None else fresh
+    for cat, candidates in FALLBACK_BENCH.items():
+        fits = {}
+        for bench_name in candidates:
+            pairs = []
+            for r in rows:
+                have = ((r.get("scores") or {}).get("displayCategoryScores") or {}).get(cat)
+                raw = ((r.get("benchmarks") or {}).get(cat) or {}).get(bench_name)
+                if have is not None and raw is not None:
+                    pairs.append((float(raw), float(have)))
+            fit = fit_line(pairs)
+            if fit:
+                fits[bench_name] = fit
+                print("  %-10s <- %-16s (over %d models: %.2f*x %+.2f)"
+                      % (cat, bench_name, fit[2], fit[0], fit[1]))
+        if not fits:
+            continue
+        count = 0
+        for r in rows:
+            if ((r.get("scores") or {}).get("displayCategoryScores") or {}).get(cat) is not None:
+                continue
+            raws = (r.get("benchmarks") or {}).get(cat) or {}
+            for bench_name in candidates:          # priority order, first one the model has
+                if bench_name not in fits or raws.get(bench_name) is None:
+                    continue
+                a, b, _n = fits[bench_name]
+                value = max(0.0, min(100.0, a * float(raws[bench_name]) + b))
+                placed = False
+                for field in ("slug", "canonicalModelKey", "model"):
+                    key = norm(r.get(field))
+                    if key and key in out:
+                        placed = True
+                        out[key][cat] = round(value, 1)
+                        marks = out[key].setdefault("imputed", [])
+                        if cat not in marks:
+                            marks.append(cat)
+                if not placed:
+                    fresh.setdefault(id(r), (r, {}))[1][cat] = round(value, 1)
+                count += 1
+                break
+        filled[cat] = count
+    for cat, n in sorted(filled.items()):
+        print("  imputed %-10s for %d models" % (cat, n))
+    return filled
+
+
+def add_unscored(fresh, built, names, updated=None):
+    """Rate the BenchLM rows that have no score of their own, from what `impute_categories` fitted for them, last: a row another source
+    already made for the name (AA measured it, LMArena ranked it) is that source's, and a figure fitted from one raw benchmark never
+    outranks a measurement. A row with at least MIN_FRESH_CATEGORIES categories fitted becomes a row, its `overall` the mean of them at the
+    same 0.85 an AA-only row gets (`overall_raw` keeps the mean), every category marked `imputed`. Fewer stays unrated. Returns how many."""
+    added = 0
+    for r, cats in fresh.values():
+        if len(cats) < MIN_FRESH_CATEGORIES:
+            continue
+        keys = [k for k in (norm(r.get(f)) for f in ("slug", "canonicalModelKey", "model")) if k]
+        if any(k in built and rating_match.usable(built[k]) for k in keys):
+            continue
+        mean = sum(cats.values()) / len(cats)
+        entry = dict(cats, overall=round(mean * PLAN_IMPUTED, 1), overall_raw=round(mean, 1), source="benchlm", updated=updated,
+                     imputed=sorted(list(cats) + ["overall"]), evidence="raw-benchmarks")
+        if r.get("releaseDate"):
+            entry["released"] = r["releaseDate"]
+        if (r.get("family") or {}).get("familyKey"):
+            entry["family_key"] = r["family"]["familyKey"]
+        known = [r.get(f) for f in ("slug", "canonicalModelKey", "model") if r.get(f)]
+        for key in keys:
+            if key in built:                                 # an EvalPlus row with no scale: its raw figure stays
+                built[key].update(entry)
+            else:
+                built[key] = entry
+            names.setdefault(key, [])
+            names[key] = list(dict.fromkeys(names[key] + known))
+        added += 1
+    print("  %d BenchLM rows with no score of their own: %d got one from their raw benchmarks (%d or more categories fitted), %d did not"
+          % (len(fresh), added, MIN_FRESH_CATEGORIES, len(fresh) - added))
+    return added
+
+
+# --- Artificial Analysis through OpenRouter; the rules are in the module docstring ---
+AA_FIELDS = (("intelligence", "overall"), ("coding", "coding"), ("agentic", "agentic"))
+AA_MIN_PAIRS = 10
+MOE_TAIL = re.compile(r"-\d+(\.\d+)?[bt]-a\d+(\.\d+)?[bt]$")
+FULL_DATE = re.compile(r"-(20\d{6})$")
+
+
+def _num(v):
+    return isinstance(v, (int, float)) and not isinstance(v, bool)
+
+
+def parse_aa(docs):
+    """([{slug, name, intelligence?, coding?, agentic?}], as_of date) from {task_type: response}.
+
+    Each response is the top 100 of its task_type and carries all three indexes, null where AA has none;
+    the three overlap, so rows are merged by `model_permaslug` and a null never overwrites a figure."""
+    rows, dates = {}, []
+    for task in AA_TASKS:
+        doc = (docs or {}).get(task)
+        if not isinstance(doc, dict):
+            continue
+        as_of = str((doc.get("meta") or {}).get("as_of") or "")[:10]
+        if as_of:
+            dates.append(as_of)
+        for r in doc.get("data") or []:
+            slug = r.get("model_permaslug")
+            if not slug:
+                continue
+            row = rows.setdefault(slug, {"slug": slug, "name": r.get("display_name")})
+            for field, _cat in AA_FIELDS:
+                if _num(r.get(field + "_index")):
+                    row[field] = float(r[field + "_index"])
+    out = [r for r in rows.values() if any(f in r for f, _ in AA_FIELDS)]
+    return out, (max(dates) if dates else None)
+
+
+def aa_entries(rows):
+    """Every AA row with the names it may be known by, newest snapshot first.
+
+    `owns_base`: the bare name (`deepseek-v4-flash`) belongs to the undated row if there is one, else to the
+    newest snapshot when every snapshot has a full -YYYYMMDD date, else to nobody. `alias`: a MoE size tail
+    dropped (`nemotron-3-super-120b-a12b` -> `nemotron-3-super`), only when no other AA name starts with it.
+    """
+    ents = []
+    for r in rows:
+        c = rating_match.canon(r["slug"])
+        base = rating_match.unsnap(c) or c
+        m = FULL_DATE.search(c)
+        ents.append(dict(r, canon=c, base=base, date=m.group(1) if m else "", undated=(base == c)))
+    ents.sort(key=lambda e: e["date"], reverse=True)
+    groups = {}
+    for e in ents:
+        groups.setdefault(e["base"], []).append(e)
+    for group in groups.values():
+        undated = [e for e in group if e["undated"]]
+        owner = undated[0] if undated else (group[0] if len(group) == 1 or all(e["date"] for e in group)
+                                            else None)
+        for e in group:
+            e["owns_base"] = e is owner
+    bases = set(groups)
+    for e in ents:
+        e["alias"] = None
+        if e["owns_base"] and MOE_TAIL.search(e["base"]):
+            short = MOE_TAIL.sub("", e["base"])
+            if short and not any(b != e["base"] and (b == short or b.startswith(short + "-")) for b in bases):
+                e["alias"] = short
+    return ents
+
+
+def aa_forms(e):
+    """The names tried against the index, most specific first. A snapshot that does not own the bare name
+    is only ever tried under its own dated names."""
+    forms = [e["canon"]]
+    mmdd = rating_match.to_mmdd(e["canon"])
+    if mmdd:
+        forms.append(mmdd)
+    if e["owns_base"]:
+        forms.append(e["base"])
+        if e["alias"]:
+            forms.append(e["alias"])
+    return forms
+
+
+def _weak(name):
+    return {q for q in rating_match.qualifiers(name) if q in rating_match.WEAKER}
+
+
+def _sizes(name):
+    return {m.group(2) for m in rating_match.SIZE_TOKEN.finditer(name)}
+
+
+def same_variant(e, key, names):
+    """The no-crossing rule, checked on top of the matcher: the variant words (`lite`, `mini`, `nano`,
+    `flash`, `omni` ...) must be the same, and two parameter counts must not differ. A key with no size
+    in any of its names may take a sized AA name (BenchLM's `nemotron-3-ultra` is AA's `-550b-a55b`)."""
+    mine = rating_match.unsnap(e["canon"]) or e["canon"]
+    known = {rating_match.canon(n) for n in (names.get(key) or [])} or {key}
+    for n in known:
+        n = rating_match.unsnap(n) or n
+        if _weak(n) == _weak(mine) and not (_sizes(n) and _sizes(mine) and _sizes(n) != _sizes(mine)):
+            return True
+    return False
+
+
+def aa_map(fit, x):
+    """An AA figure on BenchLM's scale: the fitted line inside the range the shared models cover, and below
+    it a straight line from the origin to the line's value at the lowest shared figure. The shared models
+    are all in AA's top 100 of some task_type, so the line says nothing below them; extended, it gave a 3B
+    model (AA intelligence 4.8) a BenchLM overall of 48, a point under gpt-oss-20b (AA 9.0)."""
+    a, b, _n, lo = fit
+    if x >= lo or lo <= 0:
+        return a * x + b
+    return (a * lo + b) * x / lo
+
+
+def merge_aa(built, names, rows, openrouter_rows, as_of):
+    """Map AA onto BenchLM's scale and combine; returns the list of AA models that could not be placed."""
+    ents = aa_entries(rows)
+    matcher = rating_match.Matcher(built, {"names": names, "openrouter": openrouter_rows or []}, tiers=False)
+    target, claimed = {}, set()
+    for e in ents:
+        for form in aa_forms(e):
+            hit = matcher.match(form)
+            if not hit or hit[2] != "exact":
+                continue
+            key = hit[0]
+            if key in claimed or not isinstance(built.get(key), dict) or not same_variant(e, key, names):
+                continue
+            target[id(e)] = key
+            claimed.add(key)
+            break
+    fits = {}
+    for field, cat in AA_FIELDS:
+        pairs = []
+        for e in ents:
+            key = target.get(id(e))
+            if key is None or field not in e:
+                continue
+            have = built[key].get(cat)
+            if have is not None and cat not in (built[key].get("imputed") or []):
+                pairs.append((e[field], float(have)))
+        fit = fit_line(pairs)
+        if fit and fit[2] >= AA_MIN_PAIRS and fit[0] > 0:
+            fits[field] = fit + (min(x for x, _ in pairs),)
+            print("  AA %s -> %s: fitted over %d shared models (%.3f*x %+.1f, from AA %.1f up)"
+                  % (field, cat, fit[2], fit[0], fit[1], fits[field][3]))
+        else:
+            print("  AA %s -> %s: %d shared models, no usable line, not used" % (field, cat, len(pairs)))
+    tag = "artificial-analysis@%s" % (as_of or "unknown")
+    stats = {"blended": 0, "filled": 0, "added": 0}
+    unplaced = []
+
+    def register(key, e, row):
+        known = names.setdefault(key, [])
+        # the bare names belong to the snapshot that owns them; any other keeps only its dated name
+        for n in ((e["canon"], e["base"], e["alias"]) if e["owns_base"] else (e["canon"],)):
+            if n and n not in known:
+                known.append(n)
+
+    for e in ents:
+        mapped = {}
+        for field, cat in AA_FIELDS:
+            if field in e and field in fits:
+                mapped[cat] = round(max(0.0, min(100.0, aa_map(fits[field], e[field]))), 1)
+        if not mapped:
+            unplaced.append({"slug": e["slug"], "name": e.get("name"), "why": "no scale could be fitted "
+                             "for the figures it has"})
+            continue
+        info = dict({f: e[f] for f, _ in AA_FIELDS if f in e}, slug=e["slug"], as_of=as_of)
+        key = target.get(id(e))
+        if key:
+            row = built[key]
+            marks = row.get("imputed") or []
+            for cat, val in mapped.items():
+                have = row.get(cat)
+                if have is None or cat in marks:
+                    row[cat] = val
+                    stats["filled"] += 1
+                    if cat in marks:
+                        marks.remove(cat)
+                else:
+                    row[cat] = round((float(have) + val) / 2, 1)
+                    stats["blended"] += 1
+            if "imputed" in row and not row["imputed"]:
+                del row["imputed"]
+            row["aa"] = info
+            srcs = row.setdefault("sources", [row.get("source")])
+            if tag not in srcs:
+                srcs.append(tag)
+            if e["owns_base"] and norm(e["base"]) not in built:
+                register(key, e, row)
+            continue
+        key = norm(e["canon"])
+        if key in built:
+            unplaced.append({"slug": e["slug"], "name": e.get("name"), "why": "its name is already a "
+                             "different row's; the variant check refused to merge them"})
+            continue
+        row = {"source": "artificial-analysis", "updated": as_of, "aa": info, "sources": [tag]}
+        row.update({c: v for c, v in mapped.items() if c != "overall"})
+        if "overall" in mapped:
+            row["overall"] = mapped["overall"]
+        else:
+            mean = sum(mapped.values()) / len(mapped)
+            row["overall_raw"] = round(mean, 1)
+            row["overall"] = round(mean * PLAN_IMPUTED, 1)
+        built[key] = row
+        register(key, e, row)
+        stats["added"] += 1
+        bare = norm(e["base"])
+        if e["owns_base"] and bare not in built:
+            built[bare] = row
+            register(bare, e, row)
+    print("  AA (as of %s): %d models; %d figures blended with BenchLM, %d filled, %d new rows, %d unplaced"
+          % (as_of or "?", len(ents), stats["blended"], stats["filled"], stats["added"], len(unplaced)))
+    for u in unplaced[:20]:
+        print("    unplaced: %-50s %s" % (u["slug"], u["why"]))
+    return unplaced
+
+
+def report_unrated(merged, names, openrouter_rows, show=15):
+    """Catalogue ids of the enabled providers that the finished index still rates nothing for. None when
+    there is no catalogue to read."""
+    cat = gateway_store.read_json(CATALOG)
+    if not isinstance(cat, dict):
+        return None
+    matcher = rating_match.Matcher(merged, {"names": {k: v for k, v in names.items() if k in merged},
+                                            "openrouter": openrouter_rows or []})
+    enabled = set((cat.get("policy") or {}).get("enabled") or [])
+    unrated = set()
+    for provider, items in (cat.get("models") or {}).items():
+        if enabled and provider not in enabled:
+            continue
+        for it in items if isinstance(items, list) else []:
+            if it.get("id") and not rating_match.rate(dict(id=it["id"]), matcher):
+                unrated.add("%s/%s" % (provider, it["id"]))
+    unrated = sorted(unrated)
+    print("  %d catalogue ids of the enabled providers have no rating%s"
+          % (len(unrated), ":" if unrated and show else ""))
+    for u in unrated[:show]:
+        print("    unrated: " + u)
+    return unrated
+
+
+EVALPLUS_URL = "https://evalplus.github.io/results.json"
+
+
+def from_evalplus(doc, names=None):
+    """{normalised name: {humaneval+, mbpp+}} — the strict variants, which is what EvalPlus exists for."""
+    out = {}
+    for name, row in (doc or {}).items():
+        p1 = (row or {}).get("pass@1") or {}
+        he = p1.get("humaneval+")
+        mb = p1.get("mbpp+")
+        if he is None and mb is None:
+            continue
+        vals = [v for v in (he, mb) if v is not None]
+        # «DeepSeek-V3 (Nov 2024)» must meet «DeepSeek V3»: the parenthetical is a release note, not part
+        # of the name, and leaving it in made the scale fit find zero models in common
+        clean = re.sub(r"\s*\([^)]*\)", "", str(name))
+        out[norm(clean)] = {"evalplus": round(sum(vals) / len(vals), 1),
+                           "humaneval_plus": he, "mbpp_plus": mb}
+        if names is not None:
+            names.setdefault(norm(clean), [clean.strip()])
+    return out
+
+
+def merge_evalplus(built, ep, as_of=None):
+    """Map EvalPlus onto the index's coding scale, then fill what is missing.
+
+    EvalPlus has not published since `as_of` (results.json Last-Modified 2024-12-26, the repo's last commit
+    the same day). It is kept as a last resort for code models nothing newer rates, and every row it
+    touches carries that date: `as_of` + `stale` on a row that is EvalPlus alone, `sources` on a row where
+    it only filled `coding`. It never replaces a figure a live source gave.
+    """
+    tag = "evalplus@%s" % (as_of or "unknown")
+    pairs = []
+    for key, row in ep.items():
+        have = (built.get(key) or {}).get("coding")
+        if have is not None:
+            pairs.append((float(row["evalplus"]), float(have)))
+    fit = fit_line(pairs)
+    trust = bool(fit) and fit[2] >= 10
+    if not trust:
+        # Too few overlapping models to map one scale onto the other: keep the raw figure, do not pretend
+        # it is a coding index. Seven points gave «0.96*x - 43.48», which is a line through noise.
+        print("  EvalPlus: %d shared models — too few to rescale, keeping the raw score only"
+              % (fit[2] if fit else len(pairs)))
+        a, b = None, None
+    else:
+        a, b, n = fit
+        print("  EvalPlus: the scale was fitted over %d shared models (coding = %.2f*x %+.2f)" % (n, a, b))
+    added = filled = 0
+    for key, row in ep.items():
+        entry = built.setdefault(key, {"source": "evalplus"})
+        entry["evalplus"] = row["evalplus"]
+        if entry.get("source") == "evalplus":
+            entry["as_of"] = as_of
+            entry["stale"] = True
+        if entry.get("coding") is None and a is not None:
+            entry["coding"] = round(max(0.0, min(100.0, a * row["evalplus"] + b)), 1)
+            marks = entry.setdefault("imputed", [])
+            if "coding" not in marks:
+                marks.append("coding")
+            if entry.get("source") != "evalplus":
+                srcs = entry.setdefault("sources", [entry.get("source")])
+                if tag not in srcs:
+                    srcs.append(tag)
+            filled += 1
+        if entry.get("overall") is None and entry.get("coding") is not None:
+            entry["overall"] = entry["coding"]
+            added += 1
+    print("  EvalPlus (as of %s): %d models, coding filled in for %d, %d new entries"
+          % (as_of or "?", len(ep), filled, added))
+
+
+# LMArena is human preference, not tool-call competence (docs/model-rating-sources.md §2). It fills a gap
+# and nothing else, fitted onto BenchLM's scale, at 0.80 of the weight. A category it fills is marked
+# `imputed`, which `model-plan` already discounts by 0.85, so the stored figure is pre-scaled by 0.80/0.85
+# and the planner's own discount brings it to 0.80. `overall` is not discounted by the planner, so a new
+# LMArena-only row stores 0.80 x the fitted figure and keeps the fitted one in `overall_raw`.
+ARENA_WEIGHT = 0.80
+PLAN_IMPUTED = 0.85
+ARENA_SERIES = (       # (source, arena category, index category), in the order a gap is filled
+    ("lmarena-text", "coding", "coding"),
+    ("lmarena-webdev", "webdev", "coding"),
+    ("lmarena-agent", "overall", "agentic"),
+    ("lmarena-text", "overall", "overall"),
+)
+EFFORT = {"": 0, "nothinking": 0.5, "no-thinking": 0.5, "minimal": 1, "low": 2, "medium": 3, "high": 4,
+          "thinking": 4, "reasoning": 4, "adaptive": 4, "xhigh": 5, "max": 6}
+
+
+def arena_series(rows, category):
+    """{base name: (value, original name)} for one board category, one entry per model.
+
+    An effort suffix (`-high`, `-max`, `(xHigh)`, `-thinking`) is how that deployment is called, not a
+    separate model, when the plain name or another effort of it is on the same board. The lowest effort
+    wins, because that is what a plain call gets. `qwen3-max` stays `qwen3-max`: there is no plain
+    `qwen3` next to it.
+    """
+    vals = {}
+    for r in rows or []:
+        if r.get("category") != category:
+            continue
+        value = r.get("rating") if r.get("rating") is not None else r.get("score")
+        if value is None:
+            continue
+        name = rating_match.canon(re.sub(r"\s*\(([^)]*)\)", r"-\1", str(r.get("model_name") or "")))
+        if name:
+            vals[name] = (float(value), str(r.get("model_name")))
+    bases = {}
+    for name in vals:
+        base, effort = name, ""
+        for e in sorted(EFFORT, key=len, reverse=True):
+            if e and name.endswith("-" + e):
+                base, effort = name[: -len(e) - 1], e
+                break
+        bases.setdefault(base, []).append((effort, name))
+    out = {}
+    for base, variants in bases.items():
+        efforts = [e for e, _ in variants]
+        if len(variants) == 1 and efforts[0] and base not in vals:
+            name = variants[0][1]            # a lone `-max` with no plain sibling is a name, not an effort
+            out[name] = vals[name]
+            continue
+        effort, name = min(variants, key=lambda v: EFFORT.get(v[0], 9))
+        out[base] = vals[name]
+    return out
+
+
+def merge_arena(built, names, arena, openrouter_rows):
+    """Fill missing categories from LMArena, and add the models BenchLM has no row for at all."""
+    matcher = rating_match.Matcher(built, {"names": names, "openrouter": openrouter_rows or []}, tiers=False)
+    hits = {}
+    fills = {"filled": 0, "added": 0}
+    new_rows = {}
+    for source, arena_cat, cat in ARENA_SERIES:
+        rows = arena.get(source)
+        if not rows:
+            continue
+        series = arena_series(rows, arena_cat)
+        pairs = []
+        for base, (value, _orig) in series.items():
+            hit = hits.get(base)
+            if hit is None:
+                hit = hits[base] = matcher.match(base) or False
+            if hit and hit[2] == "exact":
+                entry = built.get(hit[0]) or {}
+                have = entry.get(cat)
+                if have is not None and cat not in (entry.get("imputed") or []) \
+                        and entry.get("source") == "benchlm":
+                    pairs.append((value, float(have)))
+        fit = fit_line(pairs)
+        if not fit or fit[2] < 10:
+            print("  LMArena %s/%s -> %s: %d shared models, too few to fit, not used"
+                  % (source[8:], arena_cat, cat, fit[2] if fit else len(pairs)))
+            continue
+        a, b, n = fit
+        print("  LMArena %s/%s -> %s: fitted over %d shared models (%.3f*x %+.1f)"
+              % (source[8:], arena_cat, cat, n, a, b))
+        for base, (value, orig) in series.items():
+            fitted = max(0.0, min(100.0, a * value + b))
+            hit = hits.get(base)
+            if hit and hit[2] == "family":
+                continue                     # BenchLM rates that line; the catalogue's family match uses it
+            if hit:
+                entry = built[hit[0]]
+            else:
+                key = norm(base)
+                entry = new_rows.get(key)
+                if entry is None:
+                    entry = new_rows[key] = {"source": "lmarena", "arena": {}}
+                    names.setdefault(key, []).extend([base, orig])
+                entry["arena"]["%s/%s" % (source[8:], arena_cat)] = round(value, 3)
+            if entry.get(cat) is not None:
+                continue                     # never over a figure that is already there
+            if cat == "overall":
+                entry["overall_raw"] = round(fitted, 1)
+                entry["overall"] = round(fitted * ARENA_WEIGHT, 1)
+            else:
+                entry[cat] = round(fitted * ARENA_WEIGHT / PLAN_IMPUTED, 1)
+                marks = entry.setdefault("imputed", [])
+                if cat not in marks:
+                    marks.append(cat)
+            if entry.get("source") != "lmarena":
+                srcs = entry.setdefault("sources", [entry.get("source")])
+                if source not in srcs:
+                    srcs.append(source)
+                fills["filled"] += 1
+    for key, entry in new_rows.items():
+        if entry.get("overall") is None:
+            base = entry.get("coding") if entry.get("coding") is not None else entry.get("agentic")
+            if base is None:
+                continue
+            entry["overall"] = round(base * PLAN_IMPUTED, 1)   # back on the undiscounted-overall footing
+        if key in built:
+            # an EvalPlus row with no scale (a raw pass rate) rates nothing: LMArena's figure goes onto it, so the name is rated, not shadowed
+            if not rating_match.usable(built[key]) and entry.get("overall") is not None:
+                old = built[key]
+                old.update(entry)                                # source becomes lmarena; the raw EvalPlus figure and its date stay
+                old["sources"] = ["evalplus@%s" % (old.pop("as_of", None) or "unknown"), "lmarena"]
+                old.pop("stale", None)
+                fills["filled"] += 1
+            continue
+        built[key] = entry
+        fills["added"] += 1
+    print("  LMArena: %d gaps filled in BenchLM rows, %d models BenchLM does not have added"
+          % (fills["filled"], fills["added"]))
+    return fills
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    ap.add_argument("--keep-manual", action="store_true", default=True,
+                    help="keep hand-written rows (the default)")
+    ap.add_argument("--show", type=int, default=8, help="how many of the best to show")
+    ap.add_argument("--unrated", action="store_true",
+                    help="list every catalogue id of the enabled providers that still has no rating")
+    ap.add_argument("--refetch", action="store_true", help="download every source now, whatever its cadence")
+    ap.add_argument("--force-fail", default="", metavar="SRC[,SRC]",
+                    help="a test: make these sources' downloads fail (%s)" % ", ".join(SOURCES))
+    ap.add_argument("--force-shrink", default="", metavar="SRC[,SRC]",
+                    help="a test: make these sources' downloads come back with a tenth of their rows")
+    args = ap.parse_args()
+    force_fail = {s.strip() for s in args.force_fail.split(",") if s.strip()}
+    force_shrink = {s.strip() for s in args.force_shrink.split(",") if s.strip()}
+    unknown = (force_fail | force_shrink) - set(SOURCES)
+    if unknown:
+        print("unknown source(s): %s — known: %s" % (", ".join(sorted(unknown)), ", ".join(SOURCES)))
+        return 2
+
+    manual, old = {}, {}
+    if os.path.exists(OUT):
+        try:
+            old = gateway_store.read_json(OUT, {}) or {}
+            # a plain number is a hand-typed row from the era before this tool
+            # keys go through the same normalisation as the sources, or «nemotron-3-ultra-550b» and
+            # «nemotron3ultra» never meet and the manual row shadows richer data forever
+            manual = {norm(k): v for k, v in old.items()
+                      if isinstance(v, (int, float)) or (isinstance(v, dict)
+                                                         and v.get("source") == "manual")}
+        except Exception as e:
+            print("  [!] the old index could not be read: %s" % str(e)[:80], file=sys.stderr)
+
+    prev_size = len(old) if isinstance(old, dict) else 0
+
+    # Every source through its own cache: a download is taken only when it is sound, otherwise the last
+    # good copy stands in and the line below says so.
+    data, metas = {}, {}
+    for name, spec in SOURCES.items():
+        data[name], metas[name] = load_source(name, spec, force_fail, force_shrink, args.refetch)
+        m = metas[name]
+        mark = "  " if m["status"] in ("fetched", "cached") else "!!"
+        print("  [%s] %-15s %-9s %s rows, fetched %s, source date %s%s" % (
+            mark, name, m["status"].split(" (")[0] if mark == "  " else "", m.get("rows"),
+            m.get("fetched") or "-", m.get("source_date") or "-", "  STALE" if m.get("stale") else ""))
+        if mark == "!!":
+            print("       %s" % m["status"])
+
+    built, names = {}, {}
+    raw_rows = []
+    if data.get("benchlm"):
+        got = from_benchlm(data["benchlm"], names)
+        print("  benchlm: %d keys, the source was updated %s" % (len(got), data["benchlm"].get("sourceLastUpdated")))
+        built.update(got)
+        raw_rows.extend(data["benchlm"].get("items") or [])
+
+    fresh = {}                      # BenchLM rows with no score of their own, and what their raw benchmarks fit (rated last: `add_unscored`)
+    if raw_rows:
+        print("  empty categories are filled in from the raw benchmarks:")
+        impute_categories(raw_rows, built, fresh)
+
+    # Artificial Analysis: measured by AA itself, so it replaces an imputed BenchLM figure and is averaged
+    # with a published one, after being put on BenchLM's scale (see the docstring). Before EvalPlus and
+    # LMArena, which only fill what is still empty.
+    aa_unplaced = []
+    if data.get("artificial-analysis") and built:
+        aa_unplaced = merge_aa(built, names, data["artificial-analysis"], data.get("openrouter"),
+                               metas["artificial-analysis"].get("source_date"))
+    elif not data.get("artificial-analysis"):
+        print("  AA: no copy (%s) — the models only AA rates stay unrated" % metas["artificial-analysis"]["status"])
+
+    # A second source for code, because the general leaderboard does not carry code specialists at all.
+    # Frozen since 2024-12-26: it only fills gaps, and carries its date (see merge_evalplus).
+    ep = from_evalplus(data.get("evalplus"), names) if data.get("evalplus") else {}
+    if ep:
+        merge_evalplus(built, ep, (metas.get("evalplus") or {}).get("source_date"))
+
+    arena = {k: v for k, v in data.items() if k.startswith("lmarena") and v}
+    if arena and built:
+        merge_arena(built, names, arena, data.get("openrouter"))
+    elif not arena:
+        print("  LMArena: no copy of any board (%s) — the gap-fill is skipped"
+              % "; ".join("%s: %s" % (k, metas[k]["status"]) for k in metas if k.startswith("lmarena")))
+
+    if built and fresh:
+        add_unscored(fresh, built, names, (data.get("benchlm") or {}).get("sourceLastUpdated"))
+
+    if not built:
+        print("Collected nothing — leaving the old index unchanged.")
+        return 1
+
+    # hand-added rows win: they exist precisely because no leaderboard covers that model
+    # The hand-typed rows are on the artificialanalysis scale, whose top model sits at 61; BenchLM runs to
+    # 100. Rescaled on import, or a 38 typed by hand competes as if it were a 38 out of 100.
+    AA_TOP, NEW_TOP = 61.0, 100.0
+    # Manual rows fill gaps; they do not override a source that carries per-category detail. Otherwise a
+    # single number typed months ago beats «reasoning 79.8, coding 48.4» and the tier ranking loses its point.
+    covered = set(built)
+    manual = {k: v for k, v in manual.items()
+              if k not in covered and not any(k.startswith(b) or b.startswith(k)
+                                              for b in covered if len(b) >= 6)}
+    merged = dict(built)
+    for k, v in manual.items():
+        if isinstance(v, dict) and v.get("source") == "manual":
+            merged[k] = v
+            continue
+        merged[k] = {"overall": round(float(v) * NEW_TOP / AA_TOP, 1),
+                     "source": "manual", "scale": "rescaled from 0..61"}
+
+    for k in manual:
+        names.setdefault(k, [k])
+
+    # The last line of defence: whatever went wrong upstream, a whole index under half the previous one is
+    # not written. The per-source caches make this rare; the first run after a wiped cache is the case.
+    if prev_size and len(merged) < SHRINK * prev_size:
+        print("  [!!] the new index has %d entries, under half of the previous %d — keeping the previous "
+              "index." % (len(merged), prev_size))
+        report_sources(metas, notify=not (force_fail or force_shrink))
+        return 1
+
+    carry_names(merged, names)
+    gateway_store.write_json(OUT, merged)
+    # What the matcher needs next to the index: the names each key answers to, and OpenRouter's rows
+    gateway_store.write_json(ALIASES, {"built": time.strftime("%Y-%m-%d %H:%M"),
+                          "names": {k: sorted(set(v)) for k, v in names.items() if k in merged},
+                          "openrouter": data.get("openrouter") or []})
+    unrated = report_unrated(merged, names, data.get("openrouter"), show=0 if args.unrated else 15)
+    if args.unrated and unrated:
+        print("\n".join("    unrated: " + u for u in unrated))
+    gateway_store.write_json(STATE, {"built": time.strftime("%Y-%m-%d %H:%M"), "entries": len(merged),
+                        "previous_entries": prev_size, "sources": metas,
+                        "aa_unplaced": aa_unplaced, "unrated_enabled": unrated,
+                        "attribution": [m["attribution"] for m in metas.values() if m.get("attribution")]})
+    print("Wrote %s: %d entries (%d from sources, %d by hand; previously %d)" % (
+        OUT, len(merged), len(built), len(manual), prev_size))
+
+    print()
+    print("The best by overall score:")
+    # A record with no overall score sorts against a float and raises; it has nothing to show here.
+    rows = [(v.get("overall"), k, v) for k, v in merged.items()
+            if isinstance(v, dict) and isinstance(v.get("overall"), (int, float))]
+    seen = set()
+    for overall, key, v in sorted(rows, reverse=True):
+        if v.get("overall") in seen:
+            continue
+        seen.add(v.get("overall"))
+        print("  %-30s %5s | coding %-6s reasoning %-6s agentic %-6s" % (
+            key[:30], overall, v.get("coding"), v.get("reasoning"), v.get("agentic")))
+        if len(seen) >= args.show:
+            break
+    print()
+    for m in metas.values():
+        if m.get("attribution") and m["source"] != "openrouter":
+            print(m["attribution"])
+    # Last, so `model-refresh`'s `| tail -12` shows it: which copy is old, and which download failed
+    report_sources(metas, notify=not (force_fail or force_shrink))
+    return 0
+
+
+def carry_names(index, names):
+    """In place: every name a key answers to also on its entry (`names`, sorted; an INDEX_META field the planner and `rating_match.rate` do not read
+    as a score). A reader that carries the index and not aliases.json (a review panel judging a reviewer's rating) then meets a provider's id spelled
+    as one of them - `mistral-large-4-0` is `mistral-large-4` there as it is in `rating_match` - without a matcher of its own that misses it
+    (2026-11-04: an approval refused as "rating unknown" for that id). An entry with no name, or no dict, is left as it is. Returns `index`."""
+    for key, entry in index.items():
+        if isinstance(entry, dict) and names.get(key):
+            entry["names"] = sorted(set(str(n) for n in names[key] if n))
+    return index
+
+
+def report_sources(metas, notify=True):
+    """Say which source is stale and which was not refreshed; a failed download also goes to the notice hook."""
+    stale = [k for k, m in metas.items() if m.get("stale")]
+    kept = [k for k, m in metas.items() if m["status"] not in ("fetched", "cached")]
+    if stale:
+        print("[!] stale, used anyway: %s" % ", ".join(
+            "%s (%s days old)" % (k, metas[k].get("age_days")) for k in stale))
+    if kept:
+        text = "quality-index-build: built with the previous copy of %s" % "; ".join(
+            "%s (%s)" % (k, metas[k]["status"]) for k in kept)
+        print("[!!] " + text)
+        if notify:
+            hook.notify(text[:600], "quality-index-build")
+
+
+if __name__ == "__main__":
+    sys.exit(main())

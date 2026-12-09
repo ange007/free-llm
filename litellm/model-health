@@ -1,0 +1,728 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""Two numbers per route, from the log's own error classes: what it yields, and what it is to blame for.
+
+# Why this was rewritten from scratch
+
+The first version regexed `metadata::text` for `rate.?limit`. LiteLLM writes the *keys*
+`error_rate_limit_type` and `error_rate_limit_category` into `metadata.error_information` on **every**
+failure, so the pattern matched a key name and the classifier was a constant function:
+
+    failures in 24h 6,556 | matching the pattern 6,556 | actually about a rate limit 4,783
+
+`throttled` is first in the table, so every failure got that label and the other five classes were
+unreachable. The day it reported as clean contained ~530 genuinely broken attempts, one route failing 337
+times against 690 answers. On top of that, `where "startTime" >= now() - interval '30 minutes'` selected
+**zero rows** for the tool's whole life, because `startTime` is naive UTC and the session is +03.
+
+Neither is fixed by a better regex: **the log already carries the classification**.
+`metadata->'error_information'->>'error_class'` and `->>'error_code'` are present on 6,672 of 6,672
+failures, computed by the code that raised the error.
+
+# The two numbers
+
+Ordering and blame are different questions, and the first version conflated them:
+
+* **yield** = answers / attempts. "Will a request to this route come back with something." A route that is
+  rate-limited yields nothing, whoever's fault that is - and a planner ordering by anything else keeps
+  putting it first. This is what multiplies a score.
+* **blame** = broken / (answers + broken), counting only failures the *model or its endpoint* caused (`broken`,
+  `empty`, `hung`). This
+  is what may rest a route or hand it to a deny. A spent allowance, a context overflow, a missing key or a
+  removed model must never rest a model.
+
+# The classes, from `error_class` and `error_code`
+
+    throttled     RateLimitError, code 429                    the allowance window
+    too_big       ContextWindowExceededError                  our request, not the model
+    payment       402                                         the account needs money
+    entitlement   403                                         the account needs a different plan
+    auth          401                                         our key is wrong
+    gone          NotFoundError, 404, 410                     the catalogue is stale
+    broken        APIConnectionError, InternalServerError,     the model or its endpoint
+                  Timeout, any 5xx
+    client_fault  no api_base, or a proxy-side Exception       **ours**: a malformed header, a missing key
+    other         anything else                                counted, never acted on
+
+Two more from rows the log calls `success` (`BLAMED`, with `broken`: what blame counts and what may rest a route):
+
+    empty         a completed answer of 3 tokens or fewer to a question of 2000 or more, from a text model
+    hung          the client hung up (`ClientDisconnected`, 499) with 3 tokens or fewer back, and this route's own link
+                  held the call (at least 60 s and half of the request: `latency_plan.HELD_SQL`)
+
+A client that hung up while an EARLIER link held the call is charged to nobody here (`client_gone_24h`): measured
+2026-10-26, 391 such rows in a day on one route, each opened about a second before the room's 300 s ran out, after the
+lane's head had spent them. The head itself is in no row of the log - one row per request - so `chain_deadline`
+stamps every attempt that failed before the last on the request's row (`fl_failed_links`), and those count as
+`broken` for the route that failed them.
+
+`client_fault` exists because 317 failures in one measured day never left the proxy - 149 "No api key
+passed in", 85 "Malformed API Key ... Ensure Key has `Bearer ` prefix" - and the first version charged all
+of them to whichever provider it guessed, including 48 against a route with no real failure in three days.
+
+# Resting, with a sample big enough to mean something
+
+The old rule was `broken >= 5 and ok == 0` over 30 minutes. Two defects, both measured: 78.8% of
+route-windows hold fewer than 5 attempts, so five failures at 03:00 is the whole hour's traffic; and
+`ok == 0` excludes the case that matters - a route failing half the time never rests, while a total outage
+is already handled by the router's own `cooldown_time: 180`.
+
+So the window **widens per route until that route has evidence** (30 minutes, then 2 hours, then 6; the day when it
+answered nothing), and the decision is
+the *lower* bound of the broken fraction (Wilson, 95%) against a floor: strict when the sample is small,
+approaching the observed rate as it grows. A rest doubles on repetition and is called out for a deny after
+enough of them, because a route that keeps failing every half hour should stop being retried at all.
+
+Nothing is probed. A rest lifts itself; a spent window is a fact about a clock.
+
+    model-health              classify, write health.json, rest what is broken now
+    model-health --print      show the table, write nothing
+    model-health --no-rest    ratings only
+"""
+import argparse
+import io
+import json
+import os
+import re
+import subprocess
+import sys
+import time
+
+for _base in (os.path.dirname(os.path.abspath(__file__)), "/usr/local/lib/free-llm", "/etc/litellm"):
+    if os.path.isfile(os.path.join(_base, "gateway_store.py")):
+        sys.path.insert(0, _base)
+        break
+import gateway_store                                               # noqa: E402  (the one door to every JSON store)
+import provider_map                                               # noqa: E402  (the one reader of the provider registry, the host overlay included)
+import identity                                                   # noqa: E402  (which provider a row of the log names)
+import day_window                                                  # noqa: E402  (one calendar for every day-keyed record)
+import latency_plan                                                # noqa: E402  (one reading of a link's own seconds, a hang and an empty answer)
+# The consumer's notice hook (`lib/notify.py`): the gateway tells nobody by itself, it runs the hook FREE_LLM_NOTIFY names.
+for _lib in (os.environ.get("FREE_LLM_LIB"), os.path.join(os.path.dirname(os.path.abspath(__file__)), "lib"),
+             "/usr/local/lib/free-llm"):
+    if _lib and os.path.isfile(os.path.join(_lib, "notify.py")):
+        sys.path.append(_lib)
+        break
+import notify as hook                                              # noqa: E402
+import env                                                         # noqa: E402  (lib/env.py, beside notify.py: the one reader of `.env`)
+import spend_window                                                # noqa: E402  (the one reader of the spend log: narrow columns, one read a run)
+
+HEALTH = gateway_store.store_path("health")
+ENV_FILE = "/etc/litellm/.env"
+REGISTRY = "/etc/litellm/providers-registry.json"
+VERSION = 2
+
+# The windows the evidence is read over. The fast one widens when a route is quiet: a decision from three
+# attempts is not a decision.
+FAST_STEPS = (30, 120, 360)
+MIN_ATTEMPTS = 12
+SLOW_HOURS = 24
+
+BROKEN_FLOOR = 0.35              # the Wilson lower bound the broken fraction must clear to rest
+REST_MINUTES = 30
+REST_CAP_MINUTES = 240
+RESTS_BEFORE_DENY = 4            # in a day, after which it is not a rest any more
+
+# A model whose answers are not text: `completion_tokens` means nothing for it, and whisper showed 127
+# of 127 "empty" answers because `call_type` says `acompletion` for transcription too. Same markers as
+# the planner's `wrong_modality`.
+NON_CHAT = latency_plan.NON_CHAT
+
+# The kinds that count against the model itself (`blame`, and what may rest it): an endpoint that broke, an answer that is empty, a call it held
+# until the client hung up with nothing. Every kind counts against `yield`.
+BLAMED = ("broken", "empty", "hung")
+
+CLASS_BY_ERROR = {
+    "RateLimitError": "throttled",
+    "ContextWindowExceededError": "too_big",
+    "AuthenticationError": "auth",
+    "NotFoundError": "gone",
+    "APIConnectionError": "broken",
+    "InternalServerError": "broken",
+    "Timeout": "broken",
+    "APITimeoutError": "broken",
+    "ServiceUnavailableError": "broken",
+}
+
+
+def say(text):
+    print(text)
+
+
+SIZE_FAULT = "the provider refused the size of the request, not its timing"
+
+
+def size_markers(registry=None):
+    """The words a provider's own refusal uses for "this request is over my per-request cap", from the registry (`adapter.size_refusal`:
+    OrcaRouter answers 400 `err_free_prompt_cap`, whose message is localised and says no number). Data, never a name: a provider
+    whose refusal has no word of the generic list adds its own to its entry. Only plain tokens are kept - they go into a regex."""
+    if registry is None:
+        try:
+            registry = provider_map.read_registry(REGISTRY)
+        except Exception:                                         # noqa: BLE001 - the generic words still apply
+            return []
+    found = []
+    for item in (registry or {}).get("providers") or []:
+        listed = ((item.get("adapter") or {}).get("size_refusal")) or []
+        for word in listed if isinstance(listed, list) else []:
+            if isinstance(word, str) and re.fullmatch(r"[A-Za-z0-9_.:-]{3,64}", word) and word not in found:
+                found.append(word)
+    return found
+
+
+def size_markers_sql(registry=None):
+    """`|word|word` to append to the size alternation of the spend-log query, or an empty string."""
+    return "".join("|" + word for word in size_markers(registry))
+
+
+def classify(error_class, code, api_base, size_fault=False):
+    """One of the nine kinds, from the fields LiteLLM already computed.
+
+    The code wins over the class where they disagree: `APIError` carries 402, 403 and 502 alike, and the
+    number is the specific fact.
+    """
+    code = str(code or "").strip()
+    error_class = str(error_class or "").strip()
+    if not str(api_base or "").strip():
+        # It never left the proxy: a malformed header, a missing key, no deployment. Ours, not a provider's.
+        return "client_fault"
+    if code == "400" and size_fault:
+        # The same fact as below in a 400: a per-request cap named by the provider's own marker (`adapter.size_refusal`) or by the
+        # generic words. Our request, never the model's fault.
+        return "too_big"
+    if code == "429":
+        # 88 of 88 attempts on one route returned 429 saying "Request too large for model ..." - that is
+        # our 48k request against an 8k ceiling, and no amount of waiting changes it.
+        return "too_big" if size_fault else "throttled"
+    if code == "402":
+        return "payment"
+    if code == "403":
+        return "entitlement"
+    if code == "401":
+        return "auth"
+    if code in ("404", "410"):
+        return "gone"
+    if error_class in CLASS_BY_ERROR:
+        return CLASS_BY_ERROR[error_class]
+    if code and code.startswith("5"):
+        return "broken"
+    if error_class in ("Exception", "ProxyMissingRequiredParamError", "ProxyException"):
+        return "client_fault"
+    return "other"
+
+
+def basket_of_row(row):
+    """`(basket, lane)` of one counted group of the log, from `identity` alone: the endpoint, the route's head and the deployment's own
+    answer in the order a failed row needs (`identity.of_spend`). `lane` is True for a request that exhausted its lane and reached nothing:
+    no route's health. A group nothing proves is filed under `unknown`."""
+    who = identity.of_spend(provider_map.load().registry, {"api_base": row["base"], "provider": row["provider"], "model": row["model"],
+                                                           "model_group": row["group"], "status": row["status"]})
+    if who.lane:
+        return None, True
+    return identity.spend_account(who) or "unknown", False
+
+
+# ---------------------------------------------------------------------------------------------- the calls, from the one spend reader
+# The calls of the widest window this run asks (`SLOW_HOURS`), read once through `spend_window` (one index range, the narrow columns) and
+# counted here per window: the run used to send the log eight statements (two per window, four windows), each detoasting the wide metadata.
+# The counting is the statements' own, rule for rule (`rows_from_log_sql` and `failed_links_from_log_sql` are kept as the reference the
+# test holds it to): SQL's NULL logic where a field can be missing, `->>` text of a JSON value, round half away from zero.
+LOG_COLUMNS = ("start_us", "end_us", "api_base", identity.PROVIDER_FIELD, "model", "model_group", "status", "prompt_tokens", "completion_tokens",
+               "key_alias", "error_information", "spend_logs_metadata")
+_CALLS = {"at": None, "since": None, "rows": None, "error": ""}
+
+
+def log_calls(minutes, now=None, read=None):
+    """(calls since `now` - `minutes`, error): the window of this run, read once per instant (a replay moves the clock between runs)."""
+    now = time.time() if now is None else now
+    want = now - max(int(minutes), SLOW_HOURS * 60) * 60
+    if _CALLS["at"] != now or _CALLS["since"] is None or want < _CALLS["since"]:
+        try:
+            rows, error = (read or spend_window.spend_window)(LOG_COLUMNS, want), ""
+        except Exception as problem:                              # noqa: BLE001 - no log, no health facts: said, not raised
+            rows, error = None, str(problem)[:140]
+        _CALLS.update(at=now, since=want, rows=rows, error=error)
+    if _CALLS["rows"] is None:
+        return [], _CALLS["error"] or "no spend log configured"
+    cut = int(round((now - int(minutes) * 60) * 1e6))
+    return [row for row in _CALLS["rows"] if row["start_us"] is not None and row["start_us"] >= cut], ""
+
+
+# The rules of a call - `->>` text, the gateway's own cuts, a link's own seconds, the held link - are latency_plan's (it counts the same calls).
+_text, _field, _cuts = latency_plan.sql_text, latency_plan.sql_field, latency_plan.box_cuts
+_own_cut_row, _own_cut_link, link_seconds, _held = latency_plan.own_cut_row, latency_plan.own_cut_link, latency_plan.link_seconds, latency_plan.held
+
+
+def _le(value, bound):
+    return value is not None and value <= bound
+
+
+def _ge(value, bound):
+    return value is not None and value >= bound
+
+
+def rows_from_log(minutes, now=None, read=None):
+    """Grouped counts per (route, status, error class, code) - no text matching anywhere.
+
+    Grouped by the exact fields rather than by a sampled blob: 71.5% of failures sat in groups holding two
+    to six distinct error classes, and the old code applied one sampled class to the whole group.
+    """
+    calls, error = log_calls(minutes, now, read)
+    if error:
+        return [], error
+    size = re.compile("(too large|too long|reduce the length|maximum context|context length|tokens per request|max_tokens%s)" % size_markers_sql(), re.I)
+    timeouts = set(latency_plan.TIMEOUT_CLASSES)
+    groups = {}
+    for row in calls:
+        if (row.get("key_alias") or "") == "litellm-internal-health-check":
+            continue
+        info, status = row.get("error_information"), row.get("status")
+        error_class = _field(info, "error_class") or ""
+        if status is None:                                        # `status <> 'success' and ...` is NULL or false: SQL keeps the row only when false
+            if error_class in timeouts and _own_cut_row(row):
+                continue
+        elif status != "success" and error_class in timeouts and _own_cut_row(row):
+            continue
+        sized = 1 if size.search(_field(info, "error_message") or "") else 0
+        key = (row.get("api_base") or "", row.get(identity.PROVIDER_FIELD) or "", row.get("model") or "", row.get("model_group") or "",
+               status, error_class, _field(info, "error_code") or "", sized)
+        acc = groups.setdefault(key, {"count": 0, "min_prompt": None, "sum": 0, "n": 0, "tiny": 0, "chat": 0, "nothing": 0, "held": 0, "texted": 0})
+        prompt, completion = row.get("prompt_tokens"), row.get("completion_tokens")
+        acc["count"] += 1
+        if prompt:
+            acc["min_prompt"] = prompt if acc["min_prompt"] is None else min(acc["min_prompt"], prompt)
+        if completion is not None:
+            acc["sum"] += completion
+            acc["n"] += 1
+        acc["tiny"] += 1 if _le(completion, 3) and _ge(prompt, 2000) else 0
+        acc["chat"] += 1 if _ge(prompt, 2000) else 0
+        acc["nothing"] += 1 if _le(completion, 3) else 0
+        acc["held"] += 1 if _le(completion, 3) and _held(row) else 0
+        acc["texted"] += 1 if (latency_plan.stored_field(row.get("spend_logs_metadata"), "text_tool_call") or "") == "true" else 0
+    out = []
+    for (base, provider, model, group, status, error_class, code, sized), acc in groups.items():
+        mean = (2 * acc["sum"] + acc["n"]) // (2 * acc["n"]) if acc["n"] else 0          # round(avg(...)): half away from zero (tokens are not negative)
+        out.append({"base": base, "provider": provider, "model": model, "group": group, "status": status if status is not None else "",
+                    "class": error_class, "code": code, "count": acc["count"], "min_prompt": acc["min_prompt"] or 0, "mean_completion": float(mean),
+                    "tiny": acc["tiny"], "chat": acc["chat"], "size_fault": bool(sized), "nothing": acc["nothing"], "held": acc["held"],
+                    "texted": acc["texted"]})
+    return out + failed_links_from_log(calls), ""
+
+
+def failed_links_from_log(calls):
+    """The attempts that failed before the one that ended their request, as rows of `rows_from_log`'s shape (status `failure`).
+
+    The spend log keeps one row per request, the one of the attempt that ended it; `chain_deadline` stamps every attempt that failed and was followed by
+    another on that row (`spend_logs_metadata.fl_failed_links`: model, group, api_base, seconds, error class and code). Measured 2026-10-26 on one
+    gateway: a lane's head that ran out its 300 s timeout on 363 calls in a day appeared in no row, and the link after it - opened as the room hung up -
+    was charged with a 0-token answer each time. `stamped` marks the rows: `gather` counts only the kinds that are the model's (`broken`) from them."""
+    timeouts = set(latency_plan.TIMEOUT_CLASSES)
+    groups = {}
+    for row in calls:
+        if (row.get("key_alias") or "") == "litellm-internal-health-check":
+            continue
+        for link in latency_plan.stored_list(row.get("spend_logs_metadata"), "failed_links"):
+            error = _field(link, "error") or ""
+            if error in timeouts and _own_cut_link(row, link):
+                continue
+            key = (_field(link, "api_base") or "", "", _field(link, "model") or "", _field(link, "group") or "", "failure", error, _field(link, "code") or "")
+            groups[key] = groups.get(key, 0) + 1
+    return [{"base": base, "provider": provider, "model": model, "group": group, "status": status, "class": error_class, "code": code, "count": count,
+             "min_prompt": 0, "mean_completion": 0.0, "tiny": 0, "chat": 0, "size_fault": False, "nothing": 0, "held": 0, "stamped": True}
+            for (base, provider, model, group, status, error_class, code), count in groups.items()]
+
+
+# What every request in the window was for. Printed and carried because it was invisible: on 2026-09-09
+# the proxy's own health check was 55.3% of the fleet's traffic and no page said so.
+PURPOSE_LIVENESS = "litellm-internal-health-check"
+PURPOSE_HOURS = 24
+
+
+def purposes_from_log(hours=PURPOSE_HOURS):
+    """{purpose: counters} over `hours`, split by who asked, not by what was asked.
+
+    Same connection as `rows_from_log`, same UTC boundary: `startTime` is naive UTC while the session is
+    local, and a bare `now()` selects a window three hours short.
+    """
+    url = env.env_value("DATABASE_URL", ENV_FILE)
+    match = re.match(r".*://([^:]+):([^@]+)@([^:/]+):?(\d*)/(\S+)", url or "")
+    if not match:
+        return {}, "no spend log configured"
+    user, password, host, port, database = match.groups()
+    query = (
+        "select case"
+        "         when coalesce(metadata->>'user_api_key_alias','') = '%s' then 'liveness'"
+        "         when api_key = 'litellm_proxy_master_key' then 'bench'"
+        "         else 'work' end,"
+        "       count(*),"
+        "       count(*) filter (where status = 'success'),"
+        "       count(*) filter (where status <> 'success'),"
+        "       count(*) filter (where coalesce(metadata->'error_information'->>'error_code','') = '429'),"
+        "       coalesce(sum(total_tokens),0),"
+        "       coalesce(round(sum(spend)::numeric, 6), 0) "
+        "from \"LiteLLM_SpendLogs\" "
+        "where \"startTime\" >= (now() at time zone 'UTC') - interval '%d hours' "
+        "group by 1;" % (PURPOSE_LIVENESS, int(hours)))
+    result = subprocess.run(["psql", "-h", host, "-p", port or "5432", "-U", user, "-d", database,
+                             "-tAc", query], capture_output=True, text=True,
+                            env={"PGPASSWORD": password, "PATH": "/usr/bin:/bin"}, timeout=300)
+    if result.returncode:
+        return {}, (result.stderr or "").strip()[:140]
+    out = {}
+    for line in result.stdout.splitlines():
+        parts = [p.strip() for p in line.split("|")]
+        if len(parts) < 7 or parts[0] not in ("work", "liveness", "bench"):
+            continue
+        try:
+            out[parts[0]] = {"rows": int(parts[1]), "ok": int(parts[2]), "failed": int(parts[3]),
+                             "refused_429": int(parts[4]), "tokens": int(parts[5]),
+                             "usd": float(parts[6] or 0)}
+        except ValueError:
+            continue
+    total = sum(row["rows"] for row in out.values()) or 1
+    for row in out.values():
+        row["share"] = round(100.0 * row["rows"] / total, 1)
+    return {"hours": int(hours), "total_rows": sum(row["rows"] for row in out.values()),
+            "by_purpose": out,
+            "note": "liveness = the proxy's own background health check; bench = the orchestrator's own tools "
+                    "and llm-verify on the master key; work = the rooms, the bridge, the panel, the MCP"}, ""
+
+
+def say_purposes(purposes):
+    """One block, so `liveness` outgrowing `work` again cannot happen quietly."""
+    rows = (purposes or {}).get("by_purpose") or {}
+    if not rows:
+        return
+    say("=== requests in the last %d h, by purpose (work / liveness / bench)" % purposes.get("hours", 0))
+    for name in ("work", "liveness", "bench"):
+        row = rows.get(name)
+        if not row:
+            say("  %-9s %6d rows" % (name, 0))
+            continue
+        say("  %-9s %6d rows %5.1f%%  ok %5d  failed %5d  429 %5d  %10d tokens  usd %.6f"
+            % (name, row["rows"], row["share"], row["ok"], row["failed"], row["refused_429"],
+               row["tokens"], row["usd"]))
+    liveness = (rows.get("liveness") or {}).get("share") or 0
+    work = (rows.get("work") or {}).get("share") or 0
+    if liveness > work:
+        say("  [!!] liveness is the largest share of the fleet's traffic - one mechanism too many is "
+            "asking whether we are alive")
+
+NOTIFY_STATE = "/var/lib/model-health/notify-state.json"
+
+
+def _read_notify_state():
+    return gateway_store.read_json(NOTIFY_STATE, {})
+
+
+def _write_notify_state(data):
+    """Atomic, through the store: a truncated state file must never read back as "not bad"."""
+    gateway_store.write_json(NOTIFY_STATE, data)
+
+
+def notify_purposes(purposes):
+    """Tell a human when liveness overtakes work, and again when it stops - never once a tick.
+
+    Measured on this host before this was written: the condition below (liveness share > work share,
+    the same one `say_purposes` already prints as "[!!]") was true on all 64 ten-minute ticks since it
+    first appeared, each with different numbers behind it - so comparing text, the way the notice channel
+    dedupes everything else, would not have caught a single repeat. This keeps its own before/after
+    state instead and only calls the hook on a change: one message going bad, one message
+    recovering, silence while the state holds - the same pattern a gateway watcher uses.
+    """
+    rows = (purposes or {}).get("by_purpose") or {}
+    if not rows:
+        return
+    liveness = (rows.get("liveness") or {}).get("share") or 0
+    work = (rows.get("work") or {}).get("share") or 0
+    bad = liveness > work
+    was_bad = bool(_read_notify_state().get("bad"))
+    if bad == was_bad:
+        return
+    detail = "liveness %.1f%% vs work %.1f%% of the last %dh" % (liveness, work, purposes.get("hours", 0))
+    if bad:
+        text = ("model-health on %s: [!!] liveness is again the largest share of the fleet's traffic "
+                "(%s)" % (os.uname().nodename, detail))
+    else:
+        text = ("model-health on %s: liveness dropped back below work (%s) - recovered"
+                % (os.uname().nodename, detail))
+    hook.notify(text, "model-health")
+    _write_notify_state({"bad": bad, "when": int(time.time()), "detail": detail})
+
+
+def gather(minutes):
+    """{route: counters} for one window, plus the client faults, which belong to nobody's health."""
+    rows, error = rows_from_log(minutes)
+    routes, client = {}, {"count": 0, "reasons": {}}
+    if error:
+        return routes, client, error
+    for row in rows:
+        if row.get("stamped"):
+            # A failed attempt stamped on its request's row: it left the proxy (the router opened a deployment for it), so it is never ours.
+            kind = classify(row["class"], row["code"], row["base"] or "stamped")
+            if kind != "broken":
+                continue                     # a 429 or a refusal before the next link is the quota gate's and the router's business, not a health fact
+        else:
+            kind = ("ok" if row["status"] == "success"
+                    else classify(row["class"], row["code"], row["base"], row.get("size_fault")))
+        if kind == "client_fault":
+            client["count"] += row["count"]
+            label = ("%s %s" % (row["class"] or "?", row["code"] or "")).strip()
+            client["reasons"][label] = client["reasons"].get(label, 0) + row["count"]
+            continue
+        basket, lane = basket_of_row(row)
+        if lane:
+            continue                         # the gateway's own answer for a lane with nothing to try: no route's health
+        bare = str(row["model"] or "").split("/")[-1] or row["group"] or "?"
+        key = "%s|%s" % (basket, bare)
+        entry = routes.setdefault(key, {"ok": 0, "kinds": {}, "ceiling": 0, "answers": 0, "tiny": 0,
+                                        "completion_sum": 0.0, "client_gone": 0})
+        if kind == "ok":
+            text = not any(marker in str(row["model"] or "").lower() for marker in NON_CHAT)
+            if text and row["class"] == "ClientDisconnected":
+                # The client hung up. What came back with nothing is this route's hang only where its own link held the call (`held`); the rest was
+                # spent by an earlier link (stamped on the row, counted above) and says nothing of this route, so it is no attempt of its own.
+                gone = row.get("nothing") or 0
+                held = min(gone, row.get("held") or 0)
+                if held:
+                    entry["kinds"]["hung"] = entry["kinds"].get("hung", 0) + held
+                entry["client_gone"] += gone - held
+                entry["ok"] += row["count"] - gone
+                continue
+            # A completed answer of 3 tokens or fewer to a question of 2000 or more is empty: a failure, no longer a note.
+            tiny = row["tiny"] if text else 0
+            # ... and so is an answer that is a tool call written as text (`texted`): the same kind, so the one rule that counts empty answers sees it.
+            texted = row.get("texted", 0) if text else 0
+            empty = min(row["count"], tiny + texted)
+            if empty:
+                entry["kinds"]["empty"] = entry["kinds"].get("empty", 0) + empty
+            entry["ok"] += row["count"] - empty
+            # `answers` counts chat completions only - it is the denominator of the short-answer share.
+            entry["answers"] += row["chat"]
+            entry["tiny"] += tiny
+            entry["completion_sum"] += row["mean_completion"] * row["chat"]
+        else:
+            entry["kinds"][kind] = entry["kinds"].get(kind, 0) + row["count"]
+            if kind == "too_big" and row["min_prompt"]:
+                # Only from a provider-side refusal, and the *smallest* refused size: an upper bound is
+                # tightest there. LiteLLM's own pre-call refusals carry no api_base and are excluded above,
+                # which is why this is rare - and why it is a trigger to re-bench, not a value to route on.
+                known = entry["ceiling"]
+                entry["ceiling"] = min(known, row["min_prompt"]) if known else row["min_prompt"]
+    return routes, client, ""
+
+
+def totals(entry):
+    """(answers, failures the model is to blame for - `BLAMED` -, all failures)."""
+    ok = int(entry.get("ok") or 0)
+    kinds = entry.get("kinds") or {}
+    broken = sum(int(kinds.get(kind) or 0) for kind in BLAMED)
+    failures = sum(int(value) for value in kinds.values())
+    return ok, broken, failures
+
+
+wilson_lower = latency_plan.wilson_lower      # the lower bound of a proportion: one definition, the planner's failing mark reads it too
+
+
+def load_previous():
+    return gateway_store.read_json(HEALTH, {}) or {}
+
+
+def write_atomic(payload):
+    """Through the store (atomic): a truncated `health.json` reads as `{}` and discards every rest."""
+    gateway_store.write_json(HEALTH, payload)
+
+
+def plan_still_has_heads():
+    """Ask the planner whether every lane still has something to route to."""
+    try:
+        result = subprocess.run(["python3", "/usr/local/bin/model-plan", "--check"],
+                                capture_output=True, text=True, timeout=900)
+    except Exception as error:                                    # noqa: BLE001
+        return True, "the planner could not be asked (%s); the rests stand" % str(error)[:60]
+    tail = [line for line in (result.stdout or "").splitlines() if line.strip()][-2:]
+    return result.returncode == 0, " / ".join(tail)[:180]
+
+
+def evidence_window(key, windows, slow_entry):
+    """(minutes, counters) this route is judged over: its own evidence, not the busiest route's.
+
+    The smallest fast window in which the route has MIN_ATTEMPTS. If even the widest is short, the day's
+    tally stands in when the route answered nothing in it (yield 0 over MIN_ATTEMPTS attempts) and is still
+    failing in the widest fast window - a slow link whose every attempt is a timeout. A route that answers
+    sometimes never gets the day: it keeps the widest fast window and stays "too little" until it has more.
+    """
+    for minutes, routes in windows:
+        entry = routes.get(key) or {}
+        ok, _, failures = totals(entry)
+        if ok + failures >= MIN_ATTEMPTS:
+            return minutes, entry
+    minutes, routes = windows[-1]
+    entry = routes.get(key) or {}
+    day_ok, _, day_failures = totals(slow_entry)
+    if day_ok == 0 and day_failures >= MIN_ATTEMPTS and totals(entry)[1]:
+        return SLOW_HOURS * 60, slow_entry
+    return minutes, entry
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument("--print", dest="show", action="store_true", help="show the table, write nothing")
+    parser.add_argument("--no-rest", action="store_true", help="ratings only")
+    parser.add_argument("--floor", type=float, default=BROKEN_FLOOR,
+                        help="the Wilson lower bound on the broken fraction that rests a route "
+                             "(default %.2f)" % BROKEN_FLOOR)
+    args = parser.parse_args()
+
+    slow, client_slow, error = gather(SLOW_HOURS * 60)
+    if error:
+        say("  the spend log could not be read: %s" % error)
+        return 1
+    if not slow:
+        say("  nothing in the spend log to judge - no health written")
+        return 0
+
+    # Every fast window is read once; each route then picks its own (`evidence_window`). Choosing one window
+    # for the fleet by its busiest route left a route that fails slowly - each timeout takes minutes - with
+    # a handful of attempts in a window sized for the busy ones: ~10 h at zero answers, ~230 timeouts, and
+    # "too little to decide on" every tick.
+    windows, client_fast, client_minutes = [], {"count": 0, "reasons": {}}, 0
+    for minutes in FAST_STEPS:
+        routes, client, error = gather(minutes)
+        if error:
+            continue
+        windows.append((minutes, routes))
+        client_fast, client_minutes = client, minutes       # the client count is that of the last step that read ok; say which
+    if not windows:
+        windows = [(FAST_STEPS[0], {})]
+    window_used = windows[0][0]
+
+    now = int(time.time())
+    previous = (load_previous().get("routes") or {})
+    today = day_window.key_in(None, time.time())      # a daily counter of the gateway's own: one calendar, not the host clock's
+
+    out = {"version": VERSION, "written": now,
+           "windows": {"fast_minutes": 0, "slow_hours": SLOW_HOURS,
+                       "min_attempts": MIN_ATTEMPTS, "broken_floor": args.floor},
+           "client_faults": {"day": client_slow["count"], "window": client_fast["count"],
+                             "window_minutes": client_minutes,
+                             "reasons": client_slow["reasons"],
+                             "note": "failures that never left the proxy: our own headers and keys, "
+                                     "charged to nobody's health"},
+           "routes": {}}
+    purposes, purpose_error = purposes_from_log()
+    if purpose_error:
+        say("  the traffic could not be split by purpose: %s" % purpose_error)
+    out["purposes"] = purposes
+
+    rested, kept, escalate = [], [], []
+    for key, entry in sorted(slow.items()):
+        ok, broken, failures = totals(entry)
+        attempts = ok + failures
+        answers_yield = round(ok / float(attempts), 3) if attempts else 1.0
+        blame = round(broken / float(ok + broken), 3) if (ok + broken) else 0.0
+        window_min, fast_entry = evidence_window(key, windows, entry)
+        window_used = max(window_used, window_min)
+        fast_ok, fast_broken, fast_failures = totals(fast_entry)
+        fast_attempts = fast_ok + fast_failures
+
+        record = {
+            "basket": key.split("|", 1)[0], "model": key.split("|", 1)[1],
+            "ok_24h": ok, "attempts_24h": attempts, "kinds_24h": entry["kinds"],
+            "ok_window": fast_ok, "attempts_window": fast_attempts, "window_minutes": window_min,
+            "kinds_window": fast_entry.get("kinds") or {},
+            # What orders the queue: a route that answers nothing is worth nothing, whoever's fault it is.
+            "yield": answers_yield,
+            # What may rest it: only failures the model or its endpoint caused.
+            "blame": blame,
+            "blame_lower": round(wilson_lower(broken, ok + broken), 3) if (ok + broken) else 0.0,
+            "factor": round(max(0.5, min(1.0, 0.5 + 0.5 * answers_yield)), 3),
+            "ceiling": entry.get("ceiling") or 0,
+        }
+        if entry.get("answers"):
+            record["mean_completion"] = round(entry["completion_sum"] / entry["answers"], 1)
+            record["tiny_answers"] = entry.get("tiny") or 0
+            record["answers_chat"] = entry["answers"]
+        if entry.get("client_gone"):
+            # Calls the client hung up on while an earlier link held them: shown, charged to nobody (`fl_failed_links` names who held them).
+            record["client_gone_24h"] = entry["client_gone"]
+
+        was = previous.get(key) or {}
+        record["rests_today"] = int(was.get("rests_today") or 0) if was.get("rest_day") == today else 0
+        record["rest_day"] = today
+        if int(was.get("rest_until") or 0) > now:
+            record["rest_until"] = int(was["rest_until"])
+            record["rest_reason"] = was.get("rest_reason", "")
+
+        if not args.no_rest and not args.show and not record.get("rest_until"):
+            bound = wilson_lower(fast_broken, fast_ok + fast_broken)
+            if fast_attempts >= MIN_ATTEMPTS and bound >= args.floor:
+                if record["rests_today"] + 1 >= RESTS_BEFORE_DENY:
+                    escalate.append("%s: %d rest(s) today and still breaking (%d of %d in %d min) - this "
+                                    "is a deny, not a rest" % (key, record["rests_today"], fast_broken,
+                                                               fast_attempts, window_min))
+                minutes = min(REST_CAP_MINUTES, REST_MINUTES * (2 ** record["rests_today"]))
+                record["rest_until"] = now + minutes * 60
+                record["rests_today"] += 1
+                record["rest_reason"] = ("%d of %d attempts broke in %d minutes (lower bound %.2f >= %.2f)"
+                                         % (fast_broken, fast_attempts, window_min, bound, args.floor))
+                rested.append("%s for %d min" % (key, minutes))
+            elif fast_broken and fast_attempts < MIN_ATTEMPTS:
+                kept.append("%s: %d broke of %d in %d min - too little to decide on"
+                            % (key, fast_broken, fast_attempts, window_min))
+        out["routes"][key] = record
+
+    out["windows"]["fast_minutes"] = window_used        # the widest any route needed; each record has its own
+
+    say("  window per route: %d min up to %d min (widened per route until %d attempts), day %d h"
+        % (FAST_STEPS[0], window_used, MIN_ATTEMPTS, SLOW_HOURS))
+    say("  %-34s %7s %8s %6s %6s %6s  %s" % ("route", "ok/24h", "attempts", "yield", "blame", "factor",
+                                             "the day's failures"))
+    for key, record in sorted(out["routes"].items(), key=lambda row: row[1]["yield"]):
+        kinds = ", ".join("%s %d" % (kind, count) for kind, count
+                          in sorted((record["kinds_24h"] or {}).items()))
+        state = ""
+        if record.get("rest_until", 0) > now:
+            state = "RESTING %d min | " % max(0, int((record["rest_until"] - now) / 60))
+        say("  %-34s %7d %8d %6.3f %6.3f %6.3f  %s%s"
+            % (key[:34], record["ok_24h"], record["attempts_24h"], record["yield"], record["blame"],
+               record["factor"], state, kinds[:64]))
+
+    say_purposes(out.get("purposes") or {})
+    if out["client_faults"]["day"]:
+        say("  our own faults, charged to nobody: %d today - %s"
+            % (out["client_faults"]["day"],
+               ", ".join("%s x%d" % (reason, count) for reason, count
+                         in sorted(out["client_faults"]["reasons"].items(), key=lambda row: -row[1])[:3])))
+    gone = sum(record.get("client_gone_24h") or 0 for record in out["routes"].values())
+    if gone:
+        say("  the client hung up on %d call(s) today while an earlier link held them - charged to the link that held them, not to the one "
+            "that was open last" % gone)
+    for line in kept:
+        say("  kept: %s" % line)
+    for line in escalate:
+        say("  [!] %s" % line)
+
+    if args.show:
+        say("  --print: nothing written")
+        return 0
+
+    write_atomic(out)
+    if rested:
+        ok, detail = plan_still_has_heads()
+        if not ok:
+            for key in list(out["routes"]):
+                if any(key in line for line in rested):
+                    out["routes"][key].pop("rest_until", None)
+                    out["routes"][key].pop("rest_reason", None)
+            write_atomic(out)
+            say("  the rests were withdrawn: without them a lane would have no head (%s)" % detail)
+        else:
+            say("  resting: %s" % ", ".join(rested))
+    say("  written: %s (%d routes, version %d)" % (HEALTH, len(out["routes"]), VERSION))
+    notify_purposes(out.get("purposes") or {})
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

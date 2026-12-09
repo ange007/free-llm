@@ -1,0 +1,12 @@
+[Unit]
+Description=One policy loop: the policy writers as stages, one write of providers.yaml and one planner run per pass
+# The stages (quota-watch, quota-replan, model-daily-cap, model-refusals, litellm-unpin, last-chance-scrub, model-guard,
+# model-repair) each keep their own cadence, arguments and environment file inside the loop; see `model-policy --status`.
+After=network-online.target litellm.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/model-policy
+Nice=10
+# The stages have budgets of their own (600-3600 s of running time); this only ends a pass that no budget could.
+TimeoutStartSec=5400

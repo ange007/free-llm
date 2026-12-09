@@ -1,0 +1,13 @@
+[Unit]
+Description=Look at a gateway change litellm-reload is holding for a restart that happens anyway
+# A write of only fallback rows (and other rows the running proxy can do without) waits up to RELOAD_LAZY_MAX_SECONDS. The
+# bound is only checked when litellm-reload is called, so this calls it every 5 minutes (litellm-reload-recheck.timer).
+# `--recheck` does nothing, and says nothing, while no change is held.
+After=litellm.service
+
+[Service]
+EnvironmentFile=-/etc/litellm/hooks.env
+Type=oneshot
+ExecStart=/usr/local/bin/litellm-reload --recheck --why lazy-recheck
+Nice=10
+TimeoutStartSec=900

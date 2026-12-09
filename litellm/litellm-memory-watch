@@ -1,0 +1,175 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""Bound a leak nobody has isolated yet: reload the proxy, drained, before the kernel OOM-kills it.
+
+WHY
+---
+The kernel oom-killed
+`litellm` on one gateway at 2026-09-29 04:20:20 UTC (memcg `/lxc/<id>/ns/system.slice/litellm.service`,
+anon-rss 3.1 GB against the unit's `MemoryMax=3G`). After that restart RSS reached 2.97 GB in 6.5 h
+(~450 MB/h). Measured again the same day over ~40 minutes of real traffic on the *next* restart (13:55
+UTC onward): RSS climbed from ~1.02 GB to ~1.13 GB in 603 s - about 530 MB/h, the same order of magnitude.
+`py-spy dump` on the live process the same session showed `litellm-logging_0` through `litellm-logging_29`
+(and climbing) - LiteLLM's own `BoundedLoggingThreadPoolExecutor` (`litellm_core_utils/thread_pool_
+executor.py`, `max_workers=100`, `max_pending_tasks=10000` - a queued task pins its request/response
+payload until run), a plausible driver that was not conclusively isolated in the time available. No
+callback this gateway owns (`lane_wait.py`, `cooldown_bound.py`, `local_window.py`, `stream_deadline.py`,
+`chain_deadline.py`, `strip_thinking.py`) keeps an unbounded structure - all of their caches, deques and
+reservation maps are either fixed-size or keyed on the small, static set of deployments/lanes.
+
+So, per the task: fix at the source if you can, otherwise bound it. This is the bound. It is deliberately
+dumb - a fraction of `MemoryMax`, checked on a clock - because the mechanism was not pinned down, and a
+watcher this simple has few ways to be wrong about the one thing it must get right: reload before the
+kernel does, not after.
+
+WHAT IT DOES
+------------
+Every INTERVAL seconds, reads the proxy unit's own cgroup `memory.current` and `memory.max` (the cgroup is the one systemd
+reports for the unit, `systemctl show -p ControlGroup`; the limit is the unit's MemoryMax, which the gateway ships a default
+drop-in for). Once
+`memory.current` is at or above THRESHOLD_PCT of `memory.max`, it asks `litellm-reload --force` for a
+restart - the same tool every other guard on this gateway already uses, so the restart is drained (defers
+behind in-flight requests, waits in place if it is itself the deferred callback - see litellm-reload's own
+`running_as_pending()` fix) rather than a hard kill. COOLDOWN_SECONDS bounds how often it will ask again,
+so one slow drain does not trigger a pile of overlapping reload requests. It says so once per trigger,
+through the journal and the consumer's notice hook (not --urgent, so the hook's own repeat-hold still applies), and
+never restarts anything itself - `litellm-reload` decides whether and when.
+
+    litellm-memory-watch                 # the service loop
+    litellm-memory-watch --once          # one sample; reload if over the threshold; exit
+    litellm-memory-watch --once --threshold-pct 1 --no-notify   # prove the trigger path on a well proxy
+
+Environment (/etc/default/litellm-memory-watch): LITELLM_MEMORY_WATCH_THRESHOLD_PCT (70),
+LITELLM_MEMORY_WATCH_INTERVAL (30), LITELLM_MEMORY_WATCH_COOLDOWN (600), LITELLM_MEMORY_WATCH_NOTIFY (1).
+"""
+import argparse
+import io
+import os
+import socket
+import subprocess
+import sys
+import time
+
+# Which cgroup holds the proxy: systemd says (`ControlGroup` of the unit, wherever the unit sits - a container, a user slice, a
+# renamed unit); LITELLM_MEMORY_WATCH_CGROUP names a directory outright (tests, odd hosts). The limit and the usage are read from
+# that cgroup's own files, which are what systemd applied from the unit's MemoryMax.
+UNIT = os.environ.get("LITELLM_MEMORY_WATCH_UNIT", "litellm.service")
+CGROUP = os.environ.get("LITELLM_MEMORY_WATCH_CGROUP", "")
+CGROUP_ROOT = "/sys/fs/cgroup"
+CGROUP_FALLBACK = CGROUP_ROOT + "/system.slice/litellm.service"
+THRESHOLD_PCT = float(os.environ.get("LITELLM_MEMORY_WATCH_THRESHOLD_PCT", "70"))
+INTERVAL = float(os.environ.get("LITELLM_MEMORY_WATCH_INTERVAL", "30"))
+COOLDOWN_SECONDS = float(os.environ.get("LITELLM_MEMORY_WATCH_COOLDOWN", "600"))
+NOTIFY = os.environ.get("LITELLM_MEMORY_WATCH_NOTIFY", "1") not in ("0", "no", "false", "")
+RELOAD_BIN = "/usr/local/bin/litellm-reload"
+
+# The consumer's notice hook (`lib/notify.py`): the gateway tells nobody by itself, it runs the hook FREE_LLM_NOTIFY names.
+for _lib in (os.environ.get("FREE_LLM_LIB"), os.path.join(os.path.dirname(os.path.abspath(__file__)), "lib"),
+             "/usr/local/lib/free-llm"):
+    if _lib and os.path.isfile(os.path.join(_lib, "notify.py")):
+        sys.path.append(_lib)
+        break
+import notify as hook                                              # noqa: E402
+
+
+def log(msg):
+    print(msg, flush=True)
+
+
+def read_int(path):
+    try:
+        with io.open(path, encoding="utf-8") as fh:
+            text = fh.read().strip()
+        return int(text) if text.isdigit() else None
+    except OSError:
+        return None
+
+
+def cgroup_dir():
+    """The directory of the proxy's cgroup: the one named in LITELLM_MEMORY_WATCH_CGROUP, else the one systemd reports for the
+    unit, else the default place of a system unit."""
+    if CGROUP:
+        return CGROUP
+    try:
+        asked = subprocess.run(["systemctl", "show", UNIT, "-p", "ControlGroup", "--value"],
+                               capture_output=True, text=True, timeout=10).stdout.strip()
+    except (OSError, subprocess.SubprocessError):
+        asked = ""
+    return CGROUP_ROOT + asked if asked.startswith("/") else CGROUP_FALLBACK
+
+
+def usage():
+    """(current_bytes, max_bytes, pct) for the proxy unit's own cgroup, or (None, None, None) while the
+    unit is down or an unbounded MemoryMax makes the fraction meaningless."""
+    where = cgroup_dir()
+    current = read_int(os.path.join(where, "memory.current"))
+    limit = read_int(os.path.join(where, "memory.max"))
+    if current is None or not limit:
+        return current, limit, None
+    return current, limit, 100.0 * current / limit
+
+
+def mb(value):
+    return "?" if value is None else "%d" % (value // (1024 * 1024))
+
+
+def tell(text, enabled):
+    log(text)
+    if not enabled:
+        return
+    if not hook.notify(text, "litellm-memory-watch"):
+        log("the notice hook could not carry it")
+
+
+def trigger_reload(pct, current, limit, notify):
+    why = ("litellm-memory-watch: RSS at %.0f%% of MemoryMax (%s MB / %s MB) - reloading before the "
+           "kernel does" % (pct, mb(current), mb(limit)))
+    log(why)
+    try:
+        result = subprocess.run([RELOAD_BIN, "--now", "--force", "--why", why],
+                                capture_output=True, text=True, timeout=200)
+        outcome = (result.stdout or result.stderr or "").strip().splitlines()[-1:] or [""]
+        tell("litellm-memory-watch on %s: %s -> %s" % (socket.gethostname(), why, outcome[0]),
+             enabled=notify)
+        return result.returncode == 0
+    except Exception as error:                                    # noqa: BLE001
+        tell("litellm-memory-watch on %s: %s -> could not run litellm-reload: %s"
+             % (socket.gethostname(), why, error), enabled=notify)
+        return False
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument("--once", action="store_true", help="one sample, then exit")
+    parser.add_argument("--threshold-pct", type=float, default=THRESHOLD_PCT)
+    parser.add_argument("--no-notify", action="store_true")
+    args = parser.parse_args()
+    notify = NOTIFY and not args.no_notify
+
+    log("litellm-memory-watch: threshold %.0f%%, every %ss, cooldown %ss between reload requests%s"
+        % (args.threshold_pct, INTERVAL, COOLDOWN_SECONDS, "" if notify else " (notify off)"))
+    last_trigger = 0.0
+    while True:
+        current, limit, pct = usage()
+        if pct is None:
+            if args.once:
+                log("no reading (unit down, or MemoryMax unbounded - set one in a litellm.service.d drop-in) - nothing to do")
+                return 0
+        elif pct >= args.threshold_pct:
+            since = time.time() - last_trigger
+            if since >= COOLDOWN_SECONDS:
+                last_trigger = time.time()
+                trigger_reload(pct, current, limit, notify)
+            elif args.once:
+                log("at %.0f%% (%s MB / %s MB), over the %.0f%% line, but %ds into the %ds cooldown - "
+                    "not asking again yet" % (pct, mb(current), mb(limit), since, COOLDOWN_SECONDS))
+        elif args.once:
+            log("at %.0f%% (%s MB / %s MB), below %.0f%% - nothing to do"
+                % (pct, mb(current), mb(limit), args.threshold_pct))
+        if args.once:
+            return 0
+        time.sleep(INTERVAL)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

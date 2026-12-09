@@ -1,0 +1,11 @@
+# Line endings, decided here rather than by whoever clones this.
+#
+# Every executable in `litellm/` is a script with a shebang and no `.sh` suffix, and a CRLF in the first
+# line makes the kernel look for an interpreter called `python3\r`. The error a reader then gets is
+# `bad interpreter: No such file or directory`, which sends them looking at their python install. A clone
+# on a machine with `core.autocrlf=true` produced exactly that, which is why this file exists.
+* text=auto eol=lf
+
+# Nothing here is binary, but say so for the two that a diff should not try to be clever about.
+*.json  text eol=lf diff
+*.yaml  text eol=lf

@@ -1,0 +1,77 @@
+#!/usr/bin/env python3
+"""task-analysis: print a Task Analysis Engine document for one task.
+
+Reads one JSON object from stdin (or `--file`), runs the engine, prints the document on
+stdout. Exit 0 on success, 1 on a request the engine refuses (bad shape, over the limit,
+recursive, misconfigured classifier), 2 on a usage error. No model is run unless the mode
+needs one, and none is run for `heuristic`. The same document a caller would get from the
+`analyze_task` MCP tool or the `task_analysis` proxy callback.
+
+    echo '{"task":"Design a scalable authentication system","mode":"auto"}' | task-analysis
+    task-analysis --file request.json
+    task-analysis --mode heuristic <<< '{"task":"..."}'
+"""
+import argparse
+import json
+import os
+import sys
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+for _base in (HERE, "/usr/local/lib/free-llm", "/etc/litellm"):
+    if os.path.isdir(_base) and _base not in sys.path:
+        sys.path.append(_base)
+
+import task_analysis as ta                                             # noqa: E402
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    ap.add_argument("--file", help="read the request from this file instead of stdin")
+    ap.add_argument("--mode", choices=("heuristic", "llm", "auto", "model"),
+                    help="override the request's mode")
+    ap.add_argument("--transport", choices=("gateway", "none"), default="gateway",
+                    help="gateway: the classifier may call the gateway (llm/auto modes); "
+                         "none: heuristic only, no model is run even in auto mode")
+    args = ap.parse_args()
+
+    if args.file:
+        try:
+            with open(args.file, encoding="utf-8") as fh:
+                raw = fh.read()
+        except OSError as err:
+            print("task-analysis: cannot read %s: %s" % (args.file, err), file=sys.stderr)
+            return 2
+    else:
+        raw = sys.stdin.read()
+    if not raw.strip():
+        print("task-analysis: no request on stdin (expected one JSON object)", file=sys.stderr)
+        return 2
+    try:
+        payload = json.loads(raw)
+    except ValueError as err:
+        print("task-analysis: the input is not JSON: %s" % err, file=sys.stderr)
+        return 2
+    if not isinstance(payload, dict):
+        print("task-analysis: the input must be a JSON object", file=sys.stderr)
+        return 2
+    if args.mode:
+        payload["mode"] = args.mode
+
+    if args.transport == "none":
+        # never touch a model: the mode is forced to heuristic
+        payload["mode"] = "heuristic"
+    try:
+        document = ta.analyze(payload)
+    except ta.InputError as err:
+        print(json.dumps({"error": str(err)}, ensure_ascii=False), file=sys.stderr)
+        return 1
+    except Exception as err:                                           # noqa: BLE001 - honest on failure
+        print(json.dumps({"error": "the engine failed: %s" % str(err)[:240]}, ensure_ascii=False),
+              file=sys.stderr)
+        return 1
+    print(json.dumps(document, ensure_ascii=False, indent=2))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

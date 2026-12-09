@@ -1,0 +1,1198 @@
+#!/usr/bin/env python3
+"""Read every provider's allowance where its registry entry says, and write the ONE quota state of the gateway.
+
+Each provider names, in `adapter.quota` of `providers-registry.json`, how its allowance is read: an HTTP endpoint, a JSON
+file, or an estimate from our own spend log; which fields hold the counter; when it resets; whether part of it is the
+owner's. This script knows none of that by name - a provider is added by one registry object and nothing here changes.
+The result is `/etc/litellm/quota-state.json` (see `quota_state.py` for the file and for the rules every reader applies).
+
+One more job, taken over from the old per-provider watchers: the spend guard. A metered or prepaid provider whose entry has
+a `guard` is switched off in the policy's `paid:` map when the day's spend or the credit left crosses it, and the chains are
+re-planned once. A subscription is never switched: the quota gate pauses it while a window is used up.
+
+And the owner's money ceiling: an account the policy's `paid_daily_usd:` names gets one more window, `daily money ceiling`, whose
+used share is the list price of its calls today (the provider's own day, `day_window`) in the spend log and whose limit is the ceiling. It is an ordinary window, so
+the quota gate holds the account out of every lane once it is spent and until that day ends, and the planner, the panel and
+`lane_wait` read that hold the way they read any spent allowance. Whether or not the account has a quota adapter.
+
+    quota-watch           read every provider, write the state
+    quota-watch --dry-run   print what would be written and done, change nothing
+    quota-watch --print     show the state file as a table
+
+Environment (tests and odd hosts): QUOTA_STATE_FILE, PROVIDER_REGISTRY, POLICY (providers.yaml), QUOTA_WATCH_ENV (the key
+file), QUOTA_WATCH_PLAN (model-plan), QUOTA_WATCH_NOTIFY (a notice command; the default is the consumer's hook, FREE_LLM_NOTIFY).
+"""
+import argparse
+import json
+import math
+import os
+import re
+import shlex
+import subprocess
+import sys
+import time
+import urllib.error
+import urllib.request
+
+for _base in (os.path.dirname(os.path.abspath(__file__)), "/usr/local/lib/free-llm", "/etc/litellm"):
+    if os.path.isfile(os.path.join(_base, "quota_state.py")):
+        sys.path.insert(0, _base)
+        break
+# The consumer's notice hook (`lib/notify.py`): the gateway tells nobody by itself, it runs the hook FREE_LLM_NOTIFY names.
+for _lib in (os.environ.get("FREE_LLM_LIB"), os.path.join(os.path.dirname(os.path.abspath(__file__)), "lib"),
+             "/usr/local/lib/free-llm"):
+    if _lib and os.path.isfile(os.path.join(_lib, "notify.py")):
+        sys.path.append(_lib)
+        break
+import notify as hook                                              # noqa: E402
+import provider_map                                                # noqa: E402
+import day_window                                                  # noqa: E402  (the day a provider counts its allowance in: its registry `adapter.day_zone`)
+import quota_state as qs                                         # noqa: E402
+import lane_policy                                                 # noqa: E402
+import lane_roles                                                  # noqa: E402  (what each lane is for)
+import pool_limits                                                 # noqa: E402  (`day_pace`: how much of a day may go at once)
+import gateway_store                                               # noqa: E402  (the only writer of config.yaml and providers.yaml)
+try:
+    import lane_demand                                             # noqa: E402  (what each lane is asked for: the spend log, read once in a few hours)
+except ImportError:                                                # an install that predates the module: no demand reading, nothing else changes
+    lane_demand = None
+
+USER_AGENT = "free-llm/1.0 (+https://github.com/free-llm; model routing gateway)"
+DAY = 86400
+DAY_BURST = pool_limits.DAY_PACE_DEFAULT["burst"]          # the share of a day's allowance that may go at once: the policy's `day_pace.burst`, one reading with the counter's
+HTTP_TIMEOUT = 25
+SOURCE_RANK = {"http": 0, "file": 1, "estimate": 2}
+DEFAULT_ENV_FILE = "/etc/litellm/.env"
+DEFAULT_POLICY = "/etc/litellm/providers.yaml"
+DEFAULT_PLAN = "/usr/local/bin/model-plan"
+PLAN_TIMEOUT = 2400
+CALLS_SQL = ("SELECT coalesce(nullif(model,''), 'unknown') AS model, count(*) FROM \"LiteLLM_SpendLogs\" "
+             "WHERE \"startTime\" >= %s AND status = 'success' AND (%s) GROUP BY 1;")      # `since_sql`: startTime is naive UTC
+SPEND_SQL = ("SELECT coalesce(nullif(model,''), 'unknown') AS model, coalesce(sum(prompt_tokens), 0) AS tok_in, "
+             "coalesce(sum(completion_tokens), 0) AS tok_out FROM \"LiteLLM_SpendLogs\" "
+             "WHERE \"startTime\" >= %s AND status = 'success' AND (%s) GROUP BY 1;")
+
+
+COST_SQL = ("SELECT coalesce(sum(spend), 0), count(*) FILTER (WHERE coalesce(spend, 0) = 0) FROM \"LiteLLM_SpendLogs\" "
+            "WHERE \"startTime\" >= %s AND status = 'success' AND (%s);")
+STEP_SQL = ("SELECT count(*), coalesce(percentile_disc(0.5) WITHIN GROUP (ORDER BY prompt_tokens), 0), "
+            "coalesce(percentile_disc(0.9) WITHIN GROUP (ORDER BY prompt_tokens), 0) FROM \"LiteLLM_SpendLogs\" "
+            "WHERE \"startTime\" > now() - interval '%d hours' AND status = 'success' AND prompt_tokens > 0 "
+            "AND model_group ~ '^(%s)(-fb[0-9]+)?$';")
+ASKED_SQL = STEP_SQL.replace("AND status = 'success' ", "")           # what was ASKED of a lane, refused or served: a refusal carries the size that overflowed
+CONDENSE_LANES = ("condense",)        # the lane whose request size the planner sizes its window from (`quota_state.measured_condense`)
+
+
+class ReadError(Exception):
+    """One meter could not be read; the message is short and carries no secret."""
+
+
+# ------------------------------------------------------------------------------------------------ environment
+def _install_user_agent():
+    """`urllib` announces `Python-urllib/3.x`, which a CDN in front of a provider's API answers with 403 - with a key that
+    works. Installed as the default opener so any helper gets one identity."""
+    opener = urllib.request.build_opener()
+    opener.addheaders = [("User-Agent", USER_AGENT)]
+    urllib.request.install_opener(opener)
+
+
+def state_path():
+    return os.environ.get("QUOTA_STATE_FILE") or qs.FILE
+
+
+def load_env(path=None):
+    """`{NAME: value}` from the key file (shell quoting allowed). Values are never printed."""
+    found = {}
+    try:
+        with open(path or os.environ.get("QUOTA_WATCH_ENV") or DEFAULT_ENV_FILE, encoding="utf-8") as handle:
+            lines = handle.read().splitlines()
+    except OSError:
+        return found
+    for line in lines:
+        line = line.strip()
+        if not line or line.startswith("#"):
+            continue
+        if line.startswith("export "):
+            line = line[len("export "):].strip()
+        if "=" not in line:
+            continue
+        name, value = line.split("=", 1)
+        try:
+            parts = shlex.split(value.strip())
+            found[name.strip()] = parts[0] if parts else ""
+        except ValueError:
+            found[name.strip()] = value.strip().strip("'\"")
+    return found
+
+
+def first_env(entry):
+    names = entry.get("env") or []
+    return names[0] if names else None
+
+
+def needed_env(entry, quota):
+    """The environment names this provider's HTTP meters need (the bearer key and every `{env.NAME}` of a body)."""
+    names = set()
+    balance = quota.get("balance") if isinstance(quota.get("balance"), dict) else None
+    for meter in (quota.get("meters") or []) + ([balance] if balance else []):
+        if meter.get("source", "http") != "http":
+            continue
+        if meter.get("env_optional") and isinstance(meter.get("estimate"), dict):
+            continue                                              # its credential is optional: without it the meter reads its estimate
+        if meter.get("auth") == "bearer":
+            name = meter.get("env") or first_env(entry)
+            if name:
+                names.add(name)
+        names |= set(re.findall(r"\{env\.([A-Za-z0-9_]+)\}", json.dumps(meter.get("body") or {})))
+    return sorted(names)
+
+
+def hosts_of(entry):
+    """Every host that serves this provider, from its registry entry."""
+    found = {provider_map.host_of(entry.get("api_base"))}
+    found |= {provider_map.host_of(value) for value in (entry.get("env_derived") or {}).values()}
+    found |= {provider_map.host_of(value) for value in (entry.get("hosts") or [])}
+    return sorted(host for host in found if host)
+
+
+def basket_of(entry):
+    return str(entry.get("allowance") or entry.get("id") or "")
+
+
+# ------------------------------------------------------------------------------------------------ the policy
+def policy_text():
+    try:
+        with open(os.environ.get("POLICY") or DEFAULT_POLICY, encoding="utf-8") as handle:
+            return handle.read()
+    except OSError:
+        return ""
+
+
+def block_map(lines, key):
+    """`[(line index or None, name, value text)]` of the top-level map `key:` - inline `{a: 1}` or an indented block."""
+    out = []
+    for n, line in enumerate(lines):
+        if not line.startswith(key + ":"):
+            continue
+        rest = line.split(":", 1)[1].split("#", 1)[0].strip()
+        if rest.startswith("{"):
+            for item in rest.strip("{}").split(","):
+                if ":" in item:
+                    name, value = item.split(":", 1)
+                    out.append((None, name.strip().strip("'\""), value.strip()))
+            return out
+        for m in range(n + 1, len(lines)):
+            row = lines[m]
+            if row.strip() and not row.startswith((" ", "\t", "#")):
+                break
+            body = row.split("#", 1)[0]
+            if ":" in body and body.strip():
+                name, value = body.split(":", 1)
+                out.append((m, name.strip().strip("'\""), value.strip()))
+        return out
+    return out
+
+
+def reserve_override(text):
+    """`{basket: share}` from the policy's top-level `quota_reserve` map; a value that is no share is left out."""
+    out = {}
+    for _n, name, value in block_map(text.splitlines(True), "quota_reserve"):
+        try:
+            share = float(value)
+        except ValueError:
+            continue
+        if 0 <= share <= 0.9:
+            out[name] = share
+    return out
+
+
+def paid_switch(text, names):
+    """`(line index, name)` of the first of `names` whose priced models are switched on: a `lanes:` entry whose `paid` class is not
+    `off` (the index is then None), else a `true` line of the old `paid:` block. None when none is."""
+    try:
+        import yaml
+        pol = yaml.safe_load(text) or {}
+    except Exception:                                              # noqa: BLE001 - a policy we cannot read is not ours to switch
+        pol = {}
+    for name in sorted(names):
+        if name in lane_policy.lanes_of(pol) and lane_policy.setting(pol, name, "paid") != "off":
+            return None, name
+    for index, name, value in block_map(text.splitlines(True), "paid"):
+        if index is not None and name in names and value.lower() == "true":
+            return index, name
+    return None
+
+
+def switch_off(name, index, reason):
+    """Switch that provider's priced models off: its `lanes:` entry's `paid` becomes `off` and is recorded as the owner's (a
+    recommendation must not turn the money back on; `index` is None), else the one `paid:` line becomes false. Backup, atomic
+    replace, mode kept. True when the file changed."""
+    path = os.environ.get("POLICY") or DEFAULT_POLICY
+    def off(original):
+        found = paid_switch(original, {name})        # the text now, not the one `index` was read from: a writer may have moved lines
+        if found is None:
+            return None                               # somebody switched it off already
+        index = found[0]
+        if index is None:
+            return lane_policy.set_entry_text(original, name, {"paid": "off", "owner_set": {"paid": True}})
+        lines = original.splitlines(True)
+        line = lines[index]
+        indent = line[:len(line) - len(line.lstrip())]
+        ending = "\r\n" if line.endswith("\r\n") else "\n"
+        lines[index] = "%s%s: false   # disabled automatically: %s%s" % (indent, name, reason, ending)
+        return "".join(lines)
+    return not gateway_store.update_policy(off, "quota-watch", path=path)
+
+
+# ------------------------------------------------------------------------------------------------ side effects
+def say(text):
+    print(text)
+
+
+def notify(severity, kind, text):
+    """One notice through the consumer's hook (QUOTA_WATCH_NOTIFY names another one for this tool); a refusal is never fatal."""
+    override = os.environ.get("QUOTA_WATCH_NOTIFY")
+    if not override:
+        hook.notify(text, "quota-watch", severity=severity, kind=kind, category="models")
+        return
+    try:
+        subprocess.run([override, "--quiet", "--severity", severity, "--kind", kind, "--source", "quota-watch",
+                        "--category", "models", text], check=False, timeout=30)
+    except Exception:                                              # noqa: BLE001
+        pass
+
+
+def run_plan():
+    """`model-plan --apply --write` (it installs the chains and reloads the proxy). Returns the exit code."""
+    try:
+        return gateway_store.request_plan(timeout=PLAN_TIMEOUT, reload_urgent=True,      # a spent window: no waiting
+                                          plan=os.environ.get("QUOTA_WATCH_PLAN") or DEFAULT_PLAN).returncode
+    except Exception as error:                                     # noqa: BLE001
+        say("the planner could not run: %s" % str(error)[:120])
+        return 1
+
+
+def spend_rows(hosts, since=None):
+    """Successful calls to these hosts from the spend log since `since` (epoch; the start of today, UTC, by default), `[(model, tokens_in, tokens_out)]`, or None."""
+    clean = [re.sub(r"[^a-z0-9.:-]", "", host.lower()) for host in hosts]
+    clean = [host for host in clean if host]
+    if not clean:
+        return None
+    since = day_window.window_in(None, time.time())[0] if since is None else since
+    sql = SPEND_SQL % (day_window.since_sql(since), " OR ".join("api_base LIKE '%%%s%%'" % host for host in clean))
+    try:
+        result = subprocess.run(["su", "-", "postgres", "-c",
+                                 "psql -d litellm -P pager=off -A -F'|' -t -c \"%s\"" % sql.replace('"', '\\"')],
+                                capture_output=True, text=True, timeout=120)
+    except Exception:                                              # noqa: BLE001
+        return None
+    if result.returncode:
+        return None
+    rows = []
+    for line in (result.stdout or "").splitlines():
+        parts = line.split("|")
+        if len(parts) == 3:
+            try:
+                rows.append((parts[0], int(parts[1]), int(parts[2])))
+            except ValueError:
+                continue
+    return rows
+
+
+def cost_rows(hosts, since):
+    """`(cost, calls without a cost)` of the successful calls to these hosts since `since` (epoch): the cost is USD as the gateway priced
+    the calls, from the spend log; None when it cannot be read. A model the gateway has no price for adds nothing (measured: a whole
+    provider's calls can all be priced at 0), so the second figure says how far the cost undercounts."""
+    clean = [re.sub(r"[^a-z0-9.:-]", "", host.lower()) for host in hosts]
+    clean = [host for host in clean if host]
+    if not clean:
+        return None
+    sql = COST_SQL % (day_window.since_sql(since), " OR ".join("api_base LIKE '%%%s%%'" % host for host in clean))
+    try:
+        result = subprocess.run(["su", "-", "postgres", "-c",
+                                 "psql -d litellm -P pager=off -A -F'|' -t -c \"%s\"" % sql.replace('"', '\\"')],
+                                capture_output=True, text=True, timeout=120)
+    except Exception:                                              # noqa: BLE001
+        return None
+    if result.returncode:
+        return None
+    lines = [line.strip() for line in (result.stdout or "").splitlines() if line.strip()]     # `su -` may print a login banner first
+    parts = lines[-1].split("|") if lines else []
+    try:
+        return (float(parts[0]), int(parts[1])) if len(parts) == 2 else None
+    except ValueError:
+        return None
+
+
+def step_lanes(text):
+    """The room lanes whose steps are measured: the lanes whose role makes every step a tool call (`lane_roles`, `tools: true`; the
+    policy may say otherwise), else the shipped ones. Only names a lane alias can be (the value goes into a regular expression)."""
+    try:
+        import yaml
+        pol = yaml.safe_load(text) or {}
+    except Exception:                                              # noqa: BLE001 - a policy we cannot read gives the default
+        pol = {}
+    pol = pol if isinstance(pol, dict) else {}
+
+    def clean(names):
+        return tuple(str(n) for n in names if re.fullmatch(r"[A-Za-z0-9_-]+", str(n)))
+
+    def rooms(where):
+        return [n for n in lane_roles.lanes_where(where, "tools", True) if lane_roles.room_may_run(lane_roles.role_of(n, where))]
+    return clean(rooms(pol)) or clean(rooms({}))
+
+
+def asked_rows(lanes, hours):
+    """`step_rows` over every call asked of the lane, refused or served: the size a link must hold is the request's, not the served ones'."""
+    return step_rows(lanes, hours, ASKED_SQL)
+
+
+def step_rows(lanes, hours, template=STEP_SQL):
+    """`(calls, p50, p90)` of the prompt tokens of the successful calls these lanes (and their `-fbN` links) made in the last `hours`
+    hours, from the spend log; None when it cannot be read."""
+    sql = template % (int(hours), "|".join(lanes))
+    try:
+        result = subprocess.run(["su", "-", "postgres", "-c",
+                                 "psql -d litellm -P pager=off -A -F'|' -t -c \"%s\"" % sql.replace('"', '\\"')],
+                                capture_output=True, text=True, timeout=120)
+    except Exception:                                              # noqa: BLE001
+        return None
+    if result.returncode:
+        return None
+    for line in (result.stdout or "").splitlines():
+        parts = line.strip().split("|")
+        if len(parts) == 3:
+            try:
+                return int(parts[0]), int(parts[1]), int(parts[2])
+            except ValueError:
+                return None
+    return None
+
+
+def publish_step_size(path, lanes, now, steps, sizes=None):
+    """Write the measured step size where the planner reads it (`quota_state.step_tokens`). A reading that cannot be made leaves the last
+    file as it was: the planner then stands on it while it is fresh and on its default after. Returns the dict written, else None."""
+    found = steps(lanes, qs.STEP_WINDOW_HOURS)
+    if not found:
+        return None
+    calls, p50, p90 = found
+    payload = {"written": now, "window_hours": qs.STEP_WINDOW_HOURS, "lanes": list(lanes), "calls": calls, "p50": p50, "p90": p90}
+    cond = sizes(CONDENSE_LANES, qs.STEP_WINDOW_HOURS) if sizes else None
+    if cond and cond[0]:
+        payload["condense"] = {"calls": cond[0], "p50": cond[1], "p90": cond[2]}
+    elif isinstance(qs.load_step_size(path).get("condense"), dict):
+        payload["condense"] = qs.load_step_size(path)["condense"]          # a reading that cannot be made leaves the last one
+    qs.save_step_size(payload, path)
+    return payload
+
+
+# ------------------------------------------------------------------------------------------------ reading a meter
+def _stamp(now, day=False, zone=None):
+    """`now` as UTC ISO text, or with `day` the start of the provider's current day (`day_window`: its `zone`, UTC without one)."""
+    return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(day_window.window_in(zone, now)[0] if day else now))
+
+
+def substitute(value, env, now, zone=None):
+    """Fill `{env.NAME}`, `{day_start}`, `{now_iso}`, `{month}` and `{year}` (of the UTC calendar month) in every string of a template."""
+    if isinstance(value, dict):
+        return {key: substitute(item, env, now, zone) for key, item in value.items()}
+    if isinstance(value, list):
+        return [substitute(item, env, now, zone) for item in value]
+    if isinstance(value, str):
+        text = value.replace("{day_start}", _stamp(now, True, zone)).replace("{now_iso}", _stamp(now))
+        text = text.replace("{month}", str(time.gmtime(now).tm_mon)).replace("{year}", str(time.gmtime(now).tm_year))
+        return re.sub(r"\{env\.([A-Za-z0-9_]+)\}", lambda m: env.get(m.group(1), ""), text)
+    return value
+
+
+def decode(raw):
+    try:
+        answer = json.loads(raw.decode("utf-8", "replace") if isinstance(raw, bytes) else raw)
+    except ValueError:
+        raise ReadError("the answer is not JSON")
+    if isinstance(answer, dict) and answer.get("errors"):
+        first = answer["errors"][0] if isinstance(answer["errors"], list) and answer["errors"] else answer["errors"]
+        message = first.get("message") if isinstance(first, dict) else first
+        raise ReadError(("the endpoint reported an error: %s" % str(message or "unknown"))[:90])
+    return answer
+
+
+def fetch_http(meter, entry, env, now, opener):
+    """The meter's answer. `meter.env` names the credential (a provider's allowance may be readable only with a key other than the one
+    that serves calls); `also` is a list of `{url, into}` read with the same credential and merged into the answer under `into`, for an
+    allowance that one endpoint spreads over two (what was spent, what the budget is). A missing or refused credential is a ReadError
+    that names the variable, so the window can say why it fell back to its estimate."""
+    headers = {"Accept": "application/json", "User-Agent": USER_AGENT}
+    name = meter.get("env") or first_env(entry) or ""
+    if meter.get("auth") == "bearer":
+        token = env.get(name)
+        if not token:
+            raise ReadError("no %s in the key file" % (name or "key"))
+        headers["Authorization"] = "Bearer " + token
+    data = None
+    if meter.get("body") is not None:
+        data = json.dumps(substitute(meter["body"], env, now, day_window.zone_of(entry))).encode("utf-8")
+        headers["Content-Type"] = "application/json"
+    method = str(meter.get("method") or ("POST" if data is not None else "GET")).upper()
+    answer = _request(substitute(meter["url"], env, now, day_window.zone_of(entry)), data, headers, method, name, opener)
+    for more in meter.get("also") or []:
+        if not isinstance(more, dict) or not more.get("url") or not more.get("into"):
+            continue
+        if not isinstance(answer, dict):
+            raise ReadError("the answer is not an object to merge into")
+        answer[str(more["into"])] = _request(substitute(more["url"], env, now, day_window.zone_of(entry)), None, headers, "GET", name, opener)
+    return answer
+
+
+def _request(url, data, headers, method, credential, opener):
+    request = urllib.request.Request(url, data=data, headers=headers, method=method)
+    try:
+        response = opener(request, timeout=HTTP_TIMEOUT)
+        try:
+            raw = response.read()
+        finally:
+            close = getattr(response, "close", None)
+            if close:
+                close()
+    except urllib.error.HTTPError as error:
+        if error.code in (401, 403) and credential:
+            raise ReadError("HTTP %s: %s was refused" % (error.code, credential))
+        raise ReadError("HTTP %s" % error.code)
+    except ReadError:
+        raise
+    except Exception as error:                                     # noqa: BLE001
+        raise ReadError(("%s: %s" % (type(error).__name__, error))[:90])
+    return decode(raw)
+
+
+def fetch_file(meter):
+    try:
+        with open(meter["path"], encoding="utf-8") as handle:
+            return json.load(handle)
+    except (OSError, ValueError, KeyError):
+        raise ReadError("the file cannot be read")
+
+
+def num(value):
+    """A number from a value or a fan-out; a fan-out that matched nothing adds up to zero."""
+    if value == []:
+        return 0.0
+    return qs.total(value)
+
+
+def resolve_reset(spec, fields, src, now, zone=None):
+    """The reset epoch of a window: a calendar period (a `day` in the provider's `zone`), a field (with an `else`), or the name of a field in `fields`."""
+    if spec is None:
+        spec = "reset" if "reset" in fields else None
+    if isinstance(spec, str):
+        return qs.epoch_of(qs.dig(src, fields.get(spec, spec)))
+    if isinstance(spec, dict):
+        if spec.get("calendar"):
+            return qs.calendar_reset(spec["calendar"], now, zone)
+        found = qs.epoch_of(qs.dig(src, spec["field"])) if spec.get("field") else None
+        if found is None and isinstance(spec.get("else"), dict):
+            return resolve_reset(spec["else"], fields, src, now, zone)
+        return found
+    return None
+
+
+def plan_allowance(defaults, plan, unknown):
+    text = str(plan or "").lower()
+    for part, count in defaults:
+        if str(part).lower() in text:
+            return float(count)
+    return float(unknown) if unknown is not None else None
+
+
+def derive_day(window, now, share, spread, prior, zone=None):
+    """Port of the owner-reserve and per-day rules: `usable` is what is left above the owner's reserve of the largest total
+    seen; it is spread over the days until the reset; the day's budget is fixed when the day starts (the previous row
+    remembers it) so a day cannot be spent twice. Sets the hold on the window when nothing usable is left or today's share
+    is used."""
+    left, total, reset = int(window["left"]), int(window["limit"]), float(window["reset"])
+    reserved = int(math.ceil(round(total * share, 6)))
+    usable = max(0, left - reserved)
+    days_left = max(1, int(math.ceil((reset - now) / float(DAY))))
+    per_day = usable // days_left
+    if usable and not per_day:
+        per_day = 1
+    today = day_window.key_in(zone, now)                  # the provider's own date (`day_window`)
+    same = bool(prior) and int(prior.get("reset") or 0) == int(reset)
+    if same and prior.get("day") == today and prior.get("day_left") is not None:
+        day_left, day_budget = int(prior["day_left"]), int(prior.get("day_budget") or 0)
+    else:
+        day_left, day_budget = left, per_day
+    used_today = max(0, day_left - left)
+    until, why, paced = None, "", False
+    if usable <= 0:
+        until, why = reset, "the owner's reserve is all that is left (%d of %d)" % (left, total)
+    elif spread and day_budget and used_today >= day_budget:
+        until, why, paced = day_window.window_in(zone, now)[1], "today's share is used (%d of %d)" % (used_today, day_budget), True
+    window.update(reserve=reserved, hold_until=int(until) if until else None, hold_why=why)
+    if paced:
+        window["hold_kind"] = qs.HOLD_PACE                  # a stop from the day's pace, not a spent window: the panel words it apart
+    if spread:
+        window.update(per_day=per_day, day=today, day_left=day_left, day_budget=day_budget, day_used=used_today)
+
+
+def pace_day(window, now, prior, zone=None):
+    """The same per-day pacing for EVERY window that lasts more than a day: the
+    day's budget is what was left when the day started over the days to the reset, fixed for the day (the previous row remembers it);
+    the window is held until the end of the provider's day once today's use reaches it. Measured: a monthly subscription window was burned by the
+    23rd and a monthly free allowance had 3,053 calls in one day and then refused until the 1st - `derive_day` paced only the windows the
+    registry marked `spread_per_day`.
+
+    A window counted in units (`left`, `limit`) is paced in units; one given as a share used (`percent`, `stop_percent`) in points of the
+    share. A window that resets within a day refills too soon to pace, a window with `hold: false` never holds, and the budget is
+    never a `per_day` (that field is the requests a counted allowance may spend, which a share is not)."""
+    reset = qs._number(window.get("reset"))
+    if reset is None or reset - now <= DAY or window.get("hold") is False:
+        return
+    left, limit = qs._number(window.get("left")), qs._number(window.get("limit"))
+    if left is None or not limit:
+        percent = qs._number(window.get("percent"))
+        if percent is None:
+            return
+        left = max(0.0, (qs._number(window.get("stop_percent")) or 100.0) - percent)
+    days_left = max(1, int(math.ceil((reset - now) / float(DAY))))
+    today = day_window.key_in(zone, now)                  # the provider's own date (`day_window`)
+    same = bool(prior) and int(prior.get("reset") or 0) == int(reset)
+    if same and prior.get("day") == today and qs._number(prior.get("day_left")) is not None:
+        day_left, day_budget = float(prior["day_left"]), float(qs._number(prior.get("day_budget")) or 0.0)
+    else:
+        day_left, day_budget = float(left), float(left) / days_left
+    used_today = max(0.0, day_left - float(left))
+    window.update(day=today, day_left=round(day_left, 4), day_budget=round(day_budget, 4), day_used=round(used_today, 4))
+    if day_budget > 0 and used_today >= day_budget and not window.get("hold_until"):
+        until = min(day_window.window_in(zone, now)[1], reset)
+        window.update(hold_until=int(until), hold_kind=qs.HOLD_PACE,
+                      hold_why="today's pace: %s of %s %s used (the rest of the window is spread over %d more days)" % (
+                          _fmt(used_today), _fmt(day_budget), window.get("unit") or "units", max(0, days_left - 1)))
+
+
+def finish(meter, vals, reset, kind, now, prior, share, estimated=False, extra=None, static=None, zone=None):
+    """One finished window from the raw values a meter gave."""
+    left, limit, used, percent = (num(vals.get(key)) for key in ("left", "limit", "used", "percent"))
+    status = str(vals["status"]) if vals.get("status") is not None else None
+    plan = str(vals["plan"]) if vals.get("plan") else None
+    prior = prior or {}
+    if limit is None:
+        limit = qs._number(meter.get("limit"))
+    renewed = False
+    if reset is not None and reset <= now and meter.get("period_days"):
+        while reset <= now:                    # a stale reading: its period is over, so the allowance is back
+            reset = qs.add_month(reset)
+            renewed = True
+    if meter.get("plan_defaults") and (left is None or renewed) and not estimated:
+        limit = plan_allowance(meter["plan_defaults"], plan, meter.get("plan_default_unknown"))
+        if limit is None:
+            raise ReadError("no counter and the plan is not known")
+        left, used, percent, estimated = limit, 0.0, 0.0, True
+        seen = limit
+    elif meter.get("limit_is_largest_seen") and left is not None:
+        same = int(prior.get("reset") or 0) == int(reset or 0) and not renewed
+        seen = max(left, float(prior.get("seen_max") or 0) if same else 0.0)
+        limit = seen
+    else:
+        seen = None
+    if all(value is None for value in (left, limit, used, percent)):
+        raise ReadError("the answer has none of the expected fields")
+    if used is None and limit is not None and left is not None:
+        used = limit - left
+    if left is None and limit is not None and used is not None:
+        left = limit - used if meter.get("unit") == "usd" else max(0.0, limit - used)
+    if percent is None and limit and used is not None:
+        percent = round(used / limit * 100.0, 2)
+    window = {"kind": kind, "unit": meter.get("unit") or "units", "percent": percent, "left": left, "limit": limit,
+              "used": used, "reset": int(reset) if reset is not None else None, "status": status,
+              "free_only": bool(meter.get("free_only")), "hold": False if meter.get("hold") is False else None,
+              "stop_percent": qs._number(meter.get("stop_percent")) or 100.0,
+              "floor_share": qs._number(meter.get("floor_share")) or 0.0,
+              "hold_until": None, "hold_why": "", "estimated": bool(estimated), "usd": None, "reserve": None,
+              "per_day": None, "extra": dict(extra or {})}
+    if meter.get("period_days"):
+        window["period_days"] = meter["period_days"]
+    if isinstance(meter.get("paid_only"), bool):             # the registry says whether the window is money (else `quota_state.paid_only` reads its unit)
+        window["paid_only"] = meter["paid_only"]
+    if seen is not None:
+        window["seen_max"] = seen
+    if plan:
+        window["plan"] = plan
+    for key, value in (static or {}).items():
+        window[key] = value
+    derived = False
+    if (share or meter.get("spread_per_day")) and left is not None and limit and reset is not None:
+        derive_day(window, now, share, bool(meter.get("spread_per_day")), prior, zone)
+        derived = True
+    if not derived and meter.get("pace") is not False:          # every other window with days in it is paced too
+        pace_day(window, now, prior, zone)
+    return qs.settle_hold(window)                            # a hold has a reason and an end, or it is not a hold
+
+
+def windows_from(meter, data, now, prior, share, zone=None):
+    fields = meter.get("fields") or {}
+    root = qs.dig(data, meter["root"]) if meter.get("root") else data
+    if not isinstance(root, (dict, list)):
+        raise ReadError("the answer has no %s" % (meter.get("root") or "data"))
+    if meter.get("windows_at"):
+        block = qs.dig(root, meter["windows_at"])
+        if not isinstance(block, dict) or not block:
+            raise ReadError("the answer lists no windows")
+        items = [(str(kind), sub) for kind, sub in block.items() if isinstance(sub, dict)]
+    else:
+        items = [(str(meter.get("kind") or "window"), root)]
+    out = []
+    for kind, src in items:
+        vals = {name: qs.dig(src, path) for name, path in fields.items()}
+        said, wanted = vals.get("currency"), meter.get("currency")
+        if wanted and said is not None and str(said).strip().upper() != str(wanted).strip().upper():
+            raise ReadError("the answer counts in %s, not %s" % (str(said)[:8], wanted))
+        extra = {name: num(qs.dig(src, path)) for name, path in (meter.get("extras") or {}).items()}
+        extra = {name: value for name, value in extra.items() if value is not None}
+        reset = resolve_reset(meter.get("reset"), fields, src, now, zone)
+        static = (meter.get("windows") or {}).get(kind)
+        out.append(finish(meter, vals, reset, kind, now, prior.get(kind), share, extra=extra,
+                          static=static if isinstance(static, dict) else None, zone=zone))
+    if not out:
+        raise ReadError("the answer lists no windows")
+    return out
+
+
+def estimate_used(rows, table):
+    """`(units, unpriced)`: tokens times the per-model unit prices. A model with no price is charged at the dearest, because
+    under-counting is the mistake that sends a lane into a spent allowance."""
+    dearest = max(table.values(), key=lambda pair: pair[0] + pair[1])
+    total, unpriced = 0.0, []
+    for model, tok_in, tok_out in rows:
+        name = model if model in table else max((key for key in table if model.endswith(key)), key=len, default=model)
+        pair = table.get(name)
+        if pair is None:
+            pair = dearest
+            unpriced.append(model)
+        total += tok_in * pair[0] / 1e6 + tok_out * pair[1] / 1e6
+    return round(total, 1), unpriced
+
+
+def count_windows(meter, entry, now, calls, prior, share, learned=None):
+    """A window of a provider that states no counter, counted from our own spend log: the successful calls since the period began
+    (`reset.calendar`: `day` or `month`) against an allowance the registry declares (`estimate.limit`, else `estimate.per_day` times the
+    days of the period). It is what lets the pacing reach a free allowance that has no meter to read."""
+    spec = meter["estimate"]
+    period = (meter.get("reset") or {}).get("calendar") if isinstance(meter.get("reset"), dict) else None
+    zone = day_window.zone_of(entry)
+    reset = resolve_reset(meter.get("reset"), {}, {}, now, zone)
+    if period not in ("day", "month") or reset is None:
+        raise ReadError("a call count needs a calendar period")
+    since = qs.calendar_start(period, now, zone)
+    rows = calls(hosts_of(entry), since) if calls else None
+    if rows is None:
+        raise ReadError("the spend log cannot be read")
+    limit = qs._number(spec.get("limit"))
+    if limit is None and qs._number(spec.get("per_day")):
+        limit = qs._number(spec["per_day"]) * max(1.0, round((reset - since) / float(DAY)))
+    used = float(sum(count for _model, count in rows))
+    kind = str(meter.get("kind") or "window")
+    limit = qs.calibrated_limit(learned, basket_of(entry), kind, limit, used, now, int(reset), meter.get("unit") or "units")   # what a spent signal taught wins over the registry's guess
+    if not limit:
+        raise ReadError("the registry declares no allowance to count against")
+    return [finish(meter, {"used": used, "limit": limit}, reset, kind, now, prior.get(kind), share, estimated=True, zone=zone)]
+
+
+def cost_windows(meter, entry, now, costs, prior, share, why, learned=None):
+    """A dollar budget (free credits) counted from our own spend log: what the provider's calls cost since the period began
+    (`reset.calendar`), against the budget the registry declares (`estimate.limit`) or, better, the one LEARNED from the spend at the
+    provider's first `budget exhausted` refusal (`quota_state.apply_spent` / `calibrated_limit`, in the meter's own unit). With neither
+    the window shows the spend and no limit: it never invents one."""
+    spec = meter["estimate"]
+    period = (meter.get("reset") or {}).get("calendar") if isinstance(meter.get("reset"), dict) else None
+    zone = day_window.zone_of(entry)
+    reset = resolve_reset(meter.get("reset"), {}, {}, now, zone)
+    if period not in ("day", "month") or reset is None:
+        raise ReadError("a cost estimate needs a calendar period")
+    spent = costs(hosts_of(entry), qs.calendar_start(period, now, zone)) if costs else None
+    if spent is None:
+        raise ReadError("the spend log cannot be read%s" % ((" (" + why + ")") if why else ""))
+    spent, unpriced = (spent if isinstance(spent, (tuple, list)) else (spent, 0))
+    used = round(float(spent), 4)
+    kind = str(meter.get("kind") or "window")
+    limit = qs.calibrated_limit(learned, basket_of(entry), kind, qs._number(spec.get("limit")), used, now, int(reset), meter.get("unit") or "units")
+    vals = {"used": used}
+    if limit:
+        vals["limit"] = limit
+    return [finish(meter, vals, reset, kind, now, prior.get(kind), share, estimated=True,
+                   static={"unpriced_calls": int(unpriced)} if unpriced else None, zone=zone)]
+
+
+def estimate_windows(meter, entry, now, spend, prior, share, why, calls=None, learned=None, costs=None):
+    spec = meter["estimate"]
+    if spec.get("calls"):
+        return count_windows(meter, entry, now, calls, prior, share, learned)
+    if spec.get("cost"):
+        return cost_windows(meter, entry, now, costs, prior, share, why, learned)
+    rows = spend(hosts_of(entry), day_window.window_in(day_window.zone_of(entry), now)[0])           # today in the provider's own day
+    if rows is None:
+        raise ReadError("the spend log cannot be read%s" % ((" (" + why + ")") if why else ""))
+    table = {m["id"]: (float(m.get(spec.get("price_in")) or 0), float(m.get(spec.get("price_out")) or 0))
+             for m in entry.get("models") or [] if isinstance(m, dict) and m.get("id")}
+    if not table:
+        raise ReadError("the registry has no unit prices for an estimate")
+    used, unpriced = estimate_used(rows, table)
+    kind = str(meter.get("kind") or "window")
+    reset = resolve_reset(meter.get("reset"), {}, {}, now, day_window.zone_of(entry))
+    extra = {"unpriced": sorted(set(unpriced))}
+    if why:
+        extra["primary_error"] = why
+    vals = {"used": used}
+    limit = qs.calibrated_limit(learned, basket_of(entry), kind, None, used, now, int(reset) if reset is not None else None,
+                                meter.get("unit") or "units")
+    if limit is not None:
+        vals["limit"] = limit
+    return [finish(meter, vals, reset, kind, now, prior.get(kind), share, estimated=True, extra=extra, zone=day_window.zone_of(entry))]
+
+
+def meter_windows(meter, entry, env, now, opener, spend, prior, share, calls=None, learned=None, costs=None):
+    """`(windows, source)` of one meter; falls back to its estimate when the primary source fails. Every window says where it came from:
+    `source` ("api", "file" or "estimate") and, for an estimate that replaced a primary source, `source_why` (what that source answered)."""
+    source = str(meter.get("source") or "http")
+    why = ""
+    if source != "estimate":
+        try:
+            data = fetch_file(meter) if source == "file" else fetch_http(meter, entry, env, now, opener)
+            found = windows_from(meter, data, now, prior, share, day_window.zone_of(entry))
+            for window in found:
+                window["source"] = "file" if source == "file" else "api"
+            return found, source
+        except ReadError as error:
+            if not isinstance(meter.get("estimate"), dict):
+                raise
+            why = str(error)
+    if not isinstance(meter.get("estimate"), dict):
+        raise ReadError("the meter has no source that can be read")
+    found = estimate_windows(meter, entry, now, spend, prior, share, why, calls, learned, costs)
+    for window in found:
+        window["source"] = "estimate"
+        if why:
+            window["source_why"] = why[:120]
+    return found, "estimate"
+
+
+def call_rows(hosts, since):
+    """Successful calls to these hosts since `since` (epoch) from the spend log, `[(model, calls)]`, or None."""
+    clean = [re.sub(r"[^a-z0-9.:-]", "", host.lower()) for host in hosts]
+    clean = [host for host in clean if host]
+    if not clean:
+        return None
+    sql = CALLS_SQL % (day_window.since_sql(since), " OR ".join("api_base LIKE '%%%s%%'" % host for host in clean))
+    try:
+        result = subprocess.run(["su", "-", "postgres", "-c",
+                                 "psql -d litellm -P pager=off -A -F'|' -t -c \"%s\"" % sql.replace('"', '\\"')],
+                                capture_output=True, text=True, timeout=120)
+    except Exception:                                              # noqa: BLE001
+        return None
+    if result.returncode:
+        return None
+    rows = []
+    for line in (result.stdout or "").splitlines():
+        parts = line.split("|")
+        if len(parts) == 2 and parts[1].strip().isdigit():
+            rows.append((parts[0], int(parts[1])))
+    return rows
+
+
+def read_credits(entry, quota, env, now, opener, calls, prior, burst=None):
+    """The credits window of a per-call credit allowance (`adapter.quota.credits` + `balance`; see quota_state): the provider's own
+    balance read from its endpoint, the day's budget fixed when the day starts, and a hold when the balance is under the cheapest
+    call (back on the first reading above it) or the day's pace is ahead. When the endpoint cannot be read the window is an estimate:
+    the day's starting balance less the calls the spend log counts at their class cost. Raises ReadError when neither exists."""
+    conf = qs.credits_conf(quota)
+    cheapest = qs.cheapest_call(conf)
+    if conf is None or cheapest is None:
+        raise ReadError("the registry has no cost per call")
+    balance = quota.get("balance") if isinstance(quota.get("balance"), dict) else None
+    prev, following = qs.refill_bounds(conf, now)
+    day = int(prev) if prev else int(day_window.window_in(day_window.zone_of(entry), now)[0])      # the refill clock, else the provider's own day
+    last = prior if isinstance(prior, dict) and qs._number(prior.get("available")) is not None else {}
+    since = last.get("day_from") if int(last.get("day") or 0) == day and last.get("day_from") else (prev or day)
+    available = total = frozen = None
+    error = ""
+    if balance:
+        try:
+            data = fetch_http(balance, entry, env, now, opener)
+            root = qs.dig(data, balance["root"]) if balance.get("root") else data
+            fields = balance.get("fields") or {}
+            available, total, frozen = (qs._number(qs.dig(root, fields.get(name))) for name in ("available", "total", "frozen"))
+            if available is None:
+                raise ReadError("the answer has no available balance")
+        except ReadError as failure:
+            error = str(failure)
+    used_estimate = None
+    rows = calls(hosts_of(entry), float(since)) if calls else None
+    if rows is not None:
+        used_estimate = round(sum(count * qs.call_cost(conf, model) for model, count in rows), 2)
+    estimated = available is None
+    if estimated:                                                   # the spend-log fallback
+        start = qs._number(last.get("day_start_available")) if int(last.get("day") or 0) == day else None
+        if start is None or used_estimate is None:
+            raise ReadError("%s; and no day's balance to estimate from" % (error or "no balance endpoint"))
+        available = max(0.0, start - used_estimate)
+    same_day = int(last.get("day") or 0) == day and qs._number(last.get("day_start_available")) is not None
+    if same_day and available <= (qs._number(last.get("available")) or 0) + 1e-9:
+        day_from, day_start = float(last["day_from"]), float(last["day_start_available"])
+    else:                                                           # a new day, or a balance that rose: it is a fresh allowance
+        day_from, day_start = float(now), float(available)
+    until, why, paced = None, "", False
+    spent = max(0.0, day_start - available)
+    if available < cheapest:
+        until = following if following and following > now else now + qs.CREDIT_RECHECK_HOURS * 3600
+        why = "%s %s left, a call costs at least %s (%s)" % (_fmt(available), conf.get("unit") or "credits", _fmt(cheapest),
+                                                              "back at the refill" if following else "asked again on the next reading")
+    elif following and day_start > 0 and following > day_from:
+        period = following - day_from
+        share = DAY_BURST if burst is None else burst          # the day's share that may go at once, then the elapsed share of the day
+        allowed = day_start * (share + (now - day_from) / period) + cheapest
+        if spent >= allowed:
+            ready = day_from + period * ((spent - cheapest) / day_start - share)
+            if ready > now:
+                until, why = min(ready, following), "today's pace: %s of %s %s used" % (_fmt(spent), _fmt(day_start), conf.get("unit") or "credits")
+                paced = True
+    extra = {"frozen": frozen, "used_today_estimate": used_estimate, "cost_per_call": conf.get("cost_per_call")}
+    if error:
+        extra["primary_error"] = error
+    window = {"kind": qs.CREDITS_KIND, "unit": str(conf.get("unit") or "credits"), "percent": None, "left": available, "limit": total,
+            "used": spent, "reset": int(following) if following else None, "status": None, "free_only": False, "hold": None,
+            "stop_percent": 100.0, "floor_share": 0.0, "hold_until": int(until) if until else None, "hold_why": why,
+            "estimated": estimated, "usd": None, "reserve": None, "per_day": None, "extra": {k: v for k, v in extra.items() if v is not None},
+            "available": available, "total": total, "frozen": frozen, "read_at": now, "cheapest": cheapest,
+            "day": day, "day_from": day_from, "day_start_available": day_start, "day_budget": day_start, "day_used": spent,
+            "refill": conf.get("refill")}
+    if paced:
+        window["hold_kind"] = qs.HOLD_PACE                          # held by the day's pace, not by a spent balance
+    return window, ("estimate" if estimated else "http")
+
+
+def read_provider(entry, quota, env, now, opener, spend, prior_row, reserves, calls=None, learned=None, costs=None, burst=None):
+    basket = basket_of(entry)
+    prior = {str(w.get("kind")): w for w in qs.windows_of(prior_row)}
+    windows, sources = [], []
+    if qs.credits_conf(quota):
+        window, source = read_credits(entry, quota, env, now, opener, calls, prior.get(qs.CREDITS_KIND), burst)
+        windows.append(window)
+        sources.append(source)
+    for meter in quota.get("meters") or []:
+        share = reserves.get(basket, reserves.get(str(entry["id"])))
+        if share is None:
+            share = qs._number(meter.get("owner_reserve")) or 0.0
+            share = share if 0 <= share <= 0.9 else 0.0
+        found, source = meter_windows(meter, entry, env, now, opener, spend, prior, share, calls, learned, costs)
+        windows += found
+        sources.append(source)
+    guard = quota.get("guard") if isinstance(quota.get("guard"), dict) else {}
+    if guard.get("floor_usd") is not None:                         # the panel's balance row shows the floor the guard uses
+        for window in windows:
+            if window.get("unit") == "usd":
+                window["floor_usd"] = float(guard["floor_usd"])
+    billing = quota.get("billing")
+    row = {"basket": basket, "billing": billing if billing in qs.BILLING else "free", "read_at": now,
+           "source": max(sources, key=lambda s: SOURCE_RANK.get(s, 0)),
+           "plan": next((w["plan"] for w in windows if w.get("plan")), None), "windows": windows}
+    return row
+
+
+# ------------------------------------------------------------------------------------------------ the owner's money ceiling
+MONEY_KIND = "daily money ceiling"
+
+
+def policy_doc(text):
+    """The policy as a dict; {} for a text that cannot be read (a ceiling is not ours to guess)."""
+    try:
+        import yaml
+        doc = yaml.safe_load(text) or {}
+    except Exception:                                              # noqa: BLE001
+        return {}
+    return doc if isinstance(doc, dict) else {}
+
+
+def money_window(basket, usd, entry, prior_row, now, costs):
+    """The `daily money ceiling` window of one account: today's list-price spend (the spend log, the provider's own day: `day_window`) against the owner's ceiling.
+    When the spend log cannot be read the last reading of today is kept (a hold is not lifted on a failed read); with none, None."""
+    zone = day_window.zone_of(entry)
+    reset = qs.calendar_reset("day", now, zone)
+    spent = costs(hosts_of(entry), qs.calendar_start("day", now, zone)) if costs else None
+    if spent is None:
+        for window in qs.windows_of(prior_row):
+            if window.get("kind") == MONEY_KIND and (qs._number(window.get("reset")) or 0) > now \
+                    and qs._number(window.get("limit")) == float(usd):
+                return dict(window, source_why="the spend log could not be read; the last reading of today is kept")
+        return None
+    spent, unpriced = spent if isinstance(spent, (tuple, list)) else (spent, 0)
+    meter = {"kind": MONEY_KIND, "unit": "usd", "pace": False}
+    return finish(meter, {"used": round(float(spent), 4), "limit": float(usd)}, reset, MONEY_KIND, now, None, 0.0,
+                  static={"source": "estimate", "unpriced_calls": int(unpriced)} if unpriced else {"source": "estimate"}, zone=zone)
+
+
+def money_rows(baskets, ceilings, entries, before, now, costs, dry=False):
+    """Give every account with a ceiling its `daily money ceiling` window, in `baskets` (a row made for an account with no quota
+    adapter). A ceiling for an account the registry does not know is said and holds nothing. One notice, once a day, when it is reached."""
+    by_basket = {basket_of(entry): entry for entry in entries}
+    for basket, row in baskets.items():                            # a ceiling the owner took away: a kept prior row must not hold on it
+        if basket not in ceilings:
+            row["windows"] = [w for w in qs.windows_of(row) if w.get("kind") != MONEY_KIND]
+    for basket, usd in sorted(ceilings.items()):
+        entry = by_basket.get(basket)
+        if entry is None:
+            say("%s: a money ceiling of $%.2f for an account the registry does not know; nothing is held" % (basket, usd))
+            continue
+        prior_row = before.get(basket) or {}
+        window = money_window(basket, usd, entry, prior_row, now, costs)
+        if window is None:
+            say("%s: the spend log cannot be read, so the money ceiling of $%.2f is not measured now" % (basket, usd))
+            continue
+        row = baskets.get(basket)
+        if row is None:
+            quota = (entry.get("adapter") or {}).get("quota") if isinstance(entry.get("adapter"), dict) else None
+            billing = (quota or {}).get("billing") if isinstance(quota, dict) else None
+            row = {"basket": basket, "billing": billing if billing in qs.BILLING else "metered" if lane_policy.is_metered(basket) else "free",
+                   "read_at": now, "source": "estimate", "plan": None, "windows": [], "told": dict(prior_row.get("told") or {})}
+            baskets[basket] = row
+        row["windows"] = [w for w in qs.windows_of(row) if w.get("kind") != MONEY_KIND] + [window]
+        say("%s: %s" % (basket, describe(window, now)))
+        told = row.setdefault("told", {})
+        if (qs._number(window.get("percent")) or 0) >= window["stop_percent"] and told.get(MONEY_KIND) != window["reset"]:
+            text = ("%s reached its daily money ceiling of $%.2f ($%.2f spent today, list price); it is held out of every lane until %s."
+                    % (basket, usd, window["used"], when(window["reset"])))
+            say("  [!] " + text)
+            if not dry:
+                notify("warning", "money-ceiling", text)
+            told[MONEY_KIND] = window["reset"]
+
+
+# ------------------------------------------------------------------------------------------------ one run
+def crossings(row, prior_row, dry):
+    """Remember, per window kind, the reset a subscription's crossing of its stop mark was told for; returns the windows that
+    crossed for the first time in their cycle."""
+    told = dict((prior_row or {}).get("told") or {})
+    fresh = []
+    if row.get("billing") in ("flat", "prepaid"):
+        for window in row["windows"]:
+            if window.get("hold") is False:
+                continue
+            percent = qs._number(window.get("percent"))
+            if percent is not None and percent >= window["stop_percent"]:
+                cycle = window.get("reset") or "open"
+                if told.get(window["kind"]) != cycle:
+                    fresh.append(window)
+                    told[window["kind"]] = cycle
+    row["told"] = told
+    return fresh
+
+
+def guard_breach(row, guard):
+    """The reason a spend guard trips on this row, else None. Today's spend is the `daily_usd` extra of any window; the
+    credit left is the smallest `left` of the dollar windows."""
+    daily = [qs._number(w.get("extra", {}).get("daily_usd")) for w in qs.windows_of(row)]
+    daily = [v for v in daily if v is not None]
+    credit = [qs._number(w.get("left")) for w in qs.windows_of(row) if w.get("unit") == "usd"]
+    credit = [v for v in credit if v is not None]
+    if daily and guard.get("daily_usd") is not None and max(daily) > float(guard["daily_usd"]):
+        return "$%.2f spent today (limit $%.2f)" % (max(daily), float(guard["daily_usd"]))
+    if credit and guard.get("floor_usd") is not None and min(credit) < float(guard["floor_usd"]):
+        return "$%.2f left (below $%.2f)" % (min(credit), float(guard["floor_usd"]))
+    return None
+
+
+def when(epoch):
+    return time.strftime("%Y-%m-%d %H:%M UTC", time.gmtime(epoch)) if epoch else "unknown"
+
+
+def describe(window, now):
+    parts = []
+    if window.get("percent") is not None:
+        parts.append("%.0f%% used" % window["percent"])
+    if window.get("left") is not None:
+        parts.append("%.0f of %.0f %s left" % (window["left"], window.get("limit") or 0, window.get("unit")))
+    if window.get("per_day") is not None:
+        parts.append("%d a day" % window["per_day"])
+    if window.get("estimated"):
+        parts.append("estimated")
+    if window.get("status"):
+        parts.append("status %s" % window["status"])
+    if window.get("period_end"):
+        parts.append("end of the paid period")
+    return "%s: %s, resets %s" % (window["kind"], ", ".join(parts) or "no counter", when(window.get("reset")))
+
+
+def spent_signals(now):
+    """`{basket: (until, why)}` for every provider whose own refusal says its allowance is spent until a time: the very record the
+    gateway keeps (`quota_gate.quota_402` and its `spent_402_why`), so the state and the gate cannot tell two stories. No gate module or
+    no record is no signal."""
+    try:
+        import quota_gate
+        return {basket: (float(row["retry_at"]), quota_gate.spent_402_why(row))
+                for basket, row in quota_gate.quota_402(now).items() if row.get("kind") == "spent"}
+    except Exception:                                              # noqa: BLE001 - no signal: the estimate stands, as before
+        return {}
+
+
+def signal_for(signals, basket):
+    """The spent signal that concerns `basket` (under any name the account is filed under: its basket, its id, a former name), else None."""
+    try:
+        names = provider_map.names_of(basket) - {basket}
+    except provider_map.RegistryError:
+        names = set()
+    for name in (basket, *sorted(names)):
+        if name and name in (signals or {}):
+            return signals[name]
+    return None
+
+
+def write_state(path, baskets, now, learned=None):
+    qs.save_baskets(baskets, now, path, learned)                      # the allowance kinds quota_gate learned stay: one locked read-modify-write
+
+
+def show(path, now):
+    rows = qs.load(path)
+    if not rows:
+        say("no quota state at %s" % path)
+        return 0
+    say("%-18s %-14s %-9s %-26s %-17s %s" % ("basket", "window", "used", "left / limit", "resets", "spent"))
+    for basket in sorted(rows):
+        row = rows[basket]
+        hit = qs.spent(row, now)
+        for window in qs.windows_of(row) or [{}]:
+            percent = qs._number(window.get("percent"))
+            left = "%s / %s %s" % (_fmt(window.get("left")), _fmt(window.get("limit")), window.get("unit") or "") \
+                if window.get("left") is not None else "-"
+            say("%-18s %-14s %-9s %-26s %-17s %s" % (
+                basket, str(window.get("kind") or "-"), ("%.0f%%" % percent) if percent is not None else "-", left,
+                when(window.get("reset"))[:16] if window.get("reset") else "-",
+                ("yes, until %s" % when(hit[0])[:16]) if hit else "no"))
+        if row.get("error"):
+            say("%-18s the last read failed: %s" % ("", row["error"]))
+    return 0
+
+
+def _fmt(value):
+    number = qs._number(value)
+    return "-" if number is None else ("%d" % number if number == int(number) else "%.2f" % number)
+
+
+def say_source_changes(basket, row, prior_row):
+    """Say once (when it first appears or changes) why a window reads its estimate instead of the provider's own API."""
+    before = {str(w.get("kind")): w.get("source_why") for w in qs.windows_of(prior_row)}
+    for window in qs.windows_of(row):
+        why = window.get("source_why")
+        if why and before.get(str(window.get("kind"))) != why:
+            say("%s: the %s window reads our own estimate, not the provider's API (%s)" % (basket, window.get("kind"), why))
+
+
+def main(argv=None, now=None, opener=None, spend=None, calls=None, steps=None, signals=None, costs=None, demand=None):
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument("--dry-run", action="store_true", help="print what would be written and done; change nothing")
+    parser.add_argument("--print", action="store_true", dest="show", help="show the state file as a table")
+    args = parser.parse_args(argv)
+    now = time.time() if now is None else float(now)
+    path = state_path()
+    if args.show:
+        return show(path, now)
+    if opener is None:
+        _install_user_agent()
+        opener = urllib.request.urlopen
+    spend = spend or spend_rows
+    calls = calls or call_rows
+    costs = costs or cost_rows
+    try:
+        entries = provider_map.load().entries
+    except provider_map.RegistryError as error:
+        say("the provider registry cannot be read: %s" % str(error)[:160])
+        return 2
+    env = load_env()
+    policy = policy_text()
+    reserves = reserve_override(policy)
+    burst = pool_limits.day_pace(policy_doc(policy))["burst"]
+    before = qs.load(path)
+    learned = qs.load_learned(path)
+    signals = spent_signals(now) if signals is None else signals
+    baskets, skipped, tripped = {}, [], []
+    for entry in entries:
+        adapter = entry.get("adapter") if isinstance(entry.get("adapter"), dict) else {}
+        quota = adapter.get("quota") if isinstance(adapter.get("quota"), dict) else None
+        if not quota or not (quota.get("meters") or quota.get("balance")):
+            continue
+        basket = basket_of(entry)
+        missing = [name for name in needed_env(entry, quota) if not env.get(name)]
+        if missing:
+            skipped.append(basket)
+            say("skipped %s: no key %s in the key file" % (basket, ", ".join(missing)))
+            continue
+        prior_row = before.get(basket) or {}
+        try:
+            row = read_provider(entry, quota, env, now, opener, spend, prior_row, reserves, calls, learned, costs, burst)
+            say_source_changes(basket, row, prior_row)
+            hit = signal_for(signals, basket)
+            if hit and qs.apply_spent(row, hit[0], hit[1], learned, basket, now):
+                say("%s: the provider says the allowance is spent until %s; the estimate yields (%s)" % (basket, when(hit[0]), hit[1]))
+            row["told"] = dict(prior_row.get("told") or {})
+            fresh = crossings(row, prior_row, args.dry_run)
+        except ReadError as error:
+            row = dict(prior_row) if prior_row else {"basket": basket, "billing": quota.get("billing") or "free",
+                                                     "read_at": None, "source": None, "plan": None, "windows": []}
+            row["error"] = str(error)[:120]
+            baskets[basket] = row
+            say("%s: could not read the allowance (%s); keeping the last reading" % (basket, row["error"]))
+            continue
+        baskets[basket] = row
+        say("%s: %s" % (basket, "; ".join(describe(w, now) for w in row["windows"])))
+        for window in fresh:
+            text = "%s: the %s window is %.0f%% used (stops at %.0f%%); the lane pauses until %s." % (
+                basket, window["kind"], window["percent"], window["stop_percent"], when(window.get("reset")))
+            say("  [!] " + text)
+            if not args.dry_run:
+                notify("warning", "quota-window-full", text)
+        guard = quota.get("guard")
+        if isinstance(guard, dict) and quota.get("billing") in ("metered", "prepaid"):
+            found = paid_switch(policy, {basket, str(entry["id"])})
+            reason = guard_breach(row, guard) if found else None
+            if found and reason:
+                say("  [!] %s" % reason)
+                if args.dry_run:
+                    say("  (--dry-run: the paid switch for %s stays on)" % found[1])
+                elif switch_off(found[1], found[0], reason):
+                    tripped.append(found[1])
+                    policy = policy_text()
+                    notify("warning", "quota-guard", "Paid use of %s was switched off: %s. The chains are being rebuilt; "
+                           "turning it back on is a human decision." % (found[1], reason))
+                    say("  paid use of %s switched off; the chains will be rebuilt" % found[1])
+    money_rows(baskets, lane_policy.money_ceilings(policy_doc(policy)), entries, before, now, costs, args.dry_run)
+    if tripped and not args.dry_run:
+        code = run_plan()
+        say("the chains were rebuilt" if code == 0 else "the chains could not be rebuilt (exit %s)" % code)
+    if args.dry_run:
+        say("(--dry-run: %d provider(s) read, nothing written)" % len(baskets))
+        return 0
+    try:
+        write_state(path, baskets, now, learned)
+    except OSError as error:
+        say("the state was not written: %s" % str(error)[:100])
+        return 1
+    try:
+        step = publish_step_size(os.environ.get("STEP_SIZE_FILE") or qs.STEP_FILE, step_lanes(policy), now, steps or step_rows,
+                                 None if steps else asked_rows)
+    except OSError as error:
+        step = None
+        say("the step size was not written: %s" % str(error)[:100])
+    if step:
+        say("step size: p90 %d tokens over %d calls of the last %d h (p50 %d)" % (step["p90"], step["calls"], step["window_hours"], step["p50"]))
+        if step.get("condense"):
+            say("condense size: p90 %d tokens over %d asked calls" % (step["condense"]["p90"], step["condense"]["calls"]))
+    try:
+        demand = lane_demand.publish(now=now, ask=demand or lane_demand.psql) if lane_demand is not None else None       # measures again only when the store is older than `FRESH_HOURS`
+    except OSError as error:
+        demand = None
+        say("the lane demand was not written: %s" % str(error)[:100])
+    if demand:
+        say("lane demand: %d lane(s) over %d days" % (len(demand["lanes"]), demand["window_days"]))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

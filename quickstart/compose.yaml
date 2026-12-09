@@ -1,0 +1,30 @@
+# The gateway in one container, with a hand-written routing table — the smallest thing that answers.
+#
+# See README.md in this directory for the one-key setup and both inference examples.
+#
+# What you get: both protocols on port 4000, four lanes, each with a fallback on a different provider.
+#
+# What you do not get, and `install.sh` on a host does give you: the measurement. `litellm.config.yaml`
+# here is static, so a model that goes bad stays in the chain until you edit the file. The watchdogs -
+# `model-guard`, `model-refusals`, `model-daily-cap`, `model-plan` - are what replace a hand-written table
+# with a measured one, and they need to run beside the proxy rather than inside this image.
+services:
+
+  litellm:
+    image: ghcr.io/berriai/litellm:main-stable
+    container_name: litellm
+    restart: unless-stopped
+    command: ["--config", "/app/config.yaml", "--port", "4000"]
+    ports:
+      # Bound to localhost by default. Change it to 4000:4000 to let another machine in - and read
+      # SECURITY.md first: there is no TLS here and the key is the only thing in the way.
+      - 127.0.0.1:4000:4000
+    environment:
+      - LITELLM_MASTER_KEY=${LITELLM_MASTER_KEY}
+      # A provider's route needs its key to serve requests.
+      - GEMINI_API_KEY=${GEMINI_API_KEY:-}
+      - OPENROUTER_API_KEY=${OPENROUTER_API_KEY:-}
+      - NVIDIA_NIM_API_KEY=${NVIDIA_NIM_API_KEY:-}
+      - MISTRAL_API_KEY=${MISTRAL_API_KEY:-}
+    volumes:
+      - ./litellm.config.yaml:/app/config.yaml:ro

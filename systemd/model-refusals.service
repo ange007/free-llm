@@ -1,0 +1,8 @@
+[Unit]
+Description=model-refusals — deny what refuses our request size, lift it when a padded probe answers
+After=network-online.target litellm.service
+
+[Service]
+Type=oneshot
+TimeoutStartSec=2400
+ExecStart=/bin/bash -lc 'set -a; . /etc/litellm/.env; set +a; exec /usr/local/bin/model-refusals'

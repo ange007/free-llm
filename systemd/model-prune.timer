@@ -1,0 +1,10 @@
+[Unit]
+Description=Daily check for aliases that no longer exist upstream
+
+[Timer]
+OnCalendar=*-*-* 10:20
+Persistent=true
+AccuracySec=5min
+
+[Install]
+WantedBy=timers.target

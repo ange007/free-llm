@@ -1,0 +1,191 @@
+# The checks worth running on every change, and nothing else.
+#
+# Not a build: there is nothing to build here. What can actually go wrong in a pull request is a secret
+# slipping into a document, a private address arriving with an example, and a script that does not parse —
+# all cheap to catch, all expensive to discover afterwards.
+name: checks
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_call:        # release.yml runs the same checks before it builds anything
+
+permissions:
+  contents: read
+
+jobs:
+  no-secrets:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Live key shapes
+        run: |
+          # Shapes, not values: an `sk-` followed by twenty characters is a key wherever it appears.
+          # This file contains the patterns itself, so it is excluded by name.
+          if grep -rInE 'sk-[A-Za-z0-9]{20,}|sk_live_[A-Za-z0-9]{20,}|nvapi-[A-Za-z0-9_-]{20,}|gsk_[A-Za-z0-9]{20,}|AIza[A-Za-z0-9_-]{30,}|hf_[A-Za-z0-9]{20,}|ghp_[A-Za-z0-9]{30,}|xoxb-[0-9A-Za-z-]{20,}|-----BEGIN [A-Z ]*PRIVATE KEY-----' . \
+               --exclude-dir=.git --exclude='checks.yml'; then
+            echo "::error::something shaped like a live key is in the tree"
+            exit 1
+          fi
+          echo "no key shapes found"
+
+      - name: Somebody's network, in an example
+        run: |
+          # This repository was carved out of a private tree. Every address in it is a placeholder or an
+          # environment variable with a default, and that is a property worth keeping mechanically.
+          # Each branch ends in its own dot: `192.168.` and then two more octets. (An earlier spelling wrote
+          # `192\.168` and then required `[0-9]{1,3}\.[0-9]{1,3}` straight after it, which no dotted address
+          # satisfies - it passed on a real LAN address.)
+          if grep -rInE '\b(192\.168\.|10\.[0-9]{1,3}\.|172\.(1[6-9]|2[0-9]|3[01])\.)[0-9]{1,3}\.[0-9]{1,3}\b' . \
+               --exclude-dir=.git --exclude='checks.yml'; then
+            echo "::error::a private address is in the tree - use <gateway> or an environment variable"
+            exit 1
+          fi
+          echo "no private addresses found"
+
+      - name: The private tree's task ids and documents
+        run: |
+          # A comment says why in words. A task id or a path into a private document means nothing to somebody who never
+          # saw that tracker. tests/private-refs.sh is a ratchet: what arrived with the ported files is counted
+          # in tests/private-refs.baseline and may fall, never rise; a new file starts clean.
+          bash tests/private-refs.sh task-id private-doc
+
+      - name: A path or a project that exists on one machine
+        run: |
+          # A synced-folder path and the names of the private tree's own projects.
+          bash tests/private-refs.sh private-path project-name
+
+      - name: The core never notifies
+        run: |
+          # The core runs the hook $FREE_LLM_NOTIFY names (lib/notify.py, docs/contract.md section 5); it does not
+          # call a messenger of its own, and a unit does not carry an OnFailure= for one. The mentions that are
+          # left are counted in the baseline: the three in lib/notify.py are doc strings, not calls.
+          bash tests/private-refs.sh rig-notify rig-notify-path on-failure-hook
+
+      - name: The core imports nothing of the private tree's libraries
+        run: |
+          # Imports of a private tree's libraries: the helpers a tool needs are lib/ files, found beside the tool or
+          # in $FREE_LLM_LIB.
+          bash tests/private-refs.sh rig-import
+
+      - name: Files that must never be committed
+        run: |
+          fail=0
+          # An .env is configuration with secrets in it; .env.example is the template and is fine.
+          for f in $(git ls-files '*.env' ':!:*.env.example'); do
+            echo "::error::$f is tracked"
+            fail=1
+          done
+          # The gateway's runtime state describes one host's providers, allowances and traffic.
+          for f in $(git ls-files 'usage.json' 'guard.json' 'health.json' 'providers.yaml' 'config.yaml'); do
+            echo "::error::$f is runtime state and belongs in /etc/litellm, not here"
+            fail=1
+          done
+          exit $fail
+
+  scripts-parse:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: bash -n on every shell script
+        run: |
+          fail=0
+          for f in $(git ls-files '*.sh') litellm/model-refresh litellm/litellm-snapshot; do
+            head -1 "$f" | grep -q '^#!/bin/sh' && { sh -n "$f" || { echo "::error file=$f::does not parse"; fail=1; }; continue; }
+            bash -n "$f" || { echo "::error file=$f::does not parse"; fail=1; }
+          done
+          exit $fail
+
+      - name: python -m compileall on every python tool
+        run: |
+          # Compile only, no imports: these tools talk to a live gateway and must not run in CI. Most of
+          # them have no .py suffix, so the directories are named rather than a glob.
+          python3 -m compileall -q lib tests $(git ls-files '*.py') || exit 1
+          fail=0
+          for f in $(git ls-files litellm); do
+            head -1 "$f" | grep -q 'python3' || continue
+            python3 -c "import ast,io,sys; ast.parse(io.open(sys.argv[1], encoding='utf-8').read())" "$f" \
+              || { echo "::error file=$f::does not parse"; fail=1; }
+          done
+          exit $fail
+
+      - name: the core's tests
+        run: |
+          # Every file under tests/ is a plain script: it exits non-zero when a check fails, and there is no
+          # runner to install. None of them touches a live gateway: the tools are loaded from this checkout,
+          # and the policy, the config and the stores they read are fixtures the test builds itself.
+          python3 -c 'import yaml' 2>/dev/null || sudo apt-get install -y -qq python3-yaml
+          fail=0
+          for t in tests/*.py; do
+            echo "::group::$t"
+            python3 "$t" || { echo "::error file=$t::failed"; fail=1; }
+            echo "::endgroup::"
+          done
+          exit $fail
+
+      - name: a fresh install lays down every file of the manifest
+        run: |
+          # install.sh --destdir into a temporary root, twice: every row of install/manifest.tsv lands with its
+          # mode and its bytes, a second run keeps the files the host owns, every file of the tree has a row,
+          # the callbacks model-bootstrap wires are module rows, and the planner release imports.
+          python3 -c 'import yaml' 2>/dev/null || sudo apt-get install -y -qq python3-yaml
+          bash tests/smoke-install.sh
+          bash tests/install-retired.sh
+
+      - name: the policy, the registry and the compose file are valid
+        run: |
+          python3 - <<'PY'
+          import io, json, subprocess, sys, yaml
+          bad = 0
+          for f in ("policy/providers.example.yaml", "quickstart/litellm.config.yaml",
+                    "quickstart/compose.yaml"):
+              try:
+                  yaml.safe_load(io.open(f, encoding="utf-8"))
+              except Exception as error:
+                  print("::error file=%s::%s" % (f, error)); bad = 1
+          for f in subprocess.run(["git", "ls-files", "*.json"], capture_output=True,
+                                  text=True).stdout.split():
+              try:
+                  json.load(io.open(f, encoding="utf-8"))
+              except Exception as error:
+                  print("::error file=%s::%s" % (f, error)); bad = 1
+          sys.exit(bad)
+          PY
+
+      - name: every systemd unit names a tool that exists
+        run: |
+          # A unit pointing at /usr/local/bin/<something not in litellm/> is a tool that stayed behind in
+          # the private half. That is exactly the mistake this repository exists to avoid.
+          fail=0
+          for unit in systemd/*.service litellm/*.service; do
+            for tool in $(grep -oE '/usr/local/bin/[a-z0-9_.-]+' "$unit" | sort -u); do
+              name="$(basename "$tool")"
+              [ -f "litellm/$name" ] || { echo "::error file=$unit::names $name, which is not in litellm/"; fail=1; }
+            done
+          done
+          exit $fail
+
+  js-plugin:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: agent-tools/opencode/fl-orchestrate/package-lock.json
+
+      - name: the plugin's JS suite
+        working-directory: agent-tools/opencode/fl-orchestrate
+        run: |
+          # What this repository ships of the plugin is the prebuilt JS package (prepack runs the vite
+          # build), so its tests are the ones that guard the artifact. `npm ci` installs exactly the
+          # committed lock - the same reproduction a fresh clone gets - and `npm test` is the
+          # aggregate of the 41 registered files (test-offline-smoke.js is a manual check of an
+          # installed configuration by design and is not part of the aggregate).
+          npm ci
+          npm test

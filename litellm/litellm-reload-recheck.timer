@@ -1,0 +1,11 @@
+[Unit]
+Description=Every 5 minutes: is a held gateway change due (quiet gateway, or its maximum)?
+
+[Timer]
+OnBootSec=6min
+OnActiveSec=6min
+OnUnitActiveSec=5min
+AccuracySec=30s
+
+[Install]
+WantedBy=timers.target

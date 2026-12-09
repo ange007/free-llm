@@ -1,0 +1,250 @@
+# The install manifest: every file this repository installs onto a gateway host, and where it goes.
+#
+# One row per file, five TAB-separated columns (no blank field: `-` means "not applicable"); '#' starts a comment
+# and blank lines are ignored. Trivially parseable on purpose - install.sh reads it with `read`, tests/smoke-install.sh
+# and the orchestrator's deploy tooling read it with anything.
+#
+#   src     path inside this repository
+#   dest    where it lands. {prefix} = --prefix (default /usr/local), {etc} = /etc/litellm,
+#           {lib} = {prefix}/lib/free-llm, {systemd} = /etc/systemd/system
+#   mode    octal file mode
+#   role    tool      an executable on PATH ({prefix}/bin)
+#           module    a python module in {etc}, the proxy's PYTHONPATH: the callbacks it loads (strip_thinking,
+#                     lane_wait, ...) and the modules the tools import beside themselves
+#           lib       a stdlib helper in {lib}, imported by the tools (beside the tool, else $FREE_LLM_LIB)
+#           planner   a file of the `modelplan` package (and its entry). Laid by modelplan-install as one
+#                     atomically swapped release, so `dest` is where the file appears through the release symlink
+#           launcher  the fixed `model-plan` launcher, laid by modelplan-install after the release swap
+#           data      read-only data, overwritten on every install (the provider registry, the rating set)
+#           seed      the host's own file, written once from this one and never overwritten
+#           unit      a systemd unit; a drop-in under {systemd}/<unit>.d/ is a unit row with enable no (laid, never enabled)
+#   enable  only for units. yes    `systemctl enable --now`, after the gateway has answered
+#                           proxy  the proxy itself: enabled and started first
+#                           timer  a service its timer starts: installed, never enabled by itself
+#                           no     installed, left off (opt-in)
+#   The policy stages' services (quota-watch, quota-replan, model-daily-cap, model-deny-recheck, model-refusals, litellm-unpin,
+#   last-chance-scrub, model-guard, model-guard-sweep, model-repair) are `no`: model-policy.timer runs them as stages of one
+#   loop; the service stays for a run by hand.
+#
+# install.sh refuses a row whose src is missing, and tests/smoke-install.sh refuses a file of litellm/, lib/,
+# systemd/ or policy/ that has no row.
+# src	dest	mode	role	enable
+
+# helpers
+lib/envfile.py	{lib}/envfile.py	644	lib	-
+lib/env.py	{lib}/env.py	644	lib	-
+lib/filestore.py	{lib}/filestore.py	644	lib	-
+lib/identity.py	{lib}/identity.py	644	lib	-
+lib/key_slots.py	{lib}/key_slots.py	644	lib	-
+lib/notify.py	{lib}/notify.py	644	lib	-
+lib/pins.py	{lib}/pins.py	644	lib	-
+lib/release.py	{lib}/release.py	644	lib	-
+lib/pkginstall.py	{lib}/pkginstall.py	644	lib	-
+lib/listing_price.py	{lib}/listing_price.py	644	lib	-
+lib/spend_window.py	{lib}/spend_window.py	644	lib	-
+
+# proxy callbacks and the modules the tools import
+litellm/budget_gate.py	{etc}/budget_gate.py	644	module	-
+litellm/cache_share.py	{etc}/cache_share.py	644	module	-
+litellm/call_meter.py	{etc}/call_meter.py	644	module	-
+litellm/callers.py	{etc}/callers.py	644	module	-
+litellm/caller_classes.py	{etc}/caller_classes.py	644	module	-
+litellm/capability_carry.py	{etc}/capability_carry.py	644	module	-
+litellm/catalogue_stamp.py	{etc}/catalogue_stamp.py	644	module	-
+litellm/chain_deadline.py	{etc}/chain_deadline.py	644	module	-
+litellm/cooldown_bound.py	{etc}/cooldown_bound.py	644	module	-
+litellm/copilot_quota.py	{etc}/copilot_quota.py	644	module	-
+litellm/day_calendar.py	{etc}/day_calendar.py	644	module	-
+litellm/day_window.py	{etc}/day_window.py	644	module	-
+litellm/favours.py	{etc}/favours.py	644	module	-
+litellm/free_tier.py	{etc}/free_tier.py	644	module	-
+litellm/gateway_store.py	{etc}/gateway_store.py	644	module	-
+litellm/key_health.py	{etc}/key_health.py	644	module	-
+litellm/lane_chain.py	{etc}/lane_chain.py	644	module	-
+litellm/lane_demand.py	{etc}/lane_demand.py	644	module	-
+litellm/lane_policy.py	{etc}/lane_policy.py	644	module	-
+litellm/lane_roles.py	{etc}/lane_roles.py	644	module	-
+litellm/lane_served.py	{etc}/lane_served.py	644	module	-
+litellm/lane_wait.py	{etc}/lane_wait.py	644	module	-
+litellm/last_chance_gate.py	{etc}/last_chance_gate.py	644	module	-
+litellm/last_chance.py	{etc}/last_chance.py	644	module	-
+litellm/latency_plan.py	{etc}/latency_plan.py	644	module	-
+litellm/orchestrate_problems.py	{etc}/orchestrate_problems.py	644	module	-
+litellm/plan_replay.py	{etc}/plan_replay.py	644	module	-
+litellm/lead_gate.py	{etc}/lead_gate.py	644	module	-
+litellm/lead_lane.py	{etc}/lead_lane.py	644	module	-
+litellm/live_timeout.py	{etc}/live_timeout.py	644	module	-
+litellm/local_window.py	{etc}/local_window.py	644	module	-
+litellm/measured_rating.py	{etc}/measured_rating.py	644	module	-
+litellm/model_throttle.py	{etc}/model_throttle.py	644	module	-
+litellm/param_refusal.py	{etc}/param_refusal.py	644	module	-
+litellm/paid_variant_gate.py	{etc}/paid_variant_gate.py	644	module	-
+litellm/plan_gate.py	{etc}/plan_gate.py	644	module	-
+litellm/plan_limits.py	{etc}/plan_limits.py	644	module	-
+litellm/pool_limits.py	{etc}/pool_limits.py	644	module	-
+litellm/provider_map.py	{etc}/provider_map.py	644	module	-
+litellm/prune_guard.py	{etc}/prune_guard.py	644	module	-
+litellm/quota_gate.py	{etc}/quota_gate.py	644	module	-
+litellm/quota_rows.py	{etc}/quota_rows.py	644	module	-
+litellm/quota_state.py	{etc}/quota_state.py	644	module	-
+litellm/rating_match.py	{etc}/rating_match.py	644	module	-
+litellm/reader_bar.py	{etc}/reader_bar.py	644	module	-
+litellm/room_gate.py	{etc}/room_gate.py	644	module	-
+litellm/room_start.py	{etc}/room_start.py	644	module	-
+litellm/room_sticky.py	{etc}/room_sticky.py	644	module	-
+litellm/hookstate.py	{etc}/hookstate.py	644	module	-
+litellm/rig_hookstate.py	{etc}/rig_hookstate.py	644	module	-
+litellm/room_switches.py	{etc}/room_switches.py	644	module	-
+litellm/session_header.py	{etc}/session_header.py	644	module	-
+litellm/stream_deadline.py	{etc}/stream_deadline.py	644	module	-
+litellm/stream_stall.py	{etc}/stream_stall.py	644	module	-
+litellm/strip_thinking.py	{etc}/strip_thinking.py	644	module	-
+litellm/task_analysis.py	{etc}/task_analysis.py	644	module	-
+litellm/role_catalogue.py	{etc}/role_catalogue.py	644	module	-
+litellm/task_assessment_http.py	{etc}/task_assessment_http.py	644	module	-
+litellm/task_capabilities.py	{etc}/task_capabilities.py	644	module	-
+litellm/tool_probe.py	{etc}/tool_probe.py	644	module	-
+
+# tools
+litellm/allowance-rename	{prefix}/bin/allowance-rename	755	tool	-
+litellm/bench-key-migrate	{prefix}/bin/bench-key-migrate	755	tool	-
+litellm/chain-audit	{prefix}/bin/chain-audit	755	tool	-
+litellm/copilot-signin	{prefix}/bin/copilot-signin	755	tool	-
+litellm/identity-shadow	{prefix}/bin/identity-shadow	755	tool	-
+litellm/last-chance-scrub	{prefix}/bin/last-chance-scrub	755	tool	-
+litellm/litellm-engine-watch	{prefix}/bin/litellm-engine-watch	755	tool	-
+litellm/litellm-local-fixes	{prefix}/bin/litellm-local-fixes	755	tool	-
+litellm/litellm-memory-watch	{prefix}/bin/litellm-memory-watch	755	tool	-
+litellm/litellm-reload	{prefix}/bin/litellm-reload	755	tool	-
+litellm/litellm-snapshot	{prefix}/bin/litellm-snapshot	755	tool	-
+litellm/litellm-unpin	{prefix}/bin/litellm-unpin	755	tool	-
+litellm/llm-stats	{prefix}/bin/llm-stats	755	tool	-
+litellm/llm-verify	{prefix}/bin/llm-verify	755	tool	-
+litellm/model-advise	{prefix}/bin/model-advise	755	tool	-
+litellm/model-audit	{prefix}/bin/model-audit	755	tool	-
+litellm/model-autoroute	{prefix}/bin/model-autoroute	755	tool	-
+litellm/model-bootstrap	{prefix}/bin/model-bootstrap	755	tool	-
+litellm/model-budget	{prefix}/bin/model-budget	755	tool	-
+litellm/model-catalog	{prefix}/bin/model-catalog	755	tool	-
+litellm/model-context-bench	{prefix}/bin/model-context-bench	755	tool	-
+litellm/model-cooldowns	{prefix}/bin/model-cooldowns	755	tool	-
+litellm/model-daily-cap	{prefix}/bin/model-daily-cap	755	tool	-
+litellm/model-favour	{prefix}/bin/model-favour	755	tool	-
+litellm/model-guard	{prefix}/bin/model-guard	755	tool	-
+litellm/model-health	{prefix}/bin/model-health	755	tool	-
+litellm/model-plan-replay	{prefix}/bin/model-plan-replay	755	tool	-
+litellm/model-policy	{prefix}/bin/model-policy	755	tool	-
+litellm/modelplan-install	{prefix}/bin/modelplan-install	755	tool	-
+litellm/model-probe	{prefix}/bin/model-probe	755	tool	-
+litellm/model-prune	{prefix}/bin/model-prune	755	tool	-
+litellm/model-refresh	{prefix}/bin/model-refresh	755	tool	-
+litellm/model-refusals	{prefix}/bin/model-refusals	755	tool	-
+litellm/model-reliability	{prefix}/bin/model-reliability	755	tool	-
+litellm/model-repair	{prefix}/bin/model-repair	755	tool	-
+litellm/model-score	{prefix}/bin/model-score	755	tool	-
+litellm/model-setup	{prefix}/bin/model-setup	755	tool	-
+litellm/model-usage	{prefix}/bin/model-usage	755	tool	-
+litellm/model-usage-json	{prefix}/bin/model-usage-json	755	tool	-
+litellm/model-value	{prefix}/bin/model-value	755	tool	-
+litellm/model-watch	{prefix}/bin/model-watch	755	tool	-
+litellm/task-analysis	{prefix}/bin/task-analysis	755	tool	-
+litellm/task-assessment-http	{prefix}/bin/task-assessment-http	755	tool	-
+litellm/model-widen	{prefix}/bin/model-widen	755	tool	-
+litellm/nim-triage	{prefix}/bin/nim-triage	755	tool	-
+litellm/ollama-watchdog	{prefix}/bin/ollama-watchdog	755	tool	-
+litellm/openrouter-tools-declared	{prefix}/bin/openrouter-tools-declared	755	tool	-
+litellm/policy-drift	{prefix}/bin/policy-drift	755	tool	-
+litellm/provider-apply	{prefix}/bin/provider-apply	755	tool	-
+litellm/provider-audit	{prefix}/bin/provider-audit	755	tool	-
+litellm/provider-discover	{prefix}/bin/provider-discover	755	tool	-
+litellm/provider-state	{prefix}/bin/provider-state	755	tool	-
+litellm/provider-upstream	{prefix}/bin/provider-upstream	755	tool	-
+litellm/quality-index-build	{prefix}/bin/quality-index-build	755	tool	-
+litellm/quota-replan	{prefix}/bin/quota-replan	755	tool	-
+litellm/quota-watch	{prefix}/bin/quota-watch	755	tool	-
+litellm/workstation-key	{prefix}/bin/workstation-key	755	tool	-
+
+# the planner: one release of the modelplan package, its entry and its launcher
+litellm/model-plan	{lib}/modelplan/_entry.py	644	planner	-
+litellm/modelplan/answering.py	{lib}/modelplan/answering.py	644	planner	-
+litellm/modelplan/favour.py	{lib}/modelplan/favour.py	644	planner	-
+litellm/modelplan/audition.py	{lib}/modelplan/audition.py	644	planner	-
+litellm/modelplan/candidates.py	{lib}/modelplan/candidates.py	644	planner	-
+litellm/modelplan/chain.py	{lib}/modelplan/chain.py	644	planner	-
+litellm/modelplan/cli.py	{lib}/modelplan/cli.py	644	planner	-
+litellm/modelplan/eligibility.py	{lib}/modelplan/eligibility.py	644	planner	-
+litellm/modelplan/evidence.py	{lib}/modelplan/evidence.py	644	planner	-
+litellm/modelplan/__init__.py	{lib}/modelplan/__init__.py	644	planner	-
+litellm/modelplan/lane_order.py	{lib}/modelplan/lane_order.py	644	planner	-
+litellm/modelplan/lane_rules.py	{lib}/modelplan/lane_rules.py	644	planner	-
+litellm/modelplan/heads.py	{lib}/modelplan/heads.py	644	planner	-
+litellm/modelplan/limits.py	{lib}/modelplan/limits.py	644	planner	-
+litellm/modelplan/local.py	{lib}/modelplan/local.py	644	planner	-
+litellm/modelplan/marked.py	{lib}/modelplan/marked.py	644	planner	-
+litellm/modelplan/moves.json	{lib}/modelplan/moves.json	644	planner	-
+litellm/modelplan/ordering.py	{lib}/modelplan/ordering.py	644	planner	-
+litellm/modelplan/outcome_rank.py	{lib}/modelplan/outcome_rank.py	644	planner	-
+litellm/modelplan/preview.py	{lib}/modelplan/preview.py	644	planner	-
+litellm/modelplan/quota.py	{lib}/modelplan/quota.py	644	planner	-
+litellm/modelplan/report.py	{lib}/modelplan/report.py	644	planner	-
+litellm/modelplan/rows.py	{lib}/modelplan/rows.py	644	planner	-
+litellm/modelplan/scoring.py	{lib}/modelplan/scoring.py	644	planner	-
+litellm/modelplan/served.py	{lib}/modelplan/served.py	644	planner	-
+litellm/modelplan/settings.py	{lib}/modelplan/settings.py	644	planner	-
+litellm/modelplan/stability.py	{lib}/modelplan/stability.py	644	planner	-
+litellm/modelplan/start_weights.py	{lib}/modelplan/start_weights.py	644	planner	-
+litellm/modelplan/state.py	{lib}/modelplan/state.py	644	planner	-
+litellm/modelplan/stores.py	{lib}/modelplan/stores.py	644	planner	-
+litellm/modelplan/write.py	{lib}/modelplan/write.py	644	planner	-
+litellm/modelplan/writer.py	{lib}/modelplan/writer.py	644	planner	-
+litellm/model-plan-launcher	{prefix}/bin/model-plan	755	launcher	-
+
+# data
+litellm/providers-registry.json	{etc}/providers-registry.json	644	data	-
+litellm/rating-set/review.json	{etc}/rating-set/review.json	644	data	-
+litellm/rating-set/set.json	{etc}/rating-set/set.json	644	data	-
+litellm/role_catalogue.json	{etc}/role_catalogue.json	644	data	-
+litellm/litellm.lock	{lib}/litellm.lock	644	data	-
+
+# seeds: the host's own copy, never overwritten
+policy/providers.example.yaml	{etc}/providers.yaml	644	seed	-
+install/hooks.env.example	{etc}/hooks.env	644	seed	-
+
+# units
+litellm/last-chance-scrub.service	{systemd}/last-chance-scrub.service	644	unit	no
+litellm/task-assessment-http.service	{systemd}/task-assessment-http.service	644	unit	no
+litellm/litellm-memory-watch.service	{systemd}/litellm-memory-watch.service	644	unit	yes
+litellm/litellm-reload-recheck.service	{systemd}/litellm-reload-recheck.service	644	unit	timer
+litellm/quota-replan.service	{systemd}/quota-replan.service	644	unit	no
+litellm/litellm-reload-recheck.timer	{systemd}/litellm-reload-recheck.timer	644	unit	yes
+systemd/litellm-engine-watch.service	{systemd}/litellm-engine-watch.service	644	unit	yes
+systemd/litellm.service	{systemd}/litellm.service	644	unit	proxy
+systemd/litellm.service.d/10-memory-max.conf	{systemd}/litellm.service.d/10-memory-max.conf	644	unit	no
+systemd/litellm-unpin.service	{systemd}/litellm-unpin.service	644	unit	no
+systemd/measured-rating.service	{systemd}/measured-rating.service	644	unit	no
+systemd/model-autoroute-apply.service	{systemd}/model-autoroute-apply.service	644	unit	timer
+systemd/model-autoroute-check.service	{systemd}/model-autoroute-check.service	644	unit	timer
+systemd/model-autoroute-refresh.service	{systemd}/model-autoroute-refresh.service	644	unit	timer
+systemd/model-daily-cap.service	{systemd}/model-daily-cap.service	644	unit	no
+systemd/model-deny-recheck.service	{systemd}/model-deny-recheck.service	644	unit	no
+systemd/model-guard.service	{systemd}/model-guard.service	644	unit	no
+systemd/model-guard-sweep.service	{systemd}/model-guard-sweep.service	644	unit	no
+systemd/model-health.service	{systemd}/model-health.service	644	unit	timer
+systemd/model-policy.service	{systemd}/model-policy.service	644	unit	timer
+systemd/model-prune.service	{systemd}/model-prune.service	644	unit	timer
+systemd/model-refusals.service	{systemd}/model-refusals.service	644	unit	no
+systemd/model-repair.service	{systemd}/model-repair.service	644	unit	no
+systemd/model-watch.service	{systemd}/model-watch.service	644	unit	timer
+systemd/model-widen.service	{systemd}/model-widen.service	644	unit	timer
+systemd/ollama-watchdog.service	{systemd}/ollama-watchdog.service	644	unit	no
+systemd/quota-watch.service	{systemd}/quota-watch.service	644	unit	no
+systemd/measured-rating.timer	{systemd}/measured-rating.timer	644	unit	no
+systemd/model-autoroute-apply.timer	{systemd}/model-autoroute-apply.timer	644	unit	no
+systemd/model-autoroute-check.timer	{systemd}/model-autoroute-check.timer	644	unit	yes
+systemd/model-autoroute-refresh.timer	{systemd}/model-autoroute-refresh.timer	644	unit	yes
+systemd/model-health.timer	{systemd}/model-health.timer	644	unit	yes
+systemd/model-policy.timer	{systemd}/model-policy.timer	644	unit	yes
+systemd/model-prune.timer	{systemd}/model-prune.timer	644	unit	yes
+systemd/model-watch.timer	{systemd}/model-watch.timer	644	unit	yes
+systemd/model-widen.timer	{systemd}/model-widen.timer	644	unit	yes
+systemd/ollama-watchdog.timer	{systemd}/ollama-watchdog.timer	644	unit	no

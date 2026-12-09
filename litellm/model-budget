@@ -1,0 +1,147 @@
+#!/usr/bin/env python3
+"""Which models our whole traffic would fit under a monthly budget — across every provider LiteLLM knows prices for.
+
+The plan tables answer «what does this subscription include». This answers the question underneath: at our measured
+volume, what is the smartest model we could simply pay for, per token, and stay under twenty dollars a month? The
+two are not the same question, and the second one has a much larger pool of answers — the same open weights are
+hosted by a dozen services at very different prices, and the cheap ones are not the weak ones by necessity.
+
+Everything is joined from data we already have: LiteLLM's price table (thousands of entries, the same source that
+bills us), our own quality index (492 models), and our measured request shape. Nothing is estimated here; a model
+without a published price or without a score is listed as missing rather than guessed.
+
+Caching is applied where the provider publishes a cache-read price, because our 15k stable prefix is the majority
+of the request and paying full price for it four hundred times a day is a choice, not a fact.
+
+Usage:
+  model-budget                     $20/month, our measured request size
+  model-budget --budget 50         a different ceiling
+  model-budget --input 15000       what a smaller context would open up
+
+The measured size is the last row of a context-meter file: FREE_LLM_CONTEXT_METER (environment, or hooks.env) names
+it, and `context-meter.tsv` in the gateway's etc directory is the default. Without such a file the built-in size is used.
+"""
+import argparse
+import io
+import json
+import os
+import sys
+
+for _base in (os.path.dirname(os.path.abspath(__file__)), "/usr/local/lib/free-llm", "/etc/litellm"):
+    if os.path.isfile(os.path.join(_base, "gateway_store.py")):
+        sys.path.insert(0, _base)
+        break
+import gateway_store                                               # noqa: E402  (the one reader of every JSON store)
+for _base in (os.environ.get("FREE_LLM_LIB") or "", os.path.join(os.path.dirname(os.path.abspath(__file__)), "lib"),
+              "/usr/local/lib/free-llm"):
+    if _base and os.path.isfile(os.path.join(_base, "env.py")):
+        sys.path.insert(0, _base)
+        break
+import env                                                         # noqa: E402  (a host setting: environment, hooks.env, default)
+
+INDEX = "quality-index"                # a store name: `gateway_store` knows where it lives
+METER_SETTING = "FREE_LLM_CONTEXT_METER"      # the file of measured request sizes; this host's hooks.env names it
+CACHEABLE = 15000
+CALLS_PER_DAY = 1121
+
+
+def normalise(name):
+    return "".join(c for c in name.lower() if c.isalnum() or c == ".")
+
+
+def scores():
+    return gateway_store.read_json(INDEX, {})
+
+
+def score_for(index, model_id):
+    """Best-effort join: index keys are lowercase and stripped of separators."""
+    tail = normalise(model_id.split("/")[-1])
+    if not tail:
+        return None
+    if tail in index:
+        return index[tail]
+    for key in index:
+        if len(key) >= 6 and (key in tail or tail in key):
+            return index[key]
+    return None
+
+
+def meter_path():
+    """Where the measured request sizes are: the host's setting, else `context-meter.tsv` in the gateway's etc dir."""
+    return env.setting(METER_SETTING, os.path.join(env.etc_dir(), "context-meter.tsv"))
+
+
+def measured_input(default=21304):
+    meter = meter_path()
+    if not os.path.exists(meter):
+        return default
+    rows = [l.split("\t") for l in io.open(meter, encoding="utf-8").read().splitlines()[1:]]
+    sized = [int(r[4]) for r in rows if len(r) > 4 and r[3].isdigit() and int(r[3]) >= 3 and r[4].isdigit()]
+    return sized[-1] if sized else default
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--budget", type=float, default=20.0, help="dollars per month")
+    parser.add_argument("--input", type=int, help="input tokens per call")
+    parser.add_argument("--output", type=int, default=1000)
+    parser.add_argument("--calls", type=int, default=CALLS_PER_DAY)
+    parser.add_argument("--min-agentic", type=float, default=50.0)
+    args = parser.parse_args()
+
+    import litellm
+
+    tokens_in = args.input or measured_input()
+    index = scores()
+    calls_month = args.calls * 30
+
+    rows = []
+    for name, info in litellm.model_cost.items():
+        if not isinstance(info, dict):
+            continue
+        if info.get("mode") not in (None, "chat", "responses"):
+            continue
+        p_in = info.get("input_cost_per_token")
+        p_out = info.get("output_cost_per_token")
+        if not p_in or not p_out:
+            continue
+        p_cache = info.get("cache_read_input_token_cost")
+        entry = score_for(index, name)
+        agentic = (entry or {}).get("agentic")
+        if not agentic or agentic < args.min_agentic:
+            continue
+
+        fresh = max(0, tokens_in - CACHEABLE) if p_cache else tokens_in
+        cached = min(tokens_in, CACHEABLE) if p_cache else 0
+        per_call = fresh * p_in + cached * (p_cache or 0) + args.output * p_out
+        monthly = per_call * calls_month
+        rows.append((agentic, monthly, per_call, name, bool(p_cache), (entry or {}).get("overall")))
+
+    fits = [r for r in rows if r[1] <= args.budget]
+    fits.sort(key=lambda r: -r[0])
+
+    print("call: %d input tokens, %d output | volume %d/day (%d/month) | budget $%.0f"
+          % (tokens_in, args.output, args.calls, calls_month, args.budget))
+    print()
+    print("=== fits the budget, the smartest first")
+    print("%-46s %6s %6s %9s %10s %s" % ("model", "smarts", "overall", "$/call", "$/month", "cache"))
+    for agentic, monthly, per_call, name, cached, overall in fits[:20]:
+        print("%-46s %6.1f %6s %9.5f %10.2f %s"
+              % (name[:46], agentic, overall if overall else "—", per_call, monthly, "yes" if cached else "—"))
+    if not fits:
+        print("  no model with smarts %.0f+ fits" % args.min_agentic)
+
+    rest = [r for r in rows if r[1] > args.budget]
+    rest.sort(key=lambda r: -r[0])
+    print()
+    print("=== the smartest outside the budget, and what they would cost")
+    for agentic, monthly, per_call, name, cached, overall in rest[:8]:
+        print("%-46s %6.1f %6s %9.5f %10.2f %s"
+              % (name[:46], agentic, overall if overall else "—", per_call, monthly, "yes" if cached else "—"))
+
+    print()
+    print("models with both a price and a score: %d | within budget: %d" % (len(rows), len(fits)))
+
+
+if __name__ == "__main__":
+    main()

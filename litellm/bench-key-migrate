@@ -1,0 +1,140 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""Move the tool-call verdicts the bench filed under the wrong provider to the provider whose endpoint earned them (once).
+
+Until the fix that goes with this tool, a deployment was filed under the provider its model string's prefix named. Twenty providers share the
+prefix `openai/`, and the registry gives that prefix to one (`host_owner`, the subscription lane), so the bench and the lane guard measured a
+Hetzner deployment (`openai/Qwen3.8-27B`, api_base inference.hetzner.com) through the gateway and filed the 3/3 and the 46k guard under
+`opencode-go|Qwen3.8-27B`. This tool reads the config's deployments, and where a deployment's `api_base` PROVES a provider other than the one the
+old rule named, it moves the gateway's verdict fields of that record to the proven provider's.
+
+    bench-key-migrate                 dry run (the default): says what would move, writes nothing
+    bench-key-migrate --apply         write it (the store's lock, one atomic install, the file kept beside it as `<file>.bak-bench-key-migrate`)
+    bench-key-migrate --config FILE   the config whose deployments prove the provider (default: the gateway's)
+    bench-key-migrate --store FILE    the store to move within (default: bench-big.json)
+
+What moves, and what does not:
+  * only a record whose key the old rule gave to a provider by a shared prefix, and for which EVERY deployment of the config that carries that
+    string names, by its endpoint, one and the same other provider. A string that two providers' deployments carry, a provider that serves it
+    itself (a deployment whose endpoint is that provider's), a deployment no longer in the config: the record stays where it is.
+  * only the fields a request through the gateway produced (`tools_ok`, `tools_note`, `tools_path`, `tools_served`, `tools_ok_guard`,
+    `tools_guard_*`, ...). What was asked of the provider's own endpoint (`tools_ok_direct`, `tools_direct_*`, `big_*`, `tools_sized_*`) is that
+    endpoint's: it stays under the key it was measured at.
+  * a verdict the proven provider's record already has is kept: the moved one is dropped, never laid over it.
+Safe to run twice: the second run finds nothing to move.
+"""
+import argparse
+import copy
+import os
+import sys
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+LIB = os.environ.get("FREE_LLM_LIB") or "/usr/local/lib/free-llm"
+sys.path[:0] = [LIB, "/etc/litellm", HERE]
+import tool_probe                                              # noqa: E402  (puts provider_map on the path)
+import provider_map                                            # noqa: E402
+import gateway_store                                           # noqa: E402
+
+SUFFIX = ".bak-bench-key-migrate"
+# What the other path of a record is: asked of the provider's own endpoint, not through the gateway.
+ENDPOINT_PREFIXES = ("tools_ok_direct", "tools_direct_", "tools_sized_")
+# The two verdicts a gateway request produces, each with its own fields: the bench's (`tools_ok`, through a deployment's own address) and the lane guard's.
+GUARD_PREFIX = "tools_guard_"
+
+
+def gateway_family(field):
+    """'tools', 'guard' or None: which gateway verdict a record field belongs to (None: it is not one)."""
+    if field == "tools_ok_guard" or field.startswith(GUARD_PREFIX):
+        return "guard"
+    if field.startswith("tools_") and not field.startswith(ENDPOINT_PREFIXES):
+        return "tools"
+    return None
+
+
+def old_key_of(model):
+    """The key the retired rule filed a string under when no endpoint was looked at: a generic prefix (`openai/`) went to the entry that owns the
+    bare prefix, any other prefix to the provider it names. It is the rule this tool undoes: the registry's owner is read here, nowhere else now."""
+    registry = provider_map.load().registry
+    prefix, _, rest = str(model or "").partition("/")
+    entry = registry.owner if prefix in registry.generic else registry.by_prefix(prefix)
+    return "%s|%s" % (entry.store, rest) if entry is not None and rest else None
+
+
+def proven_moves(deployments):
+    """`{old key: new key}` for every key the old rule filed a deployment under that its endpoint proves to be another provider's.
+
+    `deployments`: `[(alias, {"model", "api_base"})]`. A key is moved only when the deployments that carry its string all name one other
+    provider, and no deployment names the old provider itself."""
+    claimed, named = {}, set()
+    for _alias, params in deployments:
+        new = tool_probe.store_key_of_params(params)
+        if new:
+            named.add(new)
+        old = old_key_of(params["model"])                          # the old rule: the string, no endpoint
+        if old and new and old != new:
+            claimed.setdefault(old, set()).add(new)
+    return {old: next(iter(news)) for old, news in claimed.items() if len(news) == 1 and old not in named}
+
+
+def move(store, moves):
+    """Move the gateway fields of `store[old]` to `store[new]` for every pair of `moves`. Returns `[(old, new, fields moved, fields dropped)]`."""
+    report = []
+    for old, new in sorted(moves.items()):
+        record = store.get(old)
+        if not isinstance(record, dict):
+            continue
+        families = {}
+        for field in record:
+            family = gateway_family(field)
+            if family:
+                families.setdefault(family, []).append(field)
+        if not families:
+            continue
+        target = store.get(new)
+        if not isinstance(target, dict):
+            target = {}
+        moved, dropped = [], []
+        for family, fields in sorted(families.items()):
+            held = target.get("tools_ok_guard" if family == "guard" else "tools_ok") is not None
+            for field in fields:
+                if held:
+                    dropped.append(field)
+                else:
+                    target[field] = record[field]
+                    moved.append(field)
+                del record[field]
+        if moved:
+            store[new] = target
+        report.append((old, new, sorted(moved), sorted(dropped)))
+    return report
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description="Move bench verdicts filed under the wrong provider to the one their endpoint proves (dry run unless --apply).")
+    parser.add_argument("--apply", action="store_true", help="write the move (the default only says what would move)")
+    parser.add_argument("--config", default=gateway_store.CONFIG, help="the config whose deployments prove the provider")
+    parser.add_argument("--store", default=tool_probe.BENCH_STORE, help="the bench store to move within")
+    args = parser.parse_args(argv)
+
+    deployments = tool_probe.deployment_params(args.config)
+    if not deployments:
+        print("%s lists no deployment: nothing proves a provider, nothing is moved" % args.config)
+        return 0
+    moves = proven_moves(deployments)
+    print("%s - %d key(s) an endpoint proves to be another provider's" % ("applying" if args.apply else "dry run (nothing is written; --apply writes)", len(moves)))
+    report = move(copy.deepcopy(gateway_store.read_json(args.store, {})), moves)
+    if args.apply and report:
+        report = []
+
+        def mutate(store):
+            report.extend(move(store, moves))
+
+        gateway_store.update_json(args.store, mutate, {}, backup=SUFFIX)
+    for old, new, moved, dropped in report:
+        print("  %-48s -> %-40s %d field(s) moved%s" % (old, new, len(moved), (", %d dropped (the target has its own verdict)" % len(dropped)) if dropped else ""))
+    print("%d record(s) %s" % (len(report), "moved" if args.apply else "would move"))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

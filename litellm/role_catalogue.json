@@ -1,0 +1,483 @@
+{
+  "catalogue_version": 1,
+  "path_classes": {
+    "roles.ui_paths": [
+      "*.vue",
+      "*.tsx",
+      "*.jsx",
+      "*.svelte",
+      "*.css",
+      "*.scss",
+      "*.html",
+      "*/components/*",
+      "*/pages/*",
+      "*/views/*"
+    ],
+    "roles.security_paths": [
+      "*/auth/*",
+      "*/session/*",
+      "*/billing/*",
+      "*/payments/*",
+      "*/permissions/*",
+      "*/policies/*"
+    ]
+  },
+  "roles": {
+    "explorer": {
+      "route_class": "planning",
+      "required_capabilities": [
+        "tools"
+      ],
+      "optional_capabilities": [
+        "long_context"
+      ],
+      "sees": [
+        "task"
+      ],
+      "writes": "none",
+      "independence": "none",
+      "enabled": true
+    },
+    "researcher": {
+      "route_class": "planning",
+      "required_capabilities": [],
+      "optional_capabilities": [
+        "tools",
+        "long_context"
+      ],
+      "sees": [
+        "task"
+      ],
+      "writes": "none",
+      "independence": "none",
+      "enabled": true
+    },
+    "scout": {
+      "route_class": "planning",
+      "required_capabilities": [
+        "tools"
+      ],
+      "optional_capabilities": [],
+      "sees": [
+        "task"
+      ],
+      "writes": "none",
+      "independence": "none",
+      "enabled": true
+    },
+    "analyst": {
+      "route_class": "planning",
+      "required_capabilities": [
+        "tools"
+      ],
+      "optional_capabilities": [
+        "long_context"
+      ],
+      "sees": [
+        "task"
+      ],
+      "writes": "none",
+      "independence": "none",
+      "enabled": true
+    },
+    "architect": {
+      "route_class": "planning",
+      "required_capabilities": [],
+      "optional_capabilities": [
+        "tools",
+        "long_context"
+      ],
+      "sees": [
+        "task",
+        "plan"
+      ],
+      "writes": "none",
+      "independence": "none",
+      "enabled": true
+    },
+    "planner": {
+      "route_class": "planning",
+      "required_capabilities": [],
+      "optional_capabilities": [
+        "tools",
+        "long_context"
+      ],
+      "sees": [
+        "task"
+      ],
+      "writes": "none",
+      "independence": "none",
+      "enabled": true
+    },
+    "ui-designer": {
+      "route_class": "planning",
+      "required_capabilities": [
+        "tools"
+      ],
+      "optional_capabilities": [
+        "browser",
+        "vision"
+      ],
+      "sees": [
+        "task"
+      ],
+      "writes": "none",
+      "independence": "none",
+      "enabled": true
+    },
+    "reporter": {
+      "route_class": "planning",
+      "required_capabilities": [],
+      "optional_capabilities": [],
+      "sees": [
+        "task",
+        "plan",
+        "diff",
+        "author_result"
+      ],
+      "writes": "none",
+      "independence": "none",
+      "enabled": true
+    },
+    "implementer": {
+      "route_class": "coding",
+      "required_capabilities": [
+        "tools"
+      ],
+      "optional_capabilities": [
+        "long_context"
+      ],
+      "sees": [
+        "task",
+        "plan"
+      ],
+      "writes": "code",
+      "independence": "none",
+      "enabled": true
+    },
+    "debugger": {
+      "route_class": "coding",
+      "required_capabilities": [
+        "tools"
+      ],
+      "optional_capabilities": [
+        "long_context"
+      ],
+      "sees": [
+        "task",
+        "plan"
+      ],
+      "writes": "none",
+      "independence": "none",
+      "enabled": true
+    },
+    "tester": {
+      "route_class": "coding",
+      "required_capabilities": [
+        "tools"
+      ],
+      "optional_capabilities": [],
+      "sees": [
+        "task",
+        "plan",
+        "diff"
+      ],
+      "writes": "none",
+      "independence": "none",
+      "enabled": true
+    },
+    "test-designer": {
+      "route_class": "coding",
+      "required_capabilities": [
+        "tools"
+      ],
+      "optional_capabilities": [],
+      "sees": [
+        "task",
+        "plan"
+      ],
+      "writes": "tests",
+      "independence": "independent_of_author",
+      "enabled": true
+    },
+    "reviewer": {
+      "route_class": "reviewing",
+      "required_capabilities": [],
+      "optional_capabilities": [
+        "tools",
+        "long_context"
+      ],
+      "sees": [
+        "task",
+        "plan",
+        "diff",
+        "author_result"
+      ],
+      "writes": "none",
+      "independence": "independent_of_author",
+      "enabled": true
+    },
+    "security-reviewer": {
+      "route_class": "reviewing",
+      "required_capabilities": [
+        "tools"
+      ],
+      "optional_capabilities": [],
+      "sees": [
+        "task",
+        "diff"
+      ],
+      "writes": "none",
+      "independence": "independent_of_author",
+      "enabled": true
+    },
+    "qa-explorer": {
+      "route_class": "reviewing",
+      "required_capabilities": [
+        "browser"
+      ],
+      "optional_capabilities": [
+        "vision"
+      ],
+      "sees": [
+        "task"
+      ],
+      "writes": "none",
+      "independence": "independent_of_author",
+      "enabled": true
+    },
+    "ui-reviewer": {
+      "route_class": "reviewing",
+      "required_capabilities": [
+        "vision"
+      ],
+      "optional_capabilities": [],
+      "sees": [
+        "task"
+      ],
+      "writes": "none",
+      "independence": "independent_of_author",
+      "enabled": true
+    },
+    "a11y-reviewer": {
+      "route_class": "reviewing",
+      "required_capabilities": [
+        "browser"
+      ],
+      "optional_capabilities": [
+        "vision"
+      ],
+      "sees": [
+        "task"
+      ],
+      "writes": "none",
+      "independence": "independent_of_author",
+      "enabled": false
+    },
+    "perf-checker": {
+      "route_class": "reviewing",
+      "required_capabilities": [
+        "tools"
+      ],
+      "optional_capabilities": [],
+      "sees": [
+        "task",
+        "diff"
+      ],
+      "writes": "none",
+      "independence": "independent_of_author",
+      "enabled": false
+    },
+    "docs-writer": {
+      "route_class": "coding",
+      "required_capabilities": [
+        "tools"
+      ],
+      "optional_capabilities": [],
+      "sees": [
+        "task",
+        "plan",
+        "diff"
+      ],
+      "writes": "docs",
+      "independence": "none",
+      "enabled": false
+    }
+  },
+  "rules": [
+    {
+      "id": "write-task",
+      "when_any": [
+        {
+          "always_on_write": true
+        }
+      ],
+      "add": [
+        "implementer",
+        "reviewer"
+      ]
+    },
+    {
+      "id": "write-task-plugin-tester",
+      "when_any": [
+        {
+          "always_on_write": true
+        }
+      ],
+      "add": [
+        "tester"
+      ],
+      "scope": "plugin"
+    },
+    {
+      "id": "acceptance-missing",
+      "when_any": [
+        {
+          "readiness_gap": [
+            "no_acceptance",
+            "no_check"
+          ]
+        }
+      ],
+      "add": [
+        "analyst"
+      ],
+      "scope": "rig",
+      "note": "only the orchestrator's readiness gap triggers it (a low heuristic verifiability is the default of any task without a stated check, so it is no signal); a proposal through the task door; the analyst does not rewrite the task"
+    },
+    {
+      "id": "tests-before-code",
+      "when_any": [
+        {
+          "risk_min": 4,
+          "has_runnable_check": true
+        },
+        {
+          "visible_behaviour_unchecked": true,
+          "has_runnable_check": true
+        }
+      ],
+      "add": [
+        "test-designer"
+      ],
+      "note": "a task with no runnable check at all is stage 0, never both"
+    },
+    {
+      "id": "ui-design",
+      "when_any": [
+        {
+          "ui_paths_touched": true,
+          "has_tokens": true
+        }
+      ],
+      "add": [
+        "ui-designer"
+      ]
+    },
+    {
+      "id": "walk-the-result",
+      "when_any": [
+        {
+          "ui_paths_touched": true,
+          "has_preview": true
+        },
+        {
+          "routes_touched": true,
+          "has_preview": true
+        },
+        {
+          "qa_only_cases": true,
+          "has_preview": true
+        }
+      ],
+      "add": [
+        "qa-explorer"
+      ],
+      "note": "fails closed when no browser is available"
+    },
+    {
+      "id": "design-review",
+      "when_any": [
+        {
+          "selected_roles": [
+            "ui-designer",
+            "qa-explorer"
+          ],
+          "has_vision": true
+        }
+      ],
+      "add": [
+        "ui-reviewer"
+      ]
+    },
+    {
+      "id": "security-review",
+      "when_any": [
+        {
+          "security_paths_touched": true
+        },
+        {
+          "new_dependencies": true
+        },
+        {
+          "risk_reasons": [
+            "security_risk",
+            "money_flow"
+          ]
+        }
+      ],
+      "add": [
+        "security-reviewer"
+      ],
+      "note": "beside the general reviewer, never instead of it"
+    },
+    {
+      "id": "debug-first",
+      "when_any": [
+        {
+          "task_type": "debug"
+        }
+      ],
+      "add": [
+        "debugger"
+      ],
+      "before": "implementer"
+    },
+    {
+      "id": "accessibility",
+      "when_any": [
+        {
+          "ui_paths_touched": true,
+          "accessibility_in_acceptance": true
+        }
+      ],
+      "add": [
+        "a11y-reviewer"
+      ]
+    },
+    {
+      "id": "performance",
+      "when_any": [
+        {
+          "performance_in_acceptance": true
+        }
+      ],
+      "add": [
+        "perf-checker"
+      ]
+    },
+    {
+      "id": "public-docs",
+      "when_any": [
+        {
+          "public_api_changed": true,
+          "has_docs": true
+        }
+      ],
+      "add": [
+        "docs-writer"
+      ],
+      "before": "reviewer"
+    }
+  ]
+}

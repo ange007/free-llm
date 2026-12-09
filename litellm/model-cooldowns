@@ -1,0 +1,269 @@
+#!/usr/bin/env python3
+"""Which deployments the router is holding in cooldown right now, for how long, and which lanes that empties.
+
+Written after a nineteen-day cooldown nobody could see or override. The router's
+cooldown list lives only in the proxy's memory, and on 2026-09-22 it held four `review` deployments for
+1,714,455 s (the provider's retry-after, to the second the time left until opencode.ai's monthly reset) while
+`/v1/models` advertised `review`, `model-refusals` read a cooled deployment's zero calls as zero failures,
+and nothing else on the gateway could see it at all.
+
+This reads what `/etc/litellm/cooldown_bound.py` publishes from inside the proxy - the router's own
+`get_active_cooldowns()`, the size of every model group, and for each cooldown what the provider asked and
+what was held. Two dead states are kept apart, because waiting is right for one and wrong for the other:
+
+  * a lane **cooled out** - it is in the router and every deployment behind it is in cooldown
+    (`No deployments available ... Try again in N seconds`);
+  * a lane **missing** - not in the running router at all (`Invalid model name`). Only cooled lanes are
+    reported here; a missing one is a health check's "has no route".
+
+A chain is **out** when its head and every fallback link are cooled or missing and at least one is cooled.
+Chains are read for every entry point: an alias with a fallback row, or a group that is no chain's link.
+
+The snapshot names the pid that wrote it. Another pid means the proxy restarted since; with no redis the
+cooldown list did not survive that restart, so "nothing cooled" is then true - but only if the new process
+loaded the module and published, which is exactly what the pid check is for.
+
+  model-cooldowns           a table a person reads
+  model-cooldowns --json    the same, for `model-usage-json` (usage.json `cooldowns`) and health checks
+
+Exit 0 when the router's list was read (cooled or not), 1 when it could not be - an unknown is not a zero.
+"""
+import argparse
+import io
+import json
+import os
+import subprocess
+import sys
+import time
+
+for _base in (os.path.dirname(os.path.abspath(__file__)), "/usr/local/lib/free-llm", "/etc/litellm"):
+    if os.path.isfile(os.path.join(_base, "gateway_store.py")):
+        sys.path.insert(0, _base)
+        break
+import gateway_store                                               # noqa: E402  (the one door to every JSON store)
+
+SNAPSHOT = gateway_store.legacy_env("FREE_LLM_COOLDOWN_SNAPSHOT", "/run/litellm/cooldowns.json")
+CONFIG = "/etc/litellm/config.yaml"
+
+
+def proxy_pids():
+    """The proxy's MainPID and its descendants - whichever of them loaded the callbacks wrote the file."""
+    try:
+        main = int(subprocess.run(["systemctl", "show", "-p", "MainPID", "--value", "litellm"],
+                                  capture_output=True, text=True, timeout=10).stdout.strip() or 0)
+    except Exception:                                             # noqa: BLE001
+        return set()
+    if not main:
+        return set()
+    pids, parents = {main}, {}
+    for entry in os.listdir("/proc"):
+        if not entry.isdigit():
+            continue
+        try:
+            stat = io.open("/proc/%s/stat" % entry, encoding="utf-8").read()
+            parents[int(entry)] = int(stat.rsplit(")", 1)[1].split()[1])
+        except (OSError, ValueError, IndexError):
+            continue
+    grew = True
+    while grew:
+        grew = False
+        for pid, parent in parents.items():
+            if parent in pids and pid not in pids:
+                pids.add(pid)
+                grew = True
+    return pids
+
+
+def chains():
+    """{alias: [links...]} from the router's fallbacks, links resolved through `model_group_alias`."""
+    try:
+        import yaml
+        config = yaml.safe_load(io.open(CONFIG, encoding="utf-8")) or {}
+    except Exception:                                             # noqa: BLE001
+        return {}, {}
+    settings = config.get("router_settings") or {}
+    aliases = settings.get("model_group_alias") or {}
+    resolved = {}
+    for name, target in aliases.items():
+        resolved[name] = target.get("model") if isinstance(target, dict) else target
+    out = {}
+    for row in settings.get("fallbacks") or []:
+        if isinstance(row, dict):
+            for alias, links in row.items():
+                out[str(alias)] = [str(link) for link in (links or [])]
+    return out, resolved
+
+
+def quota_gate_module():
+    """quota_gate.py beside the live config (/etc/litellm), else beside this script (a checkout); None when neither loads."""
+    import importlib.util
+    for base in ("/etc/litellm", os.path.dirname(os.path.abspath(__file__))):
+        path = os.path.join(base, "quota_gate.py")
+        if os.path.isfile(path):
+            try:
+                spec = importlib.util.spec_from_file_location("quota_gate_for_cooldowns", path)
+                module = importlib.util.module_from_spec(spec)
+                spec.loader.exec_module(module)
+                return module
+            except Exception:                                         # noqa: BLE001
+                return None
+    return None
+
+
+def read_holds(now=None):
+    """`{"known", "why", "checked", "aliases": {alias: [{model, provider, until, why, kind}]}}`: which deployment of which
+    alias the gateway holds (a 429 it was told to wait out) or has spent (a provider out until its reset), until when.
+
+    The holds live in the proxy's memory; `quota_gate.publish_holds` writes them to a file the proxy's pid stamps, and
+    `quota_gate.deployment_links` joins them to the router's config. Unknown (not "nothing held") when the file is missing,
+    was written by a pid that is no longer the proxy (it restarted and has not published yet), or the config cannot be read.
+    Spent providers come from the credits and quota files, which need no proxy."""
+    now = time.time() if now is None else now
+    result = {"known": False, "why": "", "checked": int(now), "aliases": {}}
+    gate = quota_gate_module()
+    if gate is None:
+        result["why"] = "quota_gate.py cannot be loaded, so the holds cannot be joined to the config"
+        return result
+    data = gateway_store.read_json(gate.HOLDS_FILE)
+    if not isinstance(data, dict):
+        result["why"] = "no holds file at %s - the loaded quota_gate does not publish yet, or the proxy has not run a request since it started" % gate.HOLDS_FILE
+        return result
+    alive = proxy_pids()
+    if data.get("pid") not in alive:
+        result["why"] = "the holds file was written by pid %s, the proxy is now %s - it restarted and has not published yet" % (
+            data.get("pid"), ",".join(str(p) for p in sorted(alive)) or "not running")
+        return result
+    try:
+        import yaml
+        model_list = (yaml.safe_load(io.open(CONFIG, encoding="utf-8")) or {}).get("model_list") or []
+        result["aliases"] = gate.deployment_links(model_list, now, data.get("holds") or [])
+    except Exception as error:                                        # noqa: BLE001
+        result["why"] = "the config %s could not be read (%s)" % (CONFIG, str(error)[:80])
+        return result
+    result["known"] = True
+    result["written"] = data.get("written")
+    return result
+
+
+def read():
+    now = time.time()
+    result = {"source": "the router's own cooldown list, published by cooldown_bound.py", "known": False,
+              "why": "", "checked": int(now), "deployments": [], "lanes_out": {}, "chains_out": {},
+              "clamped_recent": []}
+    data = gateway_store.read_json(SNAPSHOT)
+    if not isinstance(data, dict):
+        result["why"] = ("no snapshot at %s - cooldown_bound is not loaded in the proxy, so a "
+                         "cooldown cannot be seen" % SNAPSHOT)
+        return result
+    result.update({"pid": data.get("pid"), "written": data.get("written"), "ceiling": data.get("ceiling")})
+    alive = proxy_pids()
+    if data.get("pid") not in alive:
+        result["why"] = ("the snapshot was written by pid %s, the proxy is now %s - it restarted and the new "
+                         "process has not published, so cooldown_bound may not be loaded"
+                         % (data.get("pid"), ",".join(str(p) for p in sorted(alive)) or "not running"))
+        return result
+    if not data.get("groups"):
+        result["why"] = ("the proxy (pid %s) loaded cooldown_bound but has served no request since, so it has "
+                         "not listed its deployments yet" % data.get("pid"))
+        result["known"] = True           # nothing can be cooled before the first failure
+        return result
+    result["known"] = True
+    groups = data.get("groups") or {}
+    live = []
+    for row in data.get("cooldowns") or []:
+        remaining = float(row.get("until") or 0) - now
+        if remaining <= 0:
+            continue
+        row = dict(row)
+        row["remaining"] = round(remaining, 1)
+        live.append(row)
+    result["deployments"] = live
+    cooled = {}
+    for row in live:
+        cooled.setdefault(row.get("model_name") or "", []).append(row)
+    for name, rows in sorted(cooled.items()):
+        size = int(groups.get(name) or 0)
+        if name and size and len(rows) >= size:
+            result["lanes_out"][name] = {"cooled": len(rows), "of": size,
+                                         "back_in": round(min(r["remaining"] for r in rows), 1),
+                                         "asked_max": max(float(r.get("asked") or 0) for r in rows)}
+    fallbacks, resolved = chains()
+    # Entry points: every alias with a fallback row, and every group that is nobody's fallback link
+    # (`reasoning-paid-cheap` has no row at all - "No fallback model group found" - and is called directly).
+    linked = {resolved.get(link, link) for links in fallbacks.values() for link in links}
+    entries = set(fallbacks) | {name for name in groups if name not in linked}
+    for alias in sorted(entries):
+        path = [alias] + fallbacks.get(alias, [])
+        groups_on_path = [resolved.get(link, link) for link in path]
+        out_links = [g for g in groups_on_path if g in result["lanes_out"]]
+        available = [g for g in groups_on_path if g in groups and g not in result["lanes_out"]]
+        if out_links and not available:
+            result["chains_out"][alias] = {
+                "links": len(path), "cooled": sorted(set(out_links)),
+                "missing": sorted({g for g in groups_on_path if g not in groups}),
+                "back_in": min(result["lanes_out"][g]["back_in"] for g in out_links)}
+    result["clamped_recent"] = list(data.get("clamped_recent") or [])[-10:]
+    return result
+
+
+def seconds(value):
+    value = float(value or 0)
+    if value >= 86400:
+        return "%.1f d" % (value / 86400)
+    if value >= 3600:
+        return "%.1f h" % (value / 3600)
+    if value >= 60:
+        return "%.0f min" % (value / 60)
+    return "%.0f s" % value
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument("--json", action="store_true", help="machine-readable, for usage.json and health checks")
+    args = parser.parse_args()
+    result = read()
+    result["holds"] = read_holds()
+    if args.json:
+        print(json.dumps(result, ensure_ascii=False, indent=1))
+        return 0 if result["known"] else 1
+    if not result["known"]:
+        print("the router's cooldown list is unknown: %s" % result["why"])
+        return 1
+    print("router cooldowns (pid %s, ceiling %s, snapshot %.0f s old)"
+          % (result.get("pid"), seconds(result.get("ceiling")), time.time() - float(result.get("written") or 0)))
+    if result["why"]:
+        print("  " + result["why"])
+    if not result["deployments"]:
+        print("  none - every deployment the router knows is eligible")
+    for row in sorted(result["deployments"], key=lambda r: (r.get("model_name") or "", r["remaining"])):
+        asked = float(row.get("asked") or 0)
+        print("  %-22s %-34s %-22s back in %-8s%s  %s"
+              % ((row.get("model_name") or "?")[:22], (row.get("model") or "?")[:34],
+                 (row.get("api_host") or "?")[:22], seconds(row["remaining"]),
+                 ("  (provider asked %s, held %s)" % (seconds(asked), seconds(row.get("held"))))
+                 if row.get("clamped") else "", (row.get("reason") or "")[:70]))
+    for name, lane in sorted(result["lanes_out"].items()):
+        print("  lane %s: every deployment is cooled (%d of %d), back in %s"
+              % (name, lane["cooled"], lane["of"], seconds(lane["back_in"])))
+    holds = result["holds"]
+    if not holds["known"]:
+        print("  holds and spent providers: unknown - %s" % holds["why"])
+    for alias, rows in sorted(holds["aliases"].items()):
+        for row in rows:
+            if row["until"] > time.time():
+                print("  %-22s %-34s %s until %s (%s)" % (alias[:22], row["model"][:34], row["kind"],
+                      time.strftime("%m-%d %H:%M UTC", time.gmtime(row["until"])), row["why"][:60]))
+    for alias, chain in sorted(result["chains_out"].items()):
+        print("  CHAIN OUT %s: head and all %d links cooled or missing (cooled: %s), back in %s - a call on it "
+              "answers `No deployments available`" % (alias, chain["links"] - 1, ", ".join(chain["cooled"]),
+                                                      seconds(chain["back_in"])))
+    for event in result["clamped_recent"][-5:]:
+        print("  bounded at %s: %s (%s) - the provider asked %s, held %s"
+              % (time.strftime("%m-%d %H:%M", time.localtime(float(event.get("at") or 0))),
+                 event.get("model_name") or "?", event.get("model") or "?",
+                 seconds(event.get("asked")), seconds(event.get("held"))))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

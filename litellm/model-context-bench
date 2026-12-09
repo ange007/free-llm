@@ -1,0 +1,829 @@
+#!/usr/bin/env python3
+"""Measure models at the size we actually work at, because at 200 tokens every model looks fast.
+
+Tonight's evidence: GLM-5.2 through Mistral benched at 0.53 s per solved task on tiny prompts — the best number in the
+table — and then took 250 to 280 seconds per call at 60k input, because the provider answers 429 and LiteLLM retries
+until one gets through. Sixty-four rate-limit events for fourteen completed calls. A model chosen on small-prompt speed
+is chosen on a number that does not exist in production.
+
+So this sends a real payload: actual project files concatenated to the target size, with one question whose answer is
+checkable from the text (a line count). What gets recorded per route is what matters at size — did it answer, how long
+it took, and whether the answer was right. Three attempts, because one rate-limited call is noise and three in a row is
+a verdict.
+
+Results go to /etc/litellm/bench-big.json, keyed `provider|model` like the small bench, and `model-plan` prefers them
+when scoring speed.
+"""
+import argparse
+import datetime
+import glob
+import io
+import json
+import os
+import re
+import subprocess
+import statistics
+import sys
+import time
+import urllib.error
+import urllib.request
+
+# One identity for every outbound request in this process. `urllib` otherwise announces
+# `Python-urllib/3.x`, which a CDN in front of a provider's API answers with 403 - Cerebras did, with a key
+# that works. Installed as the default opener so helper functions get it too.
+def _install_user_agent():
+    opener = urllib.request.build_opener()
+    opener.addheaders = [("User-Agent", "free-llm/1.0 (+https://github.com/free-llm; model routing gateway)")]
+    urllib.request.install_opener(opener)
+
+
+_install_user_agent()
+
+# The tool-call fixture, the acceptance check and both transports live in one module, which `model-guard`
+# imports as well. Two tools published opposite verdicts about the same model on 2026-09-09 because each
+# carried its own copy of all three; one copy is the fix.
+LIB = os.environ.get("FREE_LLM_LIB") or "/usr/local/lib/free-llm"      # the helpers and the planner package: a test's or a trial's own copy
+sys.path.insert(0, LIB)
+for _base in (os.path.dirname(os.path.abspath(__file__)), "/etc/litellm"):   # the gateway's modules sit beside a checkout's tools, in /etc/litellm on a host
+    if os.path.isfile(os.path.join(_base, "provider_map.py")):
+        sys.path.insert(0, _base)
+        break
+import tool_probe                                                # noqa: E402
+import provider_map                                              # noqa: E402  (tool_probe has put it on sys.path)
+# The owner's rule, part 2: before this tool's own sweep - the nightly
+# `model-bench-refresh.service`, up to `--limit` routes - spends real requests, weigh the cost against
+# what is left of each route's provider allowance for the day. See `budget_gate.py`'s own docstring for
+# where the numbers come from and which way this fails when it cannot tell.
+import budget_gate                                               # noqa: E402
+import lane_policy                                               # noqa: E402  (the same directory)
+
+OUT = tool_probe.BENCH_STORE
+ENDPOINTS_FROM = "/usr/local/bin/model-probe"
+TARGET_CHARS = 120000            # ~30k tokens: the size we actually work at
+# `measure_tools()` always runs, in every mode: up to three unprompted tries plus one forced attempt, on
+# each of two paths (`tools_ok` through the gateway, `tools_ok_direct` straight at the provider) -
+# `tool_probe.verdict()`'s own `tries=3` default plus the one forced call it makes when all three agree.
+# Only the gateway path is counted as a "request" here: it is the only half LiteLLM's own SpendLogs (and
+# so `model-daily-cap`'s request count) can see; the direct half is billed in tokens only, via the
+# probe-spend ledger `direct_attempt()` now writes to.
+MEASURE_TOOLS_GATEWAY_REQUESTS = 4
+MEASURE_TOOLS_TOTAL_CALLS = 8
+# TOOL_ASK + SYSTEM_NUDGE is well under 150 tokens (`tool_probe.py`); rounded up rather than measured
+# exactly, because this number only has to be big enough that undercounting it can't matter.
+MEASURE_TOOLS_TOKENS_PER_CALL = 200
+
+
+def endpoints():
+    """Reuse the prober's table so a provider is configured in exactly one place.
+
+    Asked for, not parsed: the prober builds its table from the provider registry at runtime, and the regex
+    below can only see the entries typed into its source - which is why a provider that the registry knows
+    about answered `unknown service` here.
+    """
+    spec = {}
+    try:
+        printed = subprocess.check_output([sys.executable, ENDPOINTS_FROM, "--endpoints"],
+                                          stderr=subprocess.DEVNULL, timeout=60)
+        table = json.loads(printed.decode("utf-8"))
+        for name, pair in table.items():
+            if isinstance(pair, (list, tuple)) and len(pair) == 2:
+                spec[name] = (pair[0], pair[1])
+        if spec:
+            return spec
+    except Exception:                                             # noqa: BLE001 - fall back to the regex
+        spec = {}
+    body = io.open(ENDPOINTS_FROM, encoding="utf-8").read()
+    block = re.search(r"ENDPOINTS = \{(.*?)\n\}", body, re.DOTALL)
+    if not block:
+        return spec
+    for name, url, keyvar in re.findall(r'"([^"]+)":\s*\(\s*"([^"]+)",\s*"([^"]*)"', block.group(1)):
+        spec[name] = (url, keyvar)
+    return spec
+
+
+def key(name):
+    if not name:
+        return ""
+    if os.environ.get(name):
+        return os.environ[name]
+    try:
+        for line in io.open("/etc/litellm/.env", encoding="utf-8"):
+            if line.startswith(name + "="):
+                return line.split("=", 1)[1].strip()
+    except OSError:
+        pass
+    return ""
+
+
+def payload():
+    """~30k tokens of code-like text with counted separators, so the answer is checkable and the size is real."""
+    block = """<?php
+
+namespace App\\Http\\Controllers\\Api\\Panel;
+
+use App\\Http\\Controllers\\BaseController;
+use Foundation\\Http\\Requests\\ApiRequest;
+use Illuminate\\Http\\JsonResponse;
+
+class SampleController extends BaseController
+{
+    public function index(ApiRequest $request): JsonResponse
+    {
+        $data = $request->validate(['id' => 'required|integer']);
+        $items = Sample::where('owner_id', $data['id'])
+            ->with(['related:id,title,price'])
+            ->orderBy('created_at')
+            ->get(['id', 'identifier', 'title', 'price']);
+
+        return new SuccessJsonResponse(['items' => $items]);
+    }
+
+    public function store(ApiRequest $request): JsonResponse
+    {
+        // title/description are stored as {en, uk} json — resolve to the UI locale before sending
+        $payload = $request->validate(['title' => 'required|array', 'price' => 'required|numeric']);
+        $item = Sample::create($payload);
+
+        return new InsertJsonResponse($item->id);
+    }
+}
+"""
+    chunks, count = [], 0
+    while sum(len(c) for c in chunks) < TARGET_CHARS:
+        count += 1
+        chunks.append("\n\n===== file_%03d.php =====\n" % count)
+        chunks.append(block)
+    text = "".join(chunks)
+    # trim to size on a block boundary so the separator count stays honest
+    while len(text) > TARGET_CHARS and count > 1:
+        cut = text.rfind("\n\n===== file_")
+        text = text[:cut]
+        count -= 1
+    question = ("\n\nQuestion: how many times does the separator line starting with "
+                "\"===== file_\" appear in the text above? Answer with the number only, no words.")
+    return text + question, str(count)
+
+
+def ask(url, keyvar, model, prompt, timeout, provider=None):
+    # 24 tokens would be enough for "118", but models with mandatory reasoning spend the budget on it
+    # and the answer is cut off — then the bench measures the output ceiling, not attention to context.
+    # A spent band is not asked
+    skipped = tool_probe.spent_note(provider or provider_map.basket_of(url) or "", model)
+    if skipped:
+        return None, 0, skipped
+    body = {"model": model, "max_tokens": 400,
+            "messages": [{"role": "user", "content": prompt}]}
+    headers = {"Content-Type": "application/json", "User-Agent": "context-bench/1.0"}
+    headers.update(provider_map.serving_headers(url))      # what this endpoint requires: a direct call is refused without it
+    api_key = key(keyvar)
+    if keyvar:
+        if not api_key:
+            return None, 0, "no key %s" % keyvar
+        headers["Authorization"] = "Bearer " + api_key
+    request = urllib.request.Request(url, data=json.dumps(body).encode(), headers=headers)
+    start = time.time()
+    try:
+        with urllib.request.urlopen(request, timeout=timeout) as response:
+            data = json.load(response)
+        took = time.time() - start
+        # This call is direct to the provider - the same blind spot `tool_probe.record_probe_spend`
+        # closes for `direct_attempt`, at a far larger size (the ~30k-token payload, not a ~150-token
+        # fixture). Only exercised when `--tools-only` is not passed - the nightly timer never reaches
+        # this line - but a manual or ad-hoc run spends the same real quota and deserves the same ledger.
+        tool_probe.record_probe_spend(provider, (data.get("usage") or {}).get("total_tokens"))
+        text = (((data.get("choices") or [{}])[0].get("message") or {}).get("content") or "").strip()
+        return text, took, None
+    except urllib.error.HTTPError as e:
+        detail = ""
+        try:
+            detail = e.read().decode("utf-8", "replace")[:120]
+        except Exception:                                    # noqa: BLE001
+            detail = ""
+        return None, time.time() - start, "HTTP %s %s" % (e.code, " ".join(detail.split())[:80])
+    except Exception as e:                                   # noqa: BLE001 - a failure is the result
+        return None, time.time() - start, str(e)[:90]
+
+
+
+CONFIG = "/etc/litellm/config.yaml"
+TIER_NAMES = {"plan", "plan-paid", "code", "review", "reasoning", "fast", "bulk"}
+
+
+def routes_from_config():
+    """Every distinct provider:model the live tier chains point at — measured as production calls it."""
+    found = []
+    seen = set()
+    for name, params in tool_probe.deployment_params(CONFIG):
+        # Only what actually serves the tiers: each tier's primary and its fallbacks.
+        # 2026-09-13: every position in a recognised tier's own fallback chain is
+        # eligible now, not only fb1/fb2 - the cost is roughly +15 to +30 extra small requests/night in
+        # steady state (see the task file for the full table). Deliberately not widened to every
+        # deployment in config.yaml: that option costs ~4x for standalone/reserve lanes that never get
+        # promoted into a tier.
+        if re.sub(r"-fb[0-9]+$", "", name) not in TIER_NAMES:
+            continue
+        prefix, _, model = params["model"].partition("/")
+        if not model:
+            continue
+        # The bench store's name for the route's provider: the one whose endpoint the deployment's `api_base` is (`openai/` is a prefix twenty
+        # providers share - read by the prefix, a Hetzner deployment was measured and filed as `opencode-go`).
+        provider = provider_map.store_basket_of_params(params)
+        if not provider or provider_map.is_local(prefix):
+            continue
+        pair = "%s:%s" % (provider, model)
+        if pair not in seen:
+            seen.add(pair)
+            found.append(pair)
+    return found
+
+
+TRANSIENT = ("429", "rate limit", "quota", "resource exhausted", "timed out", "timeout",
+             "503", "502", "504", "temporarily", "too many requests", "connection",
+             "skipped:")                      # a spent allowance was not asked: nothing was disproved
+
+
+def transient(note):
+    """An error about availability, not about ability: such a run disproves nothing."""
+    text = str(note or "").lower()
+    return any(mark in text for mark in TRANSIENT)
+
+
+def note_served(previous, merged, fresh):
+    """Put the "the provider does not serve this route" finding of a run into `merged`, or take the old one off it: a run that found it
+    says so with the date and one more consecutive finding (`tool_probe.served_fields`, which the back-off counts), and a run that obtained
+    a tool-call verdict on either path says the route is served after all. A run that could do neither leaves what is there."""
+    gone = fresh.get("not_served_note")
+    if gone:
+        merged.update(tool_probe.served_fields(previous, gone, fresh.get("tools_when") or fresh.get("when")))
+    elif fresh.get("tools_ok") is not None or fresh.get("tools_ok_direct") is not None:
+        for field in tool_probe.SERVED_FIELDS:
+            merged.pop(field, None)
+    return merged
+
+
+def merge_record(previous, fresh):
+    """Keep the knowledge already gained when a new run could not get any.
+
+    The store used to treat the latest run as the truth. For an unstable platform it is the opposite: one timeout
+    erased a measured 2.6 s and a correct call, and the model dropped out of every tier until the next good run.
+    """
+    if not previous:
+        return note_served({}, dict(fresh), fresh)
+    merged = dict(previous)
+    note_served(previous, merged, fresh)
+    merged["last_checked"] = fresh.get("when")
+    answered = bool(fresh.get("big_ok"))
+    # A run that made no attempt at all (`--tools-only`, tries=0) is not a verdict about size: its zeros used
+    # to overwrite a measured 1/1 and the latency, and the model looked unchecked. Zero attempts is not a failure.
+    tried_size = bool(fresh.get("big_tries"))
+    if tried_size and (answered or not transient(fresh.get("big_error"))):
+        for field in ("big_ok", "big_tries", "big_correct", "big_latency", "big_worst",
+                      "big_error", "chars", "when"):
+            if field in fresh:
+                merged[field] = fresh[field]
+    elif tried_size:
+        merged["last_error"] = fresh.get("big_error")
+    # A tool-call verdict is written only when attempts actually happened, and each path is merged on its
+    # own: the gateway can answer while the provider's endpoint is rate-limited, and either silence has to
+    # leave what the other path knows alone.
+    #
+    # `None` never overwrites a verdict now. It used to, for any non-transient note, and that is how a
+    # measured `true` could be replaced by a 400 about our own request - or, after this change, by
+    # `unrouted`, which says nothing at all about the model.
+    verdict, note = fresh.get("tools_ok"), fresh.get("tools_note")
+    if verdict is None:
+        merged["tools_last_error"] = note
+    else:
+        merged["tools_path"] = fresh.get("tools_path")
+        for field in ("tools_fixture", "tools_when", "tools_served", "tools_floor"):
+            if fresh.get(field) is not None:
+                merged[field] = fresh[field]
+        for field in ("tools_ok", "tools_note", "tools_rate", "tools_forced"):
+            if field in fresh:
+                merged[field] = fresh[field]
+        if verdict is False and transient(note):
+            # "0/3, and the forced attempt died with a 429" is not a verdict on the model, it is a spent quota.
+            merged["tools_ok"] = previous.get("tools_ok")
+            merged["tools_rate"] = previous.get("tools_rate")
+            merged["tools_path"] = previous.get("tools_path")
+            merged["tools_note"] = "%s (the previous verdict was kept: the attempts hit a limit)" % note
+    straight, straight_note = fresh.get("tools_ok_direct"), fresh.get("tools_direct_note")
+    if straight is None:
+        merged["tools_direct_last_error"] = straight_note
+    else:
+        merged["tools_direct_path"] = fresh.get("tools_direct_path")
+        merged["tools_direct_fixture"] = fresh.get("tools_fixture")
+        merged["tools_direct_when"] = fresh.get("tools_when")
+        for field in ("tools_ok_direct", "tools_direct_note", "tools_direct_rate"):
+            if field in fresh:
+                merged[field] = fresh[field]
+        if straight is False and transient(straight_note):
+            merged["tools_ok_direct"] = previous.get("tools_ok_direct")
+            merged["tools_direct_rate"] = previous.get("tools_direct_rate")
+            merged["tools_direct_note"] = ("%s (the previous verdict was kept: the attempts hit a limit)"
+                                           % straight_note)
+    return merged
+
+def same_deployment(answered, litellm_model, model):
+    """Is the model that answered (`x-litellm-model-name`) the deployment we meant to measure?
+
+    Equality of the litellm model strings, not a substring: `opencode-go|glm-5.3` was filed as a pass on
+    2026-09-20 from an answer by `nvidia_nim/z-ai/glm-5.3-flash`, because "glm-5.3" is inside that name.
+    `:free` and a local runtime's chat vs generate prefix are the two spellings LiteLLM itself varies.
+    """
+    def norm(text):
+        text = provider_map.without_free_tag(str(text or "").strip().lower())
+        return provider_map.written_route(text)
+    got = norm(answered)
+    if "/" not in got:
+        # A bare name (the body's `model`, when the header was missing) can only be compared by its tail.
+        return got == norm(litellm_model).split("/")[-1] or got == norm(model).split("/")[-1]
+    return got == norm(litellm_model)
+
+
+def priced_refusal(provider, model):
+    """A sentence when `provider:model` is a priced model of an account whose paid switch is off, else ''. The last guard: a sweep names its
+    routes from the catalogue, a person from memory, and a direct call here spends the owner's own money. Fails open: no policy or no
+    catalogue gives no verdict (the planner's rule is `lane_policy.priced_blocked`)."""
+    try:
+        import yaml
+        pol = lane_policy.normalise(yaml.safe_load(io.open(tool_probe.gateway_store.POLICY, encoding="utf-8")) or {})
+        basket = provider_map.basket_of(provider) or provider
+        models = (tool_probe.gateway_store.read_json("model-catalog", {}) or {}).get("models") or {}
+        rows = [r for name, items in models.items() if provider_map.same_account(name, basket) for r in items if r.get("id") == model]
+        row = rows[0] if rows else {"id": model, "free": True if provider_map.free_route_of(basket, model) else None}
+        if lane_policy.priced_blocked(pol, basket, row):
+            return "a priced model of %s, whose paid switch is off" % basket
+    except Exception:                                          # noqa: BLE001 - no verdict, no refusal
+        pass
+    return ""
+
+
+def measure_tools(provider, model, url, keyvar, timeout):
+    """Both verdicts about one route, and the path each of them came from.
+
+    `tools_ok` is the gateway: the deployment address a room's request travels, `strip_thinking.py`, and
+    the deployment's own `litellm_params`. `tools_ok_direct` is the provider's endpoint with nothing in
+    between. Both are kept because the difference between them is what the gateway is worth - and if it
+    ever turns negative, that is the thing worth knowing.
+
+    A model that is in no deployment has no gateway address: the proxy answers
+    `400 /chat/completions: Invalid model name passed in model=nvidia_nim/nvidia/nemotron-3-super-120b-a12b`
+    for a string it does not route. That fact is recorded. The direct call is not filed in its place.
+    """
+    deployment = tool_probe.deployment_for(provider, model)
+    litellm_model, is_deployment = (deployment["model"], True) if deployment else tool_probe.litellm_model_for(provider, model)
+    if is_deployment:
+        # The deployment is its string AND its endpoint: the group addressed is one of THIS provider's, not of another that lists the same string.
+        address, path, floor_from_hook = tool_probe.proxy_address(litellm_model, api_base=deployment["api_base"])
+    elif litellm_model:
+        address, path, floor_from_hook = None, "unrouted: %s is in no deployment" % litellm_model, False
+    else:
+        address, path, floor_from_hook = None, "unrouted: no gateway address for %s" % provider, False
+
+    served = []
+    if address is None:
+        ok, note = None, path
+    else:
+        def through_the_gateway(forced):
+            verdict, why, who = tool_probe.proxy_attempt(address, model_label=model, forced=forced,
+                                                         timeout=timeout, no_fallbacks=True)
+            if who:
+                served.append(who)
+            return verdict, why
+        ok, note = tool_probe.verdict(through_the_gateway)
+        # Whoever answered owns the verdict. The router can serve a request from a sibling of the
+        # group named - an alias rewrite before routing, or a fallback after a 429 once the request
+        # is already in flight - and a verdict filed under the name we asked for would then describe
+        # a different model. Voided rather than attributed: `None` means "could not ask about this
+        # one", which `merge_record` files as `tools_last_error` without disturbing what is known.
+        answered = served[-1] if served else ""
+        if ok is not None and answered and not same_deployment(answered, litellm_model, model):
+            ok, note = None, "not measured: %s answered instead of %s" % (answered[:60], model[:60])
+            path = "%s -> served by %s" % (path, answered[:40])
+
+    direct_ok, direct_note = tool_probe.verdict(
+        lambda forced: tool_probe.direct_attempt(url, keyvar, model, forced=forced, timeout=timeout,
+                                                 provider=provider))
+
+    found = {
+        "tools_ok": ok,
+        "tools_note": note or None,
+        "tools_rate": tool_probe.rate_from(note),
+        "tools_forced": bool(note and "tool_choice=required" in str(note)) or None,
+        "tools_path": path,
+        "tools_served": (served[-1] if served else None),
+        "tools_floor": (("hook" if floor_from_hook else "probe") if address else None),
+        "tools_ok_direct": direct_ok,
+        "tools_direct_note": direct_note or None,
+        "tools_direct_rate": tool_probe.rate_from(direct_note),
+        "tools_direct_path": "direct:%s" % provider,
+        "tools_fixture": tool_probe.fixture_id(),
+        "tools_when": tool_probe.stamp(),
+    }
+    # Neither path could ask and a note says the provider does not serve the route: that is dated (`merge_record` files it), so the route
+    # is asked again after a back-off and not every night. A verdict on either path outranks it.
+    if ok is None and direct_ok is None:
+        gone = next((n for n in (direct_note, note) if tool_probe.not_served(n)), None)
+        if gone:
+            found["not_served_note"] = str(gone)
+    return found
+
+
+SIZED_FIELDS = ("tools_sized_ok", "tools_sized_rate", "tools_sized_note", "tools_sized_tokens",
+                "tools_sized_slowest", "tools_sized_when")
+
+
+def measure_tools_at_size(provider, model, url, keyvar, timeout, tokens):
+    """The tool-call verdict at a given request size, asked of the provider's own endpoint, with the slowest
+    answer's time. Written under its own `tools_sized_*` fields and never over `tools_ok*`: the planner reads
+    those as the small-fixture verdict, and a verdict about one size is not a verdict about another.
+
+    Direct and not through the gateway on purpose. The routes this exists for are denied, a denied model is
+    pruned out of the config and so has no deployment to ask through, and the question a `capability` ban
+    puts ("does it call a tool in a request as big as the work") is about the model, not about the proxy.
+    Measured 2026-10-19: at 200 tokens most of the 15 capability denies call a tool without trouble, which is
+    exactly why the small bench cannot re-decide them.
+    """
+    filler = tool_probe.sized_filler(tokens)
+    slowest = [0.0]
+
+    def attempt(forced):
+        start = time.time()
+        try:
+            return tool_probe.direct_attempt(url, keyvar, model, forced=forced, filler=filler,
+                                             timeout=timeout, provider=provider)
+        finally:
+            slowest[0] = max(slowest[0], time.time() - start)
+
+    ok, note = tool_probe.verdict(attempt)
+    if ok is False and transient(note):
+        ok = None                       # a spent allowance or a timeout is not an answer about the model
+    return {
+        "tools_sized_ok": ok,
+        "tools_sized_rate": tool_probe.rate_from(note) if ok is not None else None,
+        "tools_sized_note": note or None,
+        "tools_sized_tokens": int(tokens),
+        "tools_sized_slowest": round(slowest[0], 1),
+        "tools_sized_when": tool_probe.stamp(),
+    }
+
+
+def run_sized(routes, spec, tokens, timeout):
+    """`--tools-at`: one sized tool-call verdict per route, gated on the provider's allowance like every
+    other run here, filed under `tools_sized_*` only."""
+    # Three attempts and a forced fourth, each carrying the whole prompt: the cost is the size.
+    intended = [(route, route.partition(":")[0], 4, 4 * (int(tokens) + MEASURE_TOOLS_TOKENS_PER_CALL))
+                for route in routes]
+    decisions = budget_gate.gate(intended, say=print) if intended else {}
+    measured = {}
+    for route in routes:
+        allowed, why = decisions.get(route, (True, ""))
+        provider, _, model = route.partition(":")
+        if not allowed:
+            print("%-34s skipped - %s" % (route[:34], why))
+            continue
+        if provider not in spec:
+            print("%-34s unknown service" % route[:34])
+            continue
+        refusal = priced_refusal(provider, model)
+        if refusal:
+            print("%-34s skipped - %s" % (route[:34], refusal))
+            continue
+        url, keyvar = spec[provider]
+        found = measure_tools_at_size(provider, model, url, keyvar, timeout, tokens)
+        measured["%s|%s" % (provider, model)] = found
+        print("%-34s tool call at %d tokens: %-5s %-46s slowest %.1fs"
+              % (route[:34], tokens, found["tools_sized_ok"], (found["tools_sized_note"] or "")[:46],
+                 found["tools_sized_slowest"]))
+
+    def install(store):
+        for store_key, found in measured.items():
+            row = store.setdefault(store_key, {})
+            row.update({field: found[field] for field in SIZED_FIELDS})
+        return len(store)
+
+    if measured:
+        tool_probe.update_store(install, path=OUT)
+    return 0
+
+
+MAX_GATED_LINES = 25             # gated candidates named when the pass is announced (the summary at the end of a run names them all)
+CANDIDATE_STALE_DAYS = 14       # `--candidates` without `--stale`: a tool-call measurement older than this is renewed like a missing one
+
+
+def planner_candidates(stale_days):
+    """The planner's own list of routes a lane would take if a tool call were shown for them and none is current (`modelplan.candidates`), best
+    rated first; `[]`, said, when the planner package is not importable here (the pass is then simply not made)."""
+    try:
+        from modelplan import _entry                                  # noqa: F401  (puts the planner's siblings on the path, as model-widen does)
+        from modelplan import candidates
+    except ImportError as error:
+        print("candidates: the planner package is not importable here (%s) - no candidate pass" % error)
+        return []
+    return candidates.collect_tool_candidates(stale_days)
+
+
+def pick_candidates(found, limit, today, known, probes, taken=(), services=None, spent=None, refused=None):
+    """`(routes to measure, report, waiting)` from the planner's `found` (best rated first): at most `limit` routes, each past every gate that
+    the config pass puts before a request, so a gated route never takes a slot from one that can be asked.
+
+    In the order a route meets them: already in this run (the config pass takes it); a provider with no known endpoint; found not served and
+    still inside its back-off (`tool_probe.not_served_until`, from the bench record and `probe.json`); the provider's allowance spent or paced
+    out today (`spent(provider, model)`: `tool_probe.spent_note`, the note a direct call would be refused with); a priced model of a provider
+    whose paid switch is off (`refused(provider, model)`: `priced_refusal`). A report row is `{route, rating, lanes, reason, status, detail}`,
+    `status` one of `measure`, `skipped`, `not served`; `waiting` counts the routes left unexamined once the limit was met."""
+    picked, report = [], []
+    for cand in found:
+        route = cand["route"]
+        if route in taken:
+            continue
+        if len(picked) >= limit:
+            break
+        row = dict(route=route, rating=cand.get("rating"), lanes=list(cand.get("lanes") or ()), reason=cand.get("reason") or "",
+                   status="measure", detail="")
+        provider, model = cand["provider"], cand["id"]
+        key = "%s|%s" % (provider, model)
+        until = tool_probe.not_served_until(known.get(key), probes.get(key))
+        paced = spent(provider, model) if spent else ""
+        if services is not None and provider not in services:
+            row.update(status="skipped", detail="no endpoint is known for the provider")
+        elif until is not None and today < until:
+            mark = tool_probe.not_served_mark(known.get(key), probes.get(key))
+            row.update(status="not served", detail="found not served on %s; asked again from %s" % (mark[0].isoformat(), until.isoformat()))
+        elif paced:
+            row.update(status="skipped", detail=paced)
+        else:
+            priced = refused(provider, model) if refused else ""
+            if priced:
+                row.update(status="skipped", detail=priced)
+            else:
+                picked.append(route)
+        report.append(row)
+    examined = {entry["route"] for entry in report}
+    waiting = len([c for c in found if c["route"] not in examined and c["route"] not in taken])
+    return picked, report, waiting
+
+
+def print_candidates(report, total, limit, waiting):
+    """What the candidate pass chose and left, one line per route the pass looked at."""
+    chosen = [r for r in report if r["status"] == "measure"]
+    print("%d route(s) a lane would take if their tool calls were measured and none is current; %d picked (at most %d)"
+          % (total, len(chosen), limit))
+    shown_gated = 0
+    for entry in report:
+        if entry["status"] != "measure":
+            shown_gated += 1
+            if shown_gated > MAX_GATED_LINES:
+                continue
+        rating = "%.1f" % entry["rating"] if entry.get("rating") is not None else "unrated"
+        print("   %-40s %7s  %-30s %s%s" % (entry["route"][:40], rating, ",".join(entry["lanes"])[:30], entry["reason"],
+                                           "" if entry["status"] == "measure" else "  -> %s: %s" % (entry["status"], entry["detail"])))
+    if shown_gated > MAX_GATED_LINES:
+        print("   ... and %d more gated routes (the summary at the end of the run names each)" % (shown_gated - MAX_GATED_LINES))
+    if waiting:
+        print("   ... and %d more for another night (the limit is %d)" % (waiting, limit))
+
+
+def outcome_of(tools):
+    """`(outcome, detail)` of one measured route: `measured` when either path obtained a tool-call verdict, `not served` when neither could and
+    a note says the provider does not serve the route (dated, and asked again after a back-off), else `no verdict`."""
+    if tools.get("tools_ok") is not None:
+        return "measured", "tool call %s via the gateway %s" % (tools["tools_ok"], tools.get("tools_note") or "")
+    if tools.get("tools_ok_direct") is not None:
+        return "measured", "tool call %s at the provider %s" % (tools["tools_ok_direct"], tools.get("tools_direct_note") or "")
+    if tools.get("not_served_note"):
+        return "not served", tools["not_served_note"]
+    return "no verdict", tools.get("tools_direct_note") or tools.get("tools_note") or "no answer"
+
+
+def print_candidate_outcomes(report, status):
+    """The end of a candidate pass, per route: measured, skipped with the reason, or not served."""
+    print()
+    print("candidates:")
+    for entry in report:
+        outcome, detail = (entry["status"], entry["detail"]) if entry["status"] != "measure" else status.get(entry["route"], ("skipped", "not reached"))
+        print("   %-12s %-40s %s" % (outcome, entry["route"][:40], detail[:110]))
+
+
+def batch_cost(routes, tries):
+    """`budget_gate.gate`'s input for a batch: `(route, provider, requests, tokens)` per route, the same cost the loop in `main` is gated on."""
+    big_tokens = (len(payload()[0]) // 4) if tries else 0
+    return [(route, route.partition(":")[0],
+             MEASURE_TOOLS_GATEWAY_REQUESTS + (max(1, tries) if tries else 0),
+             MEASURE_TOOLS_TOTAL_CALLS * MEASURE_TOOLS_TOKENS_PER_CALL + tries * big_tokens)
+            for route in routes]
+
+
+def dry_run(routes, args, candidate_report):
+    """`--dry-run`: what this run would do with each route, from the gates alone. `budget_gate.gate` reads local state (`model-daily-cap
+    --remaining-json`), the candidate pass read the quota state; no model is called and nothing is written."""
+    decisions = budget_gate.gate(batch_cost(routes, args.tries), say=print) if routes else {}
+    chosen = {entry["route"] for entry in candidate_report if entry["status"] == "measure"}
+    print()
+    print("dry run, %d route(s):" % len(routes))
+    for route in routes:
+        allowed, why = decisions.get(route, (True, ""))
+        print("   %-12s %-40s %s" % ("would ask" if allowed else "gated", route[:40],
+                                     ("candidate" if route in chosen else "config pass") if allowed else why[:100]))
+    print("no model was called and nothing was written")
+    return 0
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("routes", nargs="*", help="service:model; by default the tiers' current primaries")
+    parser.add_argument("--tries", type=int, default=3)
+    parser.add_argument("--timeout", type=int, default=90)
+    parser.add_argument("--tools-only", action="store_true",
+                        help="the tool-call check only: three small requests, no 30k")
+    parser.add_argument("--tools-at", type=int, default=0, metavar="TOKENS",
+                        help="only the tool-call check, asked of the provider's own endpoint at this request "
+                             "size, recorded under tools_sized_* (what model-daily-cap's capability re-check "
+                             "reads); the small-fixture verdict is left alone")
+    parser.add_argument("--from-config", action="store_true",
+                        help="take the routes from the live config.yaml")
+    parser.add_argument("--stale", type=int, default=0, metavar="DAYS",
+                        help="only routes whose record is undated or older than DAYS, oldest first")
+    parser.add_argument("--limit", type=int, default=0, metavar="N",
+                        help="measure at most N routes (with --stale, the N oldest)")
+    parser.add_argument("--candidates", type=int, default=0, metavar="N",
+                        help="also measure the N best-rated routes that no measurement has been made for (or an old one, --stale days, "
+                             "default %d) and that a room lane would take if their tool calls were measured: the planner's own "
+                             "hard checks, rating floor and context decide, the provider's pace, allowance and paid switch gate each" % CANDIDATE_STALE_DAYS)
+    parser.add_argument("--dry-run", action="store_true",
+                        help="choose the routes and say what each would do (the allowance gate is consulted, it reads local state); "
+                             "no model is called and nothing is written")
+    args = parser.parse_args()
+
+    if args.tools_at:
+        args.tools_only = True
+    if args.tools_only:
+        # A 30k measurement spends the very quota we are measuring: at Gemini there are twenty a day.
+        # For the call check three small requests are enough.
+        args.tries = 0
+    spec = endpoints()
+    if args.from_config:
+        routes = routes_from_config()
+    else:
+        routes = args.routes or [
+            "mistral:glm-5-2", "nim:nvidia/nemotron-3-nano-30b-a3b", "nim:minimaxai/minimax-m3",
+            "groq:openai/gpt-oss-120b", "google:gemini-3.5-flash", "mistral:codestral-2508",
+    ]
+    if args.stale or args.limit:
+        # Oldest first, and "never measured" is older than any date. The store is read here as well as
+        # below, which is cheap and keeps the selection honest about what is already known.
+        known = tool_probe.load_store(OUT)
+
+        def age_of(route):
+            provider, _, model = route.partition(":")
+            record = known.get("%s|%s" % (provider, model)) or {}
+            # 2026-09-13: a --tools-only run (this timer's only mode) must not be judged
+            # fresh by `last_checked`, which every run touches whether or not it obtained a gateway
+            # verdict - `mistral:codestral-2508` was "7 days fresh" by that clock while its tools_path was
+            # still a legacy direct one with no tools_when ever set. In tools-only mode the clock is
+            # tools_when instead (missing = never measured = the oldest thing there is); a full run that
+            # also runs the size benchmark is unchanged.
+            if args.tools_only:
+                when = str(record.get("tools_when") or "")[:10]
+            else:
+                when = str(record.get("last_checked") or record.get("when") or "")[:10]
+            if not when:
+                return 10 ** 6                                    # never measured: the oldest thing there is
+            try:
+                seen = datetime.date.fromisoformat(when)
+            except ValueError:
+                return 10 ** 6
+            return (datetime.date.today() - seen).days
+
+        picked = sorted(((age_of(route), route) for route in routes), key=lambda row: -row[0])
+        if args.stale:
+            picked = [row for row in picked if row[0] >= args.stale]
+        if args.limit:
+            picked = picked[:args.limit]
+        routes = [route for _age, route in picked]
+        print("%d route(s) whose measurement is %s%s"
+              % (len(routes), ("%d days old or more" % args.stale) if args.stale else "the oldest",
+                 (", at most %d this run" % args.limit) if args.limit else ""))
+        for age, route in picked:
+            print("   %-40s %s" % (route[:40], "never measured" if age >= 10 ** 6 else "%d days" % age))
+        if not routes and not args.candidates:
+            print("nothing is that stale - the measurements are current")
+            return 0
+
+    # The routes no lane can take yet for want of a tool-call measurement: the config pass above only ever reaches a route that is
+    # already in a lane's chain, so a good model outside every lane was never measured and never admitted.
+    candidate_report = []
+    if args.candidates:
+        found = planner_candidates(args.stale or CANDIDATE_STALE_DAYS)
+        picked, candidate_report, waiting = pick_candidates(
+            found, args.candidates, datetime.date.today(), tool_probe.load_store(OUT), tool_probe.load_probes(),
+            taken=set(routes), services=spec, spent=tool_probe.spent_note, refused=priced_refusal)
+        routes = list(routes) + picked
+        print_candidates(candidate_report, len(found), args.candidates, waiting)
+        if not routes:
+            print("nothing to measure")
+            return 0
+
+    if args.dry_run:
+        return dry_run(routes, args, candidate_report)
+
+    if args.tools_at:
+        return run_sized(routes, spec, args.tools_at, args.timeout)
+
+    prompt, expected = payload()
+    print("payload: %d characters (~%d tokens), the correct answer: %s"
+          % (len(prompt), len(prompt) // 4, expected))
+    print()
+    print("%-34s %6s %8s %8s %6s %s" % ("route", "passed", "median", "max", "exact", "failures"))
+
+    # Part 2 of the owner's rule: weigh this run's own cost against each route's provider allowance before
+    # spending it - once for the whole batch, not once the loop is already spending. Per route, not
+    # all-or-nothing like `model-guard`'s four lanes: these routes are independent measurements of
+    # unrelated models, often on different providers, and one provider being tight is not a reason to skip
+    # a route on another that has room.
+    big_tokens = (len(prompt) // 4) if args.tries else 0
+    intended = [
+        (route, route.partition(":")[0],
+         MEASURE_TOOLS_GATEWAY_REQUESTS + (max(1, args.tries) if args.tries else 0),
+         MEASURE_TOOLS_TOTAL_CALLS * MEASURE_TOOLS_TOKENS_PER_CALL + args.tries * big_tokens)
+        for route in routes
+    ]
+    decisions = budget_gate.gate(intended, say=print) if intended else {}
+
+    # This run's measurements, merged into the store at the end under `tool_probe`'s store lock. The file
+    # is deliberately not read here any more: the loop below takes minutes, and a snapshot taken before it
+    # and written back after it drops whatever another writer put in the file meanwhile - `model-guard`'s
+    # `tools_ok_guard`, since 2026-09-10.
+    measured = {}
+    status = {}                       # route -> (outcome, detail), for the candidates' summary below
+
+    for route in routes:
+        allowed, why = decisions.get(route, (True, ""))
+        if not allowed:
+            print("%-34s skipped - %s" % (route[:34], why))
+            status[route] = ("skipped", why)
+            continue
+        provider, _, model = route.partition(":")
+        if provider not in spec:
+            print("%-34s unknown service" % route[:34])
+            status[route] = ("skipped", "no endpoint is known for the provider")
+            continue
+        refusal = priced_refusal(provider, model)
+        if refusal:
+            print("%-34s skipped - %s" % (route[:34], refusal))
+            status[route] = ("skipped", refusal)
+            continue
+        url, keyvar = spec[provider]
+        times, wrong, errors = [], 0, []
+        for _ in range(args.tries):
+            text, took, err = ask(url, keyvar, model, prompt, args.timeout, provider=provider)
+            if err:
+                errors.append(err)
+                continue
+            times.append(took)
+            if expected not in (text or ""):
+                wrong += 1
+        ok = len(times)
+        median = statistics.median(times) if times else 0
+        worst = max(times) if times else 0
+        correct = ok - wrong
+        print("%-34s %d/%-4d %7.1fs %7.1fs %5s %s"
+              % (route[:34], ok, args.tries, median, worst,
+                 "%d/%d" % (correct, ok) if ok else "—",
+                 (errors[0][:34] if errors else "")))
+        tools = measure_tools(provider, model, url, keyvar, args.timeout)
+        print("%-34s tool call: %-5s %-46s via %s"
+              % ("", tools["tools_ok"], (tools["tools_note"] or "")[:46], tools["tools_path"][:44]))
+        print("%-34s     direct: %-5s %-46s via %s"
+              % ("", tools["tools_ok_direct"], (tools["tools_direct_note"] or "")[:46],
+                 tools["tools_direct_path"]))
+        key = "%s|%s" % (provider, model)
+        fresh = {
+            **tools,
+            "big_latency": int(median * 1000) if times else None,
+            "big_worst": int(worst * 1000) if times else None,
+            "big_ok": ok, "big_tries": args.tries, "big_correct": correct,
+            "big_error": errors[0][:120] if errors else None,
+            "chars": len(prompt),
+            "when": time.strftime("%Y-%m-%d %H:%M"),
+        }
+        measured[key] = fresh
+        status[route] = outcome_of(tools)
+
+    def install(store):
+        """Merge this run's verdicts into the store as it is *now*, not as it was when the run began."""
+        for store_key, fresh_record in measured.items():
+            store[store_key] = merge_record(store.get(store_key) or {}, fresh_record)
+        return len(store)
+
+    total = tool_probe.update_store(install, path=OUT)
+    print()
+    print("wrote: %s (%d records, %d measured this run)" % (OUT, total, len(measured)))
+    if candidate_report:
+        print_candidate_outcomes(candidate_report, status)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

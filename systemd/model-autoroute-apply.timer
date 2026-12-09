@@ -1,0 +1,10 @@
+[Unit]
+Description=Weekly routing update with benchmark and rollback (not enabled by install: the planner writes the routing, model-autoroute-refresh.timer is the weekly job)
+
+[Timer]
+OnCalendar=Sun *-*-* 05:10:00
+Persistent=true
+RandomizedDelaySec=900
+
+[Install]
+WantedBy=timers.target

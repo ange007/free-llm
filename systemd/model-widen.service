@@ -1,0 +1,7 @@
+[Unit]
+Description=Nightly measurement of unmeasured models (tool calls first, then request size)
+[Service]
+Type=oneshot
+EnvironmentFile=/etc/litellm/.env
+ExecStart=/usr/local/bin/model-widen --count 8
+TimeoutStartSec=5400

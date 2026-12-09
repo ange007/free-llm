@@ -1,0 +1,30 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""task-assessment-http: run the standalone Task Assessment door (`POST /v1/task-assessment`).
+
+A minimal supported process over the Task Analysis Engine - stdlib only, no FastAPI, no
+proxy router patch. It answers one path on one host:port, checks the bearer token, the
+byte bound and the transport, then runs the engine on a worker under its own deadline
+(shorter than the client's). `heuristic` never calls a model.
+
+    task-assessment-http --host 127.0.0.1 --port 4100 --token <assessment token>
+    task-assessment-http --check --port 0   # print the resolved configuration and exit
+    task-assessment-http --provision-token  # create the default token once
+    task-assessment-http --export-token     # write the configured secret for an authorized caller
+
+The token is the bearer that carries `assessment:invoke`. Without one the door fails closed
+(503), it does not open. The token comes from `--token`, the `FREE_LLM_ASSESSMENT_TOKEN`
+environment, or the file `FREE_LLM_ASSESSMENT_TOKEN_FILE` (default /etc/litellm/assessment-token).
+"""
+import os
+import sys
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+for _base in (HERE, "/usr/local/lib/free-llm", "/etc/litellm"):
+    if os.path.isdir(_base) and _base not in sys.path:
+        sys.path.append(_base)
+
+from task_assessment_http import main                                    # noqa: E402
+
+if __name__ == "__main__":
+    sys.exit(main())

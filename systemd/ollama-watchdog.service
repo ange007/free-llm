@@ -1,0 +1,7 @@
+[Unit]
+Description=Restart Ollama if it stops answering
+After=ollama.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/ollama-watchdog
