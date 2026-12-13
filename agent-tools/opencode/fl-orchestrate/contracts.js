@@ -1085,6 +1085,13 @@ export function environmentIssueWarnings(value) {
   return warnings;
 }
 
+const LIST_TEXT_KEYS = ["text", "step", "description", "title", "action", "summary", "what", "name"];
+function listEntryText(entry) {
+  if (!entry || typeof entry !== "object" || Array.isArray(entry)) return entry;
+  const key = LIST_TEXT_KEYS.find((k) => typeof entry[k] === "string" && entry[k].trim());
+  return key === undefined ? entry : entry[key].trim();
+}
+
 export function validateStageResult(result, stageId, role) {
   const errors = [];
   if (!result || typeof result !== "object" || Array.isArray(result)) {
@@ -1146,6 +1153,9 @@ export function validateStageResult(result, stageId, role) {
   const isPlanning =["planner", "architect", "researcher", "analyst", "reporter", "scout", "explorer"].includes(role);
   if (isPlanning) {
     for (const field of ["scope", "steps", "acceptance"]) {
+      // Measured 2026-12-12: a model wrote `steps` as objects ({"step": "...", "file": "..."}) and the run was cancelled on
+      // a list that said the right thing. An object that carries its text under one obvious key is read as that text.
+      if (Array.isArray(result[field])) result[field] = result[field].map(listEntryText);
       if (!Array.isArray(result[field]) || result[field].length === 0)
         errors.push(`planning field "${field}": non-empty array required`);
       else if (!result[field].every((x) => typeof x === "string")) errors.push(`planning field "${field}": strings`);

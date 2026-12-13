@@ -264,6 +264,13 @@ function eq(a, b, name) {
   const plan = { stageId: "s1", status: "pass", summary: "planned", scope: ["src/"], steps: ["a"], acceptance: ["tests pass"] };
   ok(validateStageResult(plan, "s1", "planner").ok, "stage result: planning fields accepted");
   ok(!validateStageResult({ ...plan, scope: [] }, "s1", "planner").ok, "stage result: empty scope rejected");
+  // measured 2026-12-12: run fl-43025bf3 was cancelled on `steps` written as objects
+  const objectSteps = { ...plan, steps: [{ step: "read the config", file: "a.js" }, { description: "write the test" }, "plain"] };
+  const objectResult = validateStageResult(objectSteps, "s1", "planner");
+  ok(objectResult.ok && JSON.stringify(objectSteps.steps) === JSON.stringify(["read the config", "write the test", "plain"]),
+    `stage result: steps given as objects with a text key are read as that text (${objectResult.errors.join("; ")}; ${JSON.stringify(objectSteps.steps)})`);
+  ok(!validateStageResult({ ...plan, steps: [{ file: "a.js" }] }, "s1", "planner").ok && !validateStageResult({ ...plan, steps: [1, 2] }, "s1", "planner").ok,
+    "stage result: an object with no text and bare numbers are still rejected");
 
   const tester = { stageId: "s3", status: "pass", summary: "tested", tests: [{ command: "npm test", exitCode: 0, status: "passed" }] };
   ok(validateStageResult(tester, "s3", "tester").ok, "stage result: tester evidence accepted");

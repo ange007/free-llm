@@ -9,6 +9,7 @@ import { ERR, validateStageResult, extractFinalJson, isTestCommand, laneBand, ef
 import { EXEC_ROLES, FINDING_ROLES, PERMISSION_ALIASES, REVIEWER_ROLES, TEST_PATH_PATTERNS, TEST_WRITE_ROLES, WRITE_ROLES } from "./roles.js";
 import { HANDOFF_MAX_CHARS, stageContractRule, stageRules, taskBriefLine } from "./handoffs.js";
 import { sleep } from "./runner.js";
+import { prompt as promptText, fill as fillPrompt } from "./prompts.generated.js";
 
 const CARRY_PATCH_MAX = 6000;
 const CARRY_FILES_MAX = 50;
@@ -777,6 +778,7 @@ export const childRunMethods = {
       childID = created?.data?.id ?? created?.id;
       stage.childID = childID;
       stage.messagesSeen = 0;
+      stage._reasked = false;                       // one re-ask per child session, never per stage
       stage.routeFamilies = this._routeFamilies(laneChoice.lane);
       stage.routeDirect = Object.hasOwn(this.directCapabilities, laneChoice.lane);
       const paidSession = isPaidBand(bandOf(stage));
@@ -798,11 +800,62 @@ export const childRunMethods = {
         variant: this._variantFor(stage, laneChoice.lane),
         parts: [{ type: "text", text: handoff }, ...imageParts.parts],
       }, role, { stage, isWrite });
-      return await this._processTurn(run, stage, role, isWrite, childID, outcome, paidSession);
+      let settled = await this._processTurn(run, stage, role, isWrite, childID, outcome, paidSession);
+      if (settled.kind === "invalid" && !settled.structured && !stage._reasked) {
+        // The turn ended without a usable StageResult and the host did not reject the shape itself: the child still holds
+        // everything it needs (its own reads, its own diff), so one short re-ask in the SAME session is asked before a
+        // route's quality budget is spent on a new session. Bounded by _reaskStageResult: once per child session.
+        stage._reasked = true;
+        const again = await this._reaskStageResult(run, stage, role, agent, laneChoice, isWrite, childID, paidSession, settled);
+        if (again) settled = again;
+      }
+      return settled;
     } catch (e) {
       const msg = String(e?.message ?? e).slice(0, 300);
       if (run._cancelRequested) return { kind: "cancelled", code: ERR.OUT_OF_SCOPE, message: "cancelled" };
       return { kind: "error", code: ERR.CHILD_ERROR, message: msg };
+    }
+  },
+
+  // One short re-ask in the SAME child session when its turn ended without a usable StageResult. Measured 2026-12-12:
+  // a read-only stage took two free lanes whose models answered in prose (and one that spent its steps reading), so both
+  // routes of the band failed "quality" and the run fell back to an included model - although the child had all it
+  // needed in its own context. Bounded: once per child session (stage._reasked), never after a provider-side
+  // structured-output rejection, inside the run deadline like any other prompt, and it never uses up a stage attempt
+  // (the re-asked turn shares the attempt's single quality verdict).
+  async _reaskStageResult(run, stage, role, agent, laneChoice, isWrite, childID, paidSession, invalid) {
+    const why = String(invalid?.message ?? "").replace(/\s+/g, " ").slice(0, 160);
+    try {
+      if (run._cancelRequested) return null;
+      if (await this._dialogChildGone(childID)) {
+        run.diagnostics.push(`stage ${stage.id}: the child session is gone; the invalid turn retries in a new session`.slice(0, 400));
+        return null;
+      }
+      // A paid continuation is a model dispatch like any other: reserved, counted and priced; no session is created.
+      const limitReason = this._reservePaidDispatch(run, stage, laneChoice);
+      if (limitReason) return { kind: "budget", message: limitReason };
+      stage.childID = childID;
+      stage.uncertainDispatch = false;
+      this._persist(run);
+      const outcome = await this._promptChild(run, {
+        sessionID: childID,
+        directory: this.directory,
+        agent,
+        model: { providerID: this.laneProviders[laneChoice.lane] ?? this.providerId, modelID: laneChoice.model },
+        variant: this._variantFor(stage, laneChoice.lane),
+        parts: [{ type: "text", text: fillPrompt("stage-rules.result-nudge", { reason: why, stageId: stage.id }) }],
+      }, role, { stage, isWrite });
+      const settled = await this._processTurn(run, stage, role, isWrite, childID, outcome, paidSession, stage.messagesSeen ?? 0);
+      const line = settled.kind === "invalid"
+        ? `stage ${stage.id}: the re-ask did not produce a StageResult either (${String(settled.message ?? "").replace(/\s+/g, " ").slice(0, 120)})`
+        : `stage ${stage.id}: one re-ask in the same session delivered the StageResult (first turn: ${why})`;
+      run.diagnostics.push(line.slice(0, 400));
+      return settled;
+    } catch (e) {
+      const msg = String(e?.message ?? e).slice(0, 300);
+      if (run._cancelRequested) return null;
+      run.diagnostics.push(`stage ${stage.id}: the StageResult re-ask failed: ${msg}`.slice(0, 400));
+      return null;
     }
   },
 
@@ -876,8 +929,9 @@ export const childRunMethods = {
       const name = String(info.error?.name ?? "Error");
       const detail = childErrorDetail(info.error);
       // A structured-output failure means the model did not deliver a usable StageResult: quality, not transport.
+      // `structured`: the host rejected the turn's shape itself, so another turn on the same session is not asked for.
       if (name === "StructuredOutputError") {
-        return { kind: "invalid", code: ERR.INVALID_STAGE_OUTPUT, message: detail, diff: isWrite ? await this._childDiff(childID, info?.parentID) : [] };
+        return { kind: "invalid", code: ERR.INVALID_STAGE_OUTPUT, message: detail, structured: true, diff: isWrite ? await this._childDiff(childID, info?.parentID) : [] };
       }
       switch (classifyChildError(info.error)) {
         case "aborted":
@@ -967,6 +1021,8 @@ export const childRunMethods = {
       stage.childID = childID;
       stage.routeFamilies = this._routeFamilies(laneChoice.lane);
       stage.routeDirect = Object.hasOwn(this.directCapabilities, laneChoice.lane);
+      stage.messagesSeen = 0;
+      stage._reasked = false;
       const paidSession = isPaidBand(bandOf(stage));
       stage.uncertainDispatch = false;
       this._persist(run);
@@ -978,19 +1034,19 @@ export const childRunMethods = {
       const findings = [...(carry?.findings ?? []), ...(carry?.problems ?? []).map((problem) => `- [gate] ${problem}`)].join("\n").slice(0, HANDOFF_MAX_CHARS);
       const escalated = carry?.escalate === true;
       const handoff = [
-        `FL MANAGED STAGE REVISION - write mode${escalated ? `, escalated to band ${bandOf(stage)}` : ""}. run ${run.runId} stage ${stage.id}.`,
+        fillPrompt("revision.header", { escalation: escalated ? fillPrompt("revision.header-escalated", { band: bandOf(stage) }) : "", runId: run.runId, stageId: stage.id }),
         this._languageLine(),
-        this._skillsFor(stage.role).length ? `Load these skills first, and no others: ${this._skillsFor(stage.role).join(", ")}. ${stageContractRule(true)}` : "",
+        this._skillsFor(stage.role).length ? fillPrompt("revision.skills", { skills: this._skillsFor(stage.role).join(", "), contract: stageContractRule(true) }) : "",
         this._answersBlock(run, "implementer"),
         escalated
-          ? "A previous model left the working tree in the state described below and could not finish. Start from the CURRENT tree (nothing was rolled back). You may rewrite any of the changed files if that is the better fix; do not touch unrelated files or expand scope."
-          : "Fix ONLY the findings below in the already-changed files. Do not expand scope.",
+          ? promptText("revision.escalated")
+          : promptText("revision.fix-only"),
         `changed files: ${JSON.stringify(revisionPaths)}`,
         escalated && carry?.patch ? `diff so far (truncated):\n${carry.patch}` : "",
-        findings || "(no findings listed)",
+        findings || promptText("revision.no-findings"),
         this._testLogBlock(run, false),
         stageRules(stage.role),
-        `Return the final StageResult JSON with stageId "${stage.id}". status "pass" = work is complete and self-verified (report pass once the findings above are resolved, or documented as accepted design decisions); "changes" = work is still incomplete; "blocked" = cannot proceed. Include changedPaths and evidence for every change you made. Do not write the StageResult to a file.`,
+        fillPrompt("revision.result", { stageId: stage.id }),
       ].filter(Boolean).join("\n\n");
       const outcome = await this._promptChild(run, {
         sessionID: childID,

@@ -6,7 +6,7 @@
 # `contract` is the level of docs/contract.md section 0; the tool refuses a cut when the two differ. install.sh and lib/pins.py read only
 # [third_party.*] and ignore every other key, so a key added here moves no pin.
 product      = "free-llm"
-version      = "0.4.1"                          # `tools/release cut` rewrites this one line; a release is the commit that does
+version      = "0.4.2"                          # `tools/release cut` rewrites this one line; a release is the commit that does
 contract     = 1
 engine       = { writes = 1, reads = [1] }
 side_effects = []

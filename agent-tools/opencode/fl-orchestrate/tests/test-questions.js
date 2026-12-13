@@ -12,6 +12,7 @@ import { MANAGED_AGENTS, v2AgentFields } from "../default-config.js";
 import { addSkillToText, applyQuestionAndSkillEdits, discoveredSkills, parseSkillList, removeSkillFromText, skillChips, skillPickerOptions, skillTexts } from "../gui-profile.js";
 import { mergeSettingsProfile } from "../settings.js";
 import { createV2RunnerAdapter } from "../v2-adapter.js";
+import { prompt } from "../prompts.generated.js";
 
 let failed = 0;
 const ok = (cond, name) => {
@@ -536,18 +537,16 @@ const plannerDoc = () => assessmentDocument([{ id: "s1", purpose: "plan", role: 
   // A skill stage of any role is told how to ask.
   const h = harness({ doc: plannerDoc(), config: baseConfig({}, { stageSkills: { explorer: ["x"] } }) });
   const text = h.manager._handoff({ runId: "fl-x", task: "t", mode: "read", stages: [], answers: [] }, { id: "s1", role: "explorer", purpose: "p", depends_on: [], status: "running" }, "explorer", false);
-  ok(text.includes('"questions"') && text.includes("You cannot talk to the user directly"), "a skill stage of any role is told how to ask");
+  ok(text.includes('"questions"') && text.includes(prompt("stage-rules.dialog-skill")), "a skill stage of any role is told how to ask");
 }
 {
   // Handoff rule text.
   const h = harness({ doc: plannerDoc(), config: baseConfig({}, { stageSkills: { planner: ["brainstorming"] } }) });
   const stage = { id: "s1", role: "planner", purpose: "p", depends_on: [], status: "running" };
   const text = h.manager._handoff({ runId: "fl-x", task: "t", mode: "read", stages: [], answers: [] }, stage, "planner", false);
-  ok(text.includes("Load these skills first, and no others: brainstorming. You cannot talk to the user directly in this stage.") &&
-    text.includes("put those questions into StageResult.questions (2-4 options each, mark one recommended when you have a recommendation) and end your turn with that StageResult (status needs_input)") &&
-    text.includes("Ask at most 3 questions per round."), "handoff: the dialog rule follows the skill line");
+  ok(text.includes(`Load these skills first, and no others: brainstorming. ${prompt("stage-rules.dialog-skill")}`), "handoff: the dialog rule follows the skill line");
   const plain = harness({ doc: plannerDoc() }).manager._handoff({ runId: "fl-x", task: "t", mode: "read", stages: [], answers: [] }, stage, "planner", false);
-  ok(!plain.includes("You cannot talk to the user directly"), "handoff: no dialog rule without stage skills");
+  ok(!plain.includes(prompt("stage-rules.dialog-skill")), "handoff: no dialog rule without stage skills");
   ok(text.includes("The stage contract overrides any loaded skill") && text.includes("do not commit or push") && text.includes("do not dispatch subagents or call task") &&
     text.includes("except none (this stage is read-only)") && text.includes("not files"), "handoff: stage contract rule (read-only stage: no files)");
   ok(!plain.includes("The stage contract overrides any loaded skill"), "handoff: no contract rule without stage skills");

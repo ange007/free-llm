@@ -10,6 +10,7 @@ import { join } from "node:path";
 import { ROLE_AGENTS, WRITE_ROLES } from "./roles.js";
 import { commandCovers } from "./verification.js";
 import { tailUtf8, taskBriefLine } from "./handoffs.js";
+import { prompt as promptText, fill as fillPrompt } from "./prompts.generated.js";
 
 // Task difficulty levels in order (contracts.js TASK_DIFFICULTIES); the project's own rules documents the critic is pointed at.
 const CRITIC_LEVELS = ["light", "normal", "heavy"];
@@ -170,23 +171,20 @@ export const guardMethods = {
 
   _sideHandoff(run, stage, role) {
     const shape = [
-      "Return EXACTLY ONE final JSON object as your last message (StageResult). Do not write it to a file.",
-      `{ "stageId": "${stage.id}", "status": "pass|changes|blocked", "summary": "One short sentence (max 300 characters).",`,
-      `  "evidence": [{"kind":"file|test|source|diff","ref":"<relative path or source>","observation":"..."}] (max 12),`,
-      `  "findings": [{"severity":"info|warning|critical","message":"...","file":"...","proposedFix":"..."}] (max 10),`,
-      `  "unverified": ["..."] }`,
-      role === "planner" || role === "researcher" ? 'plus "scope": [...], "steps": [...], "acceptance": [...] (non-empty arrays of strings)' : "",
+      promptText("stage-rules.side-result-return"),
+      fillPrompt("stage-rules.side-result-shape", { stageId: stage.id }),
+      role === "planner" || role === "researcher" ? promptText("stage-rules.side-plan-fields") : "",
     ].filter(Boolean);
     return [
-      "FL MANAGED STAGE - read-only mode. Do not use tools other than the ones enabled for you.",
-      "This handoff supplies the complete stage contract. Skill loading is disabled in managed sessions.",
+      fillPrompt("stage-rules.managed-stage", { mode: "read-only" }),
+      promptText("stage-rules.side-skills-disabled"),
       `run: ${run.runId} | stage: ${stage.id} | role: ${role}`,
       this._languageLine(),
       taskBriefLine(run),
       stage.side.text,
       "",
       ...shape,
-      "Rules: relative paths only; never invent evidence - list what you did not verify in \"unverified\".",
+      promptText("stage-rules.side-final-rules"),
     ].join("\n");
   },
 
@@ -237,12 +235,12 @@ export const guardMethods = {
     const architectural = stage.role === "architect" || tops.size > 1;
     const rules = this._projectRuleDocs();
     return [
-      "You are the plan critic. Review the plan below read-only (you may read the files it names). Judge only: missing steps, wrong order, untestable acceptance criteria, scope creep, and tests that do not match the change. Reserve broad suites for release or explicit project requirements.",
-      "Report each real problem as a finding: severity \"critical\" when the plan would fail or break the task, \"warning\" for a real gap, with a proposedFix. Do NOT rewrite the plan, do not nitpick style. A sound plan: status \"pass\" and findings [].",
-      rules.length ? "Project rules (read them first; flag a plan that contradicts them):" : "No project rules or architecture documents found.",
+      promptText("plan-critic.intro"),
+      promptText("plan-critic.findings"),
+      rules.length ? promptText("plan-critic.rules-header") : promptText("plan-critic.no-rules"),
       ...rules.map((p) => `- ${p}`),
-      "Which existing module does the same kind of thing, and does the plan follow it? If the plan does it differently from how the project already does, name that module in a finding.",
-      ...(architectural ? ["Architecture: module boundaries and ownership; data and contract changes (API, schema, config) and their callers; migration and compatibility; a simpler alternative with fewer files; failure modes."] : []),
+      promptText("plan-critic.existing-module"),
+      ...(architectural ? [promptText("plan-critic.architecture")] : []),
       `plan summary: ${clip(r.summary, 300)}`,
       ...list("scope", r.scope, 12, 160),
       ...list("steps", r.steps, 14, 240),
@@ -299,13 +297,13 @@ export const guardMethods = {
     const scope = run.stages.filter((s) => s.role === "planner" && s.status === "passed" && Array.isArray(s.result?.scope)).flatMap((s) => s.result.scope.filter((x) => typeof x === "string" && x));
     const known = [...new Set([...(stage.verifiedChangedPaths ?? []), ...(stage.carry?.files ?? [])])];
     const text = [
-      `The stage "${stage.id}" failed in every allowed band (${clip(reason, 200)}). Decide whether it can be cut into 2 or 3 smaller sequential stages whose FILES DO NOT OVERLAP (each sub-stage owns its own files).`,
+      fillPrompt("recut.intro", { stageId: stage.id, reason: clip(reason, 200) }),
       `stage purpose: ${clip(stage.purpose, 600)}`,
       stage.validation ? `required validation: ${clip(stage.validation, 300)}` : "",
       scope.length ? `planned scope: ${scope.slice(0, 16).join(", ")}` : "",
-      known.length ? `files already changed by the failed attempts (they stay on the tree): ${known.slice(0, 16).join(", ")}` : "",
-      "If the work is separable: status \"pass\", \"steps\" = one entry per sub-stage, each as `<comma-separated relative files> :: <what that sub-stage does>` (at most 3 entries, no file in two entries), \"scope\" = all those files, \"acceptance\" = what must hold afterwards.",
-      "If the files are not separable (one change touches the same files everywhere) or one stage is already the smallest sensible unit: status \"blocked\" and say why in summary. Do not invent a split. Even when blocked, fill scope, steps and acceptance with [\"n/a\"].",
+      known.length ? fillPrompt("recut.changed-files", { files: known.slice(0, 16).join(", ") }) : "",
+      promptText("recut.separable"),
+      promptText("recut.not-separable"),
     ].filter(Boolean).join("\n");
     const cut = await this._sideChild(run, stage, { id: `${stage.id}-recut`, role: "planner", purpose: "Cut the failed stage into smaller stages", text }, [() => true]);
     if (cut.skipped) { run.diagnostics.push(`stage ${stage.id}: recut skipped (${cut.skipped})`); return false; }

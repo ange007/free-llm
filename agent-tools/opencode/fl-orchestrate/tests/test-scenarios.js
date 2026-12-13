@@ -97,7 +97,9 @@ function makeScriptedV2(script, reviews, diffEntry = { file: "src/a.js" }, nativ
       create: async (args) => { calls.create.push(args); return { id: `ses_child_${++childSeq}` }; },
       prompt: async (args) => {
         calls.prompt.push(args);
-        const revision = !/stage: /.test(args.parts[0].text);
+        // A revision prompt is the one with the STAGE REVISION header; a same-session re-ask carries the stage id only in
+// the StageResult nudge, so "no stage marker" alone would mislabel it.
+const revision = /STAGE REVISION/.test(args.parts[0].text);
         const stage = args.parts[0].text.match(/stage: ([^ ]+)/)?.[1] ?? lastStage.get(args.agent) ?? "s1";
         lastStage.set(args.agent, stage);
         const role = args.agent === "fl-implementer" ? "implementer" : args.agent === "fl-reviewer" ? (stage?.startsWith("fl-tester-") ? "tester" : "reviewer") : "planner";
@@ -179,11 +181,11 @@ const ROWS = [
     stages: writer(), write: true, script: ["pass"], strategy: "implement_validate",
     expect: { state: "done", paid: 0, rows: [d("s1", "free", "code", "pass"), d("fl-tester-1", "free", "review", "pass"), d("fl-reviewer-1", "free", "review", "pass")] } },
   { name: "2 free_first, ask: two quality failures in free -> awaiting_escalation, zero paid",
-    stages: planner(), script: ["invalid", "invalid", "pass"], generation: PAID_PLANNER, escalationMode: "ask",
-    expect: { state: "awaiting_escalation", paid: 0, rows: [d("s1", "free", "plan", "invalid"), d("s1", "free", "plan", "invalid")] } },
+    stages: planner(), script: ["invalid", "invalid", "invalid", "invalid"], generation: PAID_PLANNER, escalationMode: "ask",
+    expect: { state: "awaiting_escalation", paid: 0, rows: [d("s1", "free", "plan", "invalid"), d("s1", "free", "plan", "invalid"), d("s1", "free", "plan", "invalid"), d("s1", "free", "plan", "invalid")] } },
   { name: "3 free_first, auto: two quality failures in free -> included band dispatched",
-    stages: planner(), script: ["invalid", "invalid", "pass"], generation: PAID_PLANNER, escalationMode: "auto",
-    expect: { state: "done", paid: 1, rows: [d("s1", "free", "plan", "invalid"), d("s1", "free", "plan", "invalid"), d("s1", "included", "inc-plan", "pass")] } },
+    stages: planner(), script: ["invalid", "invalid", "invalid", "invalid"], generation: PAID_PLANNER, escalationMode: "auto",
+    expect: { state: "done", paid: 1, rows: [d("s1", "free", "plan", "invalid"), d("s1", "free", "plan", "invalid"), d("s1", "free", "plan", "invalid"), d("s1", "free", "plan", "invalid"), d("s1", "included", "inc-plan", "pass")] } },
   { name: "4 429 in free -> blocked, never paid (mode auto)",
     stages: planner(), script: ["429"], generation: PAID_PLANNER, escalationMode: "auto",
     expect: { state: "blocked", paid: 0, rows: [d("s1", "free", "plan", "429")] } },
@@ -212,8 +214,8 @@ const ROWS = [
     stages: planner("premium_required"), policy: "free_only", generation: PAID_PLANNER, escalationMode: "auto", script: ["pass"],
     expect: { state: "done", paid: 0, rows: [d("s1", "free", "plan", "pass")] } },
   { name: "8b free_only: premium_preferred + quality failures stay free, never paid",
-    stages: planner("premium_preferred"), policy: "free_only", script: ["invalid", "invalid", "pass"], generation: PAID_PLANNER, escalationMode: "auto",
-    expect: { state: "blocked", paid: 0, rows: [d("s1", "free", "plan", "invalid"), d("s1", "free", "plan", "invalid")] } },
+    stages: planner("premium_preferred"), policy: "free_only", script: ["invalid", "invalid", "invalid", "invalid"], generation: PAID_PLANNER, escalationMode: "auto",
+    expect: { state: "blocked", paid: 0, rows: [d("s1", "free", "plan", "invalid"), d("s1", "free", "plan", "invalid"), d("s1", "free", "plan", "invalid"), d("s1", "free", "plan", "invalid")] } },
   { name: "8c free_only: 429 never leads to a paid band",
     stages: planner(), policy: "free_only", script: ["429"], generation: PAID_PLANNER, escalationMode: "auto",
     expect: { state: "blocked", paid: 0, rows: [d("s1", "free", "plan", "429")] } },
@@ -228,8 +230,8 @@ const ROWS = [
     generation: { paidRoleLanes: { planner: "incPlan", reviewer: "incReview" } }, escalationMode: "auto", noLegacy: true,
     expect: { state: "done", paid: 0, rows: [d("s1", "free", "plan", "pass"), d("s2", "free", "plan", "pass")] } },
   { name: "8f never: premium_preferred + quality failures stay free, never paid",
-    stages: planner("premium_preferred"), policy: "balanced", script: ["invalid", "invalid", "pass"], generation: PAID_PLANNER, escalationMode: "never",
-    expect: { state: "blocked", paid: 0, rows: [d("s1", "free", "plan", "invalid"), d("s1", "free", "plan", "invalid")] } },
+    stages: planner("premium_preferred"), policy: "balanced", script: ["invalid", "invalid", "invalid", "invalid"], generation: PAID_PLANNER, escalationMode: "never",
+    expect: { state: "blocked", paid: 0, rows: [d("s1", "free", "plan", "invalid"), d("s1", "free", "plan", "invalid"), d("s1", "free", "plan", "invalid"), d("s1", "free", "plan", "invalid")] } },
   { name: "8g never: 429 never leads to a paid band",
     stages: planner(), policy: "quality_first", script: ["429"], generation: PAID_PLANNER, escalationMode: "never",
     expect: { state: "blocked", paid: 0, rows: [d("s1", "free", "plan", "429")] } },
@@ -340,8 +342,8 @@ const ROWS = [
       { name: "18h free 429 with a long Retry-After -> moves to included",
         ...fs("auto", { script: ["429r600", "pass"] }), expect: { state: "done", paid: 1, rows: [d("s1", "free", "plan", "429r600"), d("s1", "included", "inc-plan", "pass")] } },
       { name: "18i quality failures in free are unchanged by the option (two invalid -> included, quality reason)",
-        ...fs("auto", { script: ["invalid", "invalid", "pass"] }), check: (res) => !REASON.test(res.run.diagnostics.join("\n")),
-        expect: { state: "done", paid: 1, rows: [d("s1", "free", "plan", "invalid"), d("s1", "free", "plan", "invalid"), d("s1", "included", "inc-plan", "pass")] } },
+        ...fs("auto", { script: ["invalid", "invalid", "invalid", "invalid"] }), check: (res) => !REASON.test(res.run.diagnostics.join("\n")),
+        expect: { state: "done", paid: 1, rows: [d("s1", "free", "plan", "invalid"), d("s1", "free", "plan", "invalid"), d("s1", "free", "plan", "invalid"), d("s1", "free", "plan", "invalid"), d("s1", "included", "inc-plan", "pass")] } },
       { name: "18j auth failure (401) in free is unchanged: blocked, nothing paid",
         ...fs("auto", { script: ["401"] }), expect: { state: "blocked", paid: 0, rows: [d("s1", "free", "plan", "401")] } },
       { name: "18k free 429 -> included 429 stays blocked (onPaidUnavailable wait), never priced",
@@ -376,7 +378,7 @@ const ROWS = [
         ...TRIVIAL, stages: [stage("s1", "planner"), ...writer("free").map((s) => ({ ...s, id: "s2", depends_on: ["s1"], difficulty: "normal" }))], script: ["pass", "pass"],
         expect: { state: "done", paid: 0, rows: [d("s1", "free", "plan", "pass"), d("s2", "free", "code", "pass"), d("fl-tester-1", "free", "review", "pass"), d("fl-reviewer-1", "free", "review", "pass")] } },
       { name: "15h writer needed a retry (invalid first answer): reviewer kept",
-        ...TRIVIAL, script: ["pass", "invalid", "pass"], expect: { state: "done", paid: 0, rows: [d("s1", "free", "plan", "pass"), d("s2", "free", "code", "invalid"), d("s2(revision)", "free", "code", "pass"), d("fl-tester-1", "free", "review", "pass"), d("fl-reviewer-1", "free", "review", "pass")] } },
+        ...TRIVIAL, script: ["pass", "invalid", "invalid", "pass"], expect: { state: "done", paid: 0, rows: [d("s1", "free", "plan", "pass"), d("s2", "free", "code", "invalid"), d("s2", "free", "code", "invalid"), d("s2(revision)", "free", "code", "pass"), d("fl-tester-1", "free", "review", "pass"), d("fl-reviewer-1", "free", "review", "pass")] } },
       { name: "15i writer reported unverified points: reviewer kept",
         ...TRIVIAL, script: ["pass", "passUnverified"],
         expect: { state: "done", paid: 0, rows: [d("s1", "free", "plan", "pass"), d("s2", "free", "code", "passUnverified"), d("fl-tester-1", "free", "review", "pass"), d("fl-reviewer-1", "free", "review", "pass")] } },

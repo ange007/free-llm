@@ -18,6 +18,7 @@ in [README.md](README.md) and [SETUP-CORE.md](SETUP-CORE.md); this file is the r
 | `install/retired.tsv` | the only list of paths a release stopped installing (path, reason); each install backs up a listed path that exists under `/var/backups/free-llm-retired/<date>/` and removes it | |
 | `tests/` | plain scripts and the shell checks (`smoke-install.sh`, `private-refs.sh`, `install-retired.sh`); `tests/fixtures-gen/` holds the seeded generators of synthetic test data (no data captured from a live system goes in the repository) | not installed |
 | `agent-tools/` | client-side plugins and skills: `opencode/fl-orchestrate` (the OpenCode orchestrator, its own `npm test`), `skills/free-llm-lanes` | not installed on the gateway ([agent-tools/README.md](agent-tools/README.md)) |
+| `prompts/` | every instruction text sent to a model, one Markdown file per role ([docs/prompts.md](docs/prompts.md)); `tools/build-prompts.py` generates what the code reads, `tests/prompts-generated.py` fails while it is stale | not installed (the generated `task_analysis.py` block is) |
 | `tools/`, `release.toml` | the maintainers' release tooling and the release manifest: version, contract level, pins ([docs/releasing.md](docs/releasing.md)) | not installed |
 | `local-probes/` | print-only probes for a live gateway host; not tests, not run by CI | not installed |
 | `measurements/` | a small synthetic example of the catalogue's shape, to read, never installed | not installed |

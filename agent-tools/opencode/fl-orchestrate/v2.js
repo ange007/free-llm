@@ -18,6 +18,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { MANAGED_COMMANDS, applyManagedAgentsV2, defaultCoordinatorLane, expandCommandTemplate, missingAgentsMessage, missingManagedAgents, registryAgentList, staleAgentsMessage, staleManagedAgents } from "./default-config.js";
 import { authorizedModels, gatewayModels, generationSource, readGatewayAccess, resolveGatewayLanes } from "./gateway-lanes.js";
+import { prompt as promptText } from "./prompts.generated.js";
 
 // Non-fatal debug marker. The desktop runs this plugin on Windows, where a
 // hard-coded /tmp path is fatal (ENOENT) and a bare require() is undefined under
@@ -401,7 +402,7 @@ export default Plugin.define({
         options: { codemode: false },
         description: invalid
           ? `Managed free-llm orchestration is unavailable because configuration is invalid: ${invalid}`
-          : "Start or resume the managed free-llm orchestration run. Decide the action from the conversation context, then call once per user message (the question tool may precede op=answer): op=start when the user's message contains a new actionable task, or when it is a bare confirmation or continuation of a task already stated or proposed in this conversation — in that one case pass the actual task via the task argument (grounded in what the user asked or confirmed, never invented; the run report shows both the user's message and the task that ran). A bare message with no task in the context, a question to you, or small talk starts no run: answer from context, or if the user wants to continue an earlier run, give the exact /fl-resume <id> command from its report. op=resume only for the /fl-resume envelope; op=answer (+ runId) only right after you called the native question tool for a report that says AWAITING_ANSWER (the answers are read from that question tool result, never passed here). The task text and the --read/--write/--dry flags are read from the user's own message and never passed as arguments, except the bare-confirmation task argument above.",
+          : promptText("coordinator.tool-description"),
         input: argsSchema,
         async execute(input, toolContext) {
           if (invalid) {

@@ -6,6 +6,7 @@ import { RunManager, rulesetFor } from "../runner.js";
 import { validateStageResult, validateVerification, VERIFICATION_LIMITS } from "../contracts.js";
 import { discoverTestHints } from "../project-facts.js";
 import { acceptsImageInput, resolveModelRoutes } from "../model-routes.js";
+import { prompt } from "../prompts.generated.js";
 
 // Temp directories are removed on exit, also when an assertion fails.
 const made = [];
@@ -168,9 +169,9 @@ const check = (v) => { const errors = []; validateVerification(v, errors); retur
 
   // narrow-tests rule: planner names narrow commands, tester runs exactly them, reviewer judges the selection
   ok(/Test only what the change touches/.test(pl) && /authorized release candidate/.test(pl) && /report the result as unknown/.test(pl), "narrow: planner reserves broad runs for release and reports interrupted tests honestly");
-  ok(/Test only what the change touches/.test(direct), "narrow: an implementer without a plan gets the same rule");
+  ok(direct.includes(prompt("verification.narrow-tests")), "narrow: an implementer without a plan gets the same rule");
   ok(/Do not widen the set to the whole suite/.test(th) && /Every one needs exit code 0/.test(th), "narrow: tester runs exactly the planned set, not wider");
-  ok(/changed behavior, direct callers and quick project checks/.test(th2), "narrow: a tester without planned commands picks narrow checks");
+  ok(th2.includes(prompt("verification.narrow-tests")), "narrow: a tester without planned commands picks narrow checks");
   ok(/checks cover the actual change/.test(rh) && /one review/.test(rh), "narrow: reviewer checks coverage and groups blockers");
 
   // regression rule: the planner, both implementer paths and the reviewer carry it; the tester runs commands and does not

@@ -9,6 +9,7 @@
 | [tiers.md](tiers.md) | lanes, the planner, and how a model earns a place |
 | [watchdogs.md](watchdogs.md) | what runs on a timer, what each may change, the tools |
 | [task-analysis.md](task-analysis.md) | the Task Analysis Engine: modes, document, configuration |
+| [prompts.md](prompts.md) | every prompt sent to a model: where it lives (`prompts/`), who reads it, how to change it |
 | [upgrading.md](upgrading.md) | `litellm-upgrade`: moving a gateway's LiteLLM to the pin, rolling back, and making the lock a new pin is committed with |
 | [releasing.md](releasing.md) | signed release tags (maintainers) |
 

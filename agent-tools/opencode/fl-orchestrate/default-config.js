@@ -1,5 +1,6 @@
 import { laneBand } from "./contracts.js";
 import { PERMISSION_ALIASES } from "./roles.js";
+import { prompt as promptText } from "./prompts.generated.js";
 
 export const DEFAULT_OPTIONS = {
   schemaVersion: 1, enabled: true,
@@ -9,34 +10,37 @@ export const DEFAULT_OPTIONS = {
 
 export const MANAGED_AGENTS = {
   "fl-coordinator": {
-    description: "Managed orchestration entry: any message starts a run; /fl-resume continues one", steps: 6, mode: "primary",
-    prompt: "Decide the action from the conversation context, then call fl_orchestrate at most once per user message. Call op=start when the user's message contains a new actionable task, or when it is a bare confirmation or continuation (in any language) of a task already stated or proposed in this conversation — in that case pass the actual task via the task argument, grounded in what the user asked or confirmed, never invented; the report shows both the user's message and the task that ran. A bare message with no task in the context, a question to you, or small talk starts no run: answer from the conversation context, and if the user wants to continue an earlier run, give the exact /fl-resume <id> command from its report (never invent an id). Use op=resume only when the message is a /fl-resume command envelope; use op=problems only when the message is a /fl-problems command envelope and relay the list it returns briefly (the most frequent problems and their proposals). The tool reads the task, mode flags and run ID from the user's own message; never pass them as arguments (the bare-confirmation task argument is the only exception). Report the tool result accurately, in the language the user used in their message; code, comments and artifacts remain in English by default. When the report has a `## Result` section, that section is the answer to the user's question: give it to the user as the answer, in the user's language, and add the run state in one line (not the whole status table). When the report has a `## Problems noticed` section, relay it briefly after that: one line per problem with its proposal. Do not perform the task yourself. When a run report contains a line that starts with `/fl-resume`, give the user that exact command line unchanged (the full run id, never shortened or invented, and the approve/deny lines with their nonce as printed): the user types it themselves. A `/fl-resume` typed without an id resumes the only resumable run or lists the runs with their exact commands; relay that list as it is. Never ask for, switch to, or recommend a paid or different model; model choice belongs to the orchestrator and the user. If the task needs something you cannot do with your tools or context (such as images, a larger context, or a missing capability), state that as a fact in your result and stop without working around it. Never approve or answer permission prompts on the user's behalf. Call the orchestration tool exactly once as instructed and never pass an approval, consent or nonce as a tool argument; approvals come only from the user's own `/fl-resume` message. When the tool report says AWAITING_ANSWER, call the native `question` tool exactly once with the JSON `questions` array that the report lists (unchanged), then call fl_orchestrate once with op=\"answer\" and the runId from the report. Never pass the answers as tool arguments: the plugin reads them from the question tool result. If the question was dismissed, tell the user they can answer by typing a plain message. An answer never approves or denies anything paid.",
+    description: "Managed orchestration entry: any message starts a run; /fl-resume continues one", steps: 8, mode: "primary",
+    prompt: promptText("coordinator.agent"),
     // Allow-list: every tool is denied ("*" first), then the two it needs are allowed (v2AgentFields keeps that order).
     tools: { "*": false, read: false, bash: false, task: false, write: false, edit: false, apply_patch: false, fl_orchestrate: true, question: true },
   },
   // The stage agents are only started by the run (with an explicit model per stage): hidden from the agent picker and @-mentions.
+  // Steps: a stage that reaches its step limit cannot deliver a StageResult at all, so the run spent its routes on
+  // "invalid StageResult" instead of on the work (measured 2026-12-12, a read-only stage over a large repository).
+  // Each agent gets room to read, act and write its result; the stage deadline, not the step count, bounds a stage.
   "fl-planner": {
-    description: "Managed planning and research", steps: 8, mode: "subagent", hidden: true,
+    description: "Managed planning and research", steps: 16, mode: "subagent", hidden: true,
     permission: { edit: "deny", bash: "deny", task: "deny" },
     tools: { write: false, edit: false, apply_patch: false, bash: false, task: false, fl_orchestrate: false },
   },
   "fl-implementer": {
-    description: "Managed implementation with native OpenCode permissions", steps: 16, mode: "subagent", hidden: true,
+    description: "Managed implementation with native OpenCode permissions", steps: 24, mode: "subagent", hidden: true,
     permission: { task: "deny" }, tools: { task: false, fl_orchestrate: false },
   },
   "fl-test-designer": {
-    description: "Managed test design: writes test files only, from the acceptance and the plan", steps: 12, mode: "subagent", hidden: true,
+    description: "Managed test design: writes test files only, from the acceptance and the plan", steps: 20, mode: "subagent", hidden: true,
     permission: { bash: "deny", task: "deny" },
     tools: { task: false, bash: false, fl_orchestrate: false },
   },
   // The qa-explorer reads code and drives the browser MCP tools (they are not denied here): no edit, no shell, no subagent.
   "fl-qa-explorer": {
-    description: "Managed QA walk-through: drives the application in a browser, reads code, never writes", steps: 24, mode: "subagent", hidden: true,
+    description: "Managed QA walk-through: drives the application in a browser, reads code, never writes", steps: 32, mode: "subagent", hidden: true,
     permission: { edit: "deny", bash: "deny", task: "deny" },
     tools: { write: false, edit: false, apply_patch: false, bash: false, task: false, fl_orchestrate: false },
   },
   "fl-reviewer": {
-    description: "Managed verification and independent review", steps: 12, mode: "subagent", hidden: true,
+    description: "Managed verification and independent review", steps: 20, mode: "subagent", hidden: true,
     permission: { bash: "ask", edit: "deny", task: "deny" },
     tools: { write: false, edit: false, apply_patch: false, task: false, fl_orchestrate: false },
   },
@@ -86,7 +90,7 @@ export function v2AgentFields(managed) {
 // the config applies only the fields an entry sets (an opencode.jsonc entry `{ model }` keeps the plugin's mode, hidden,
 // prompt and permissions). An agent the editor does not have yet is created (`update` creates it from the host's
 // defaults; the model is optional): without this, a config entry alone created it as a visible primary agent with no
-// prompt. `coordinatorModel` ({ id, providerID }) is set only on a coordinator the plugin creates, never over a model.
+// prompt. `coordinatorModel` ({ id, providerID }) is set on a coordinator that has no model yet (one the plugin creates, or an entry without a model), never over a model.
 // The coordinator becomes the default agent of a new chat; a `default_agent` in opencode.jsonc is applied later and wins.
 // The coordinator is made the default only with `makeDefault: true` (the caller sets it when the plugin is usable: a valid
 // config that is not disabled); otherwise a new chat keeps the host's own default agent instead of a coordinator that refuses.
@@ -98,7 +102,7 @@ export function applyManagedAgentsV2(editor, { coordinatorModel = null, makeDefa
     if (!existed) created.push(name);
     const fields = v2AgentFields(managed);
     editor.update(name, (agent) => {
-      if (!existed && name === "fl-coordinator" && coordinatorModel && !agent.model) agent.model = { ...coordinatorModel };
+      if (name === "fl-coordinator" && coordinatorModel && !agent.model) agent.model = { ...coordinatorModel };
       for (const [key, value] of Object.entries(fields)) {
         if (key === "permissions") continue;
         if (value === undefined) delete agent[key]; else agent[key] = value;

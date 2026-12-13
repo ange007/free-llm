@@ -136,6 +136,7 @@ const EXPECTED = [
   "_readQuestionAnswers",
   "_reaskClassification",
   "_reaskFreeText",
+  "_reaskStageResult",
   "_reassess",
   "_recordAnswers",
   "_recordAttempt",

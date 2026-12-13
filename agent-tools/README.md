@@ -5,6 +5,7 @@ Client-side tools that are not installed on the gateway host (they are not in `i
 | path | what |
 |---|---|
 | `opencode/fl-orchestrate/` | the OpenCode plugin that orchestrates a task across lanes |
+| `zoo/` | `build-import.py`: a Zoo Code / Roo Code settings import from `prompts/zoo/` (lane profiles, mode prompts, a review mode) ([docs/prompts.md](../docs/prompts.md#zoo-code-and-roo-code)) |
 | `skills/free-llm-lanes/` | a skill: how an agent chooses lanes for its own subagents and parallel work outside the orchestrator |
 
 ## Install the free-llm-lanes skill

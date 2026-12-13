@@ -5,6 +5,32 @@ operator would notice.
 
 ## Unreleased
 
+## 0.4.2 (2026-12-13)
+
+### Added
+
+* `fl-orchestrate`: one re-ask in the same child session when a stage's turn ends without a usable StageResult (prose
+  instead of the final JSON, a truncated object, or steps spent on reading). Before, each such turn spent a route's
+  quality budget on a brand-new session - on 2026-12-12 a read-only stage lost two free lanes that way and fell back to
+  an included model. Bounded: once per child session, never after a host-side structured-output rejection, inside the
+  stage deadline, and it shares the attempt's one quality verdict. The diagnostics record it either way, and an invalid
+  StageResult or a provider-rejected request now carries a proposal in the run report and `/fl-problems`.
+* The managed agents' step budgets were raised (coordinator 6→8, planner 8→16, implementer 16→24, test-designer 12→20,
+  qa-explorer 24→32, reviewer 12→20): a stage that reaches its step limit cannot deliver a StageResult at all, so the
+  budget must cover reading, acting and the result. The stage deadline, not the step count, bounds the cost.
+* `fl-orchestrate`: a planning StageResult whose `steps`, `scope` or `acceptance` are objects that carry their text under
+  `text`/`step`/`description`/`title`/`action`/`summary`/`what`/`name` is read as that text (run fl-43025bf3 was cancelled on
+  `steps` written as objects); other non-string entries are still invalid and are re-asked once. An existing
+  `fl-coordinator` entry that has no model is now put on the free coordinator lane too (before, only a coordinator the
+  plugin created got it); a model set by the user is never replaced.
+
+* `prompts/`: the role and rule texts the plugin and the task-analysis door give a model now live in one Markdown file per
+  role, the text the documentation links to ([docs/prompts.md](docs/prompts.md)); `tools/build-prompts.py` generates what the code reads. This
+  includes the templated ones (StageResult shape, questions and answers, revision, recut, verification lines, the
+  auto-added stages), with `{{name}}` placeholders. The texts themselves are unchanged.
+* `agent-tools/zoo/build-import.py`: a Zoo Code / Roo Code settings import with free-llm lane profiles, an optional local model,
+  mode prompts from `prompts/zoo/` (with a personal overlay directory) and a read-only review mode.
+
 ## 0.4.1 (2026-12-09)
 
 ### Added

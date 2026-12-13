@@ -54,6 +54,7 @@ function harness({ script, alternates, limits = {}, runTimeoutMs, escalation, st
   const models = new Map();
   const watchers = new Map();
   const seen = new Map();
+  const rounds = new Map();
   const v2 = {
     app: { agents: async () => ["fl-planner", "fl-implementer", "fl-reviewer", "explore"].map((name) => ({ name, permission: [] })) },
     session: {
@@ -68,15 +69,21 @@ function harness({ script, alternates, limits = {}, runTimeoutMs, escalation, st
         return () => { if (watchers.get(sessionID) === handler) watchers.delete(sessionID); };
       },
       prompt: async (args) => {
-        const stage = args.parts[0].text.match(/stage: ([^ ]+)/)?.[1];
+        const text = args.parts[0].text;
+        const stage = text.match(/stageId "([^"]+)"/)?.[1] ?? text.match(/stage: ([^ ]+)/)?.[1];
         const model = models.get(args.sessionID);
         const key = `${model}/${stage}`;
         const n = (seen.get(key) ?? 0) + 1;
         seen.set(key, n);
+        const round = (rounds.get(args.sessionID) ?? 0) + 1;
+        rounds.set(args.sessionID, round);
         const emit = (status) => watchers.get(args.sessionID)?.(status);
-        const verdict = script(model, stage, n, emit);
+        const verdict = script(model, stage, n, emit, round);
+        events.push({ type: "prompt", id: args.sessionID, model, round, reply: verdict?.reply !== undefined || verdict?.error !== undefined ? "custom" : "plan" });
         if (verdict === "hang") return hang();
         if (verdict?.settleAfterMs !== undefined) await sleep(verdict.settleAfterMs);
+        if (verdict?.error !== undefined) return { info: { parentID: "msg_child_user", error: verdict.error }, parts: [] };
+        if (verdict?.reply !== undefined) return textReply(verdict.reply);
         return textReply(planResult(stage));
       },
       messages: async ({ sessionID }) => [{ info: { role: "assistant", sessionID }, parts: [] }],
@@ -105,6 +112,8 @@ function harness({ script, alternates, limits = {}, runTimeoutMs, escalation, st
 const lastRun = (mgr) => [...mgr.runs.values()].at(-1);
 const creates = (events) => events.filter((e) => e.type === "create").map((e) => e.model);
 const aborts = (events) => events.filter((e) => e.type === "abort").length;
+const prompts = (events) => events.filter((e) => e.type === "prompt");
+const rounds = (events) => prompts(events).map((e) => e.round);
 const retry = (attempt, nextInMs, message = "Rate limit exceeded (429): too many requests") => ({ type: "retry", attempt, message, next: Date.now() + nextInMs });
 
 // Classification of a retry status.
@@ -174,7 +183,8 @@ ok(!isRateLimitRetry({ type: "retry", attempt: 1, message: "context caching limi
   const s1 = run.stages[0];
   ok(Date.now() - t0 < 2500, `far retry: well inside the stage timeout (took ${Date.now() - t0} ms)`);
   ok(out.metadata.state === "done" && s1.status === "passed" && JSON.stringify(creates(events)) === JSON.stringify(["plan", "other-fam"]), `far retry: the stage passes on the other free route (got ${JSON.stringify(creates(events))}, state ${out.metadata.state})`);
-  ok(JSON.stringify(events.map((e) => e.type)) === JSON.stringify(["create", "abort", "create"]) && events[1].model === "plan", `far retry: the throttled child is aborted before the next session starts (got ${JSON.stringify(events.map((e) => e.type))})`);
+  const lifecycle = events.filter((e) => e.type === "create" || e.type === "abort");
+  ok(JSON.stringify(lifecycle.map((e) => e.type)) === JSON.stringify(["create", "abort", "create"]) && lifecycle[1].model === "plan", `far retry: the throttled child is aborted before the next session starts (got ${JSON.stringify(lifecycle.map((e) => e.type))})`);
   ok(s1.errors.some((e) => /rate-limited on free route "plan"; retrying on free route "otherFam"/.test(e)), `far retry: the stage record names the switch (${JSON.stringify(s1.errors)})`);
   ok(!s1.errors.some((e) => /timed out/.test(e)) && !(s1.qualityFailures?.free > 0), "far retry: not a timeout and not a quality failure");
   const p = problems.find((x) => x.kind === "provider");
@@ -406,6 +416,44 @@ const IMPLEMENTER = [{ id: "s1", purpose: "implement", role: "implementer", reco
   mgr.v2.session.watchStatus = undefined;
   const out = await mgr.start(CTX, { op: "start" });
   ok(out.metadata.state === "done" && creates(events).length === 1, "no status stream: a normal prompt still works");
+}
+
+// (9) A child whose turn ends without a StageResult gets ONE re-ask in the SAME session. Measured 2026-12-12: a read
+// stage took two free lanes whose models answered in prose, both routes failed "quality" on an invalid StageResult and
+// the run fell back to an included model - while the child had everything it needed in its own context.
+{
+  const prose = { reply: "I read README.md and AGENTS.md; my findings follow in this paragraph and no JSON object." };
+  const { mgr, events } = harness({ alternates: {}, script: (model, stage, n, emit, round) => (round === 1 ? prose : { settleAfterMs: 0 }) });
+  const out = await mgr.start(CTX, { op: "start" });
+  const stage0 = lastRun(mgr).stages[0];
+  ok(out.metadata.state === "done" && stage0.status === "passed" && creates(events).length === 1 && JSON.stringify(rounds(events)) === JSON.stringify([1, 2])
+     && (stage0.qualityFailures?.free ?? 0) === 0 && !stage0.errors.some((e) => /invalid StageResult/.test(e)),
+    `re-ask: a turn that ends in prose is re-asked once in the same session and passes (creates ${JSON.stringify(creates(events))}, rounds ${JSON.stringify(rounds(events))}, errors ${JSON.stringify(stage0.errors)})`);
+  ok(lastRun(mgr).diagnostics.some((d) => /re-ask/.test(d)), `re-ask: the recovery is in the diagnostics (${lastRun(mgr).diagnostics.filter((d) => /re-ask/.test(d))[0] ?? "none"})`);
+}
+{
+  // a result the plugin's own validator rejects (steps as bare numbers) is re-asked once in the same session, with the reason
+  const bad = { reply: JSON.stringify({ stageId: "s1", status: "pass", summary: "planned", evidence: [{ kind: "file", ref: "README.md", observation: "read" }], scope: ["src/"], steps: [1, 2], acceptance: ["tests pass"], unverified: [] }) };
+  const { mgr, events } = harness({ alternates: {}, script: (model, stage, n, emit, round) => (round === 1 ? bad : { settleAfterMs: 0 }) });
+  const out = await mgr.start(CTX, { op: "start" });
+  const stage0 = lastRun(mgr).stages[0];
+  ok(out.metadata.state === "done" && stage0.status === "passed" && creates(events).length === 1 && JSON.stringify(rounds(events)) === JSON.stringify([1, 2]),
+    `re-ask: a StageResult with invalid steps is re-asked once in the same session (rounds ${JSON.stringify(rounds(events))}, errors ${JSON.stringify(stage0.errors)})`);
+}
+{
+  // the re-ask is bounded: when it fails too, the attempt still counts ONE quality failure and the next attempt is a new session
+  const { mgr, events } = harness({ alternates: {}, script: (model, stage, n, emit, round) => ({ reply: `prose only, round ${round}` }) });
+  const out = await mgr.start(CTX, { op: "start" });
+  const stage0 = lastRun(mgr).stages[0];
+  ok(out.metadata.state !== "done" && stage0.qualityFailures?.free === 2 && prompts(events).length === 4 && creates(events).length === 2
+     && JSON.stringify(rounds(events)) === JSON.stringify([1, 2, 1, 2]),
+    `re-ask: bounded - every session is re-asked at most once, so a prose-only model spends one quality failure per attempt (prompts ${prompts(events).length}, creates ${JSON.stringify(creates(events))}, quality ${JSON.stringify(stage0.qualityFailures)})`);
+}
+{
+  // a provider-side structured-output failure is NOT re-asked: the host rejected the shape, another turn changes nothing
+  const { mgr, events } = harness({ alternates: {}, script: () => ({ error: { name: "StructuredOutputError", data: { message: "bad schema" } } }) });
+  await mgr.start(CTX, { op: "start" });
+  ok(prompts(events).every((p) => p.round === 1), `re-ask: a StructuredOutputError is a technical failure and is never re-asked (rounds ${JSON.stringify(rounds(events))})`);
 }
 
 if (failed) {

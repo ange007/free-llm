@@ -123,6 +123,11 @@ Free unavailability never moves a stage straight to pay-as-you-go, and a free ro
 itself: a stage moves to the next band only after quality failures (2 per route, up to `limits.maxFreeRoutesPerStage`
 routes, default 3), or starts there when its role starts paid, and always through Paid models.
 
+A turn that ends without a usable StageResult is not yet a quality failure: the plugin re-asks **once in the same child
+session** ("send the JSON now"), because that child already holds its own reads and diff. The re-ask spends no route and
+no new session, never happens after a host-side structured-output rejection, and shares the attempt's one quality
+verdict - when it fails too, that is the attempt's single quality failure.
+
 ## Problems journal
 
 The orchestrator and its stage agents record, by themselves, the problems they meet: something did not start or

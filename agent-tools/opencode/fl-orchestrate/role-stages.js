@@ -6,6 +6,7 @@
 
 import { TEST_WRITE_ROLES, isTestPath } from "./roles.js";
 import { detectBrowserMcp, isBrowserTool, readOpencodeMcp } from "./browser-mcp.js";
+import { prompt as promptText } from "./prompts.generated.js";
 
 const MAX_ROLES = 12;
 const clip = (value, n) => String(value ?? "").replace(/\s+/g, " ").trim().slice(0, n);
@@ -20,8 +21,8 @@ const RUNNABLE = Object.freeze({
     skipWhen: (run) => (run.mode === "write" ? null : "read-only run: the test-designer writes tests, so it runs only with --write"),
     build: (reason) => ({
       role: "test-designer", recommended_lane: "code", model_tier: "free", required_capabilities: [],
-      purpose: "Write the tests that prove the acceptance criteria, before the code exists. Test files only; each test fails on the unchanged code for the reason the acceptance gives",
-      validation: "every file written is a test file; each new test fails on the base for the reason the acceptance gives; no production code is changed",
+      purpose: promptText("auto-stages.test-designer-purpose"),
+      validation: promptText("auto-stages.test-designer-validation"),
       escalation_conditions: [], autoAdded: true, fromRole: reason,
     }),
   },
@@ -32,8 +33,8 @@ const RUNNABLE = Object.freeze({
     skipWhen: (run) => (run.mode === "write" ? null : "read-only run: the security-reviewer reviews a change, so it runs only with --write"),
     build: (reason) => ({
       role: "security-reviewer", recommended_lane: "review", model_tier: "free", required_capabilities: [], requiredReview: true,
-      purpose: "Review the final changes for security only: authorization, injection, secrets and money. Cite file:line in the diff for every finding and name its class",
-      validation: "every changed file is read; each finding names its class (authz, injection, secrets, money) and cites file:line; a confirmed exploitable defect is critical",
+      purpose: promptText("auto-stages.security-reviewer-purpose"),
+      validation: promptText("auto-stages.security-reviewer-validation"),
       escalation_conditions: [], autoAdded: true, fromRole: reason,
     }),
   },
@@ -44,8 +45,8 @@ const RUNNABLE = Object.freeze({
       : run.mode === "write" ? null : { line: "qa-explorer skipped: read-only run, there is no change to walk" }),
     build: (reason, env) => ({
       role: "qa-explorer", recommended_lane: "review", model_tier: "free", required_capabilities: [], browserServer: env.browser().server,
-      purpose: "Walk the finished change in the browser as a user, one acceptance case at a time; read code, write nothing. Report each case as passed or failed with its steps, the console errors, and every 4xx/5xx for the project's own files",
-      validation: "every acceptance case is walked through the browser and reported; a failed case or a 4xx/5xx for the project's own file is a critical finding with reproduction steps",
+      purpose: promptText("auto-stages.qa-explorer-purpose"),
+      validation: promptText("auto-stages.qa-explorer-validation"),
       escalation_conditions: [], autoAdded: true, fromRole: reason,
     }),
   },

@@ -126,6 +126,9 @@ const SECRET = `sk-${"a1B2c3D4".repeat(4)}`;
   ok(parseEnvelope(expandCommandTemplate("fl-problems", ""))?.limit === 10 && parseEnvelope(expandCommandTemplate("fl-problems", "999"))?.limit === 50, "command: default limit 10, at most 50");
   ok(/op=problems/.test(MANAGED_AGENTS["fl-coordinator"].prompt) && /Problems noticed/.test(MANAGED_AGENTS["fl-coordinator"].prompt), "coordinator prompt: names op=problems and the Problems noticed section");
   ok(/lane "plan-free"/.test(suggestFor({ kind: "child", code: "CHILD_ERROR", message: "session.create returned no id", lane: "plan-free" })) && suggestFor({ kind: "child", code: "X", message: "odd" }) === undefined, "suggestions: a known cause gets a proposal, an unknown one none");
+  // Measured 2026-12-12: a run report listed an invalid StageResult and a provider 400 with no proposal at all.
+  ok(/re-ask/.test(suggestFor({ kind: "stage_result", code: "INVALID_STAGE_OUTPUT", message: 'invalid StageResult after 2 attempt(s): no valid final JSON object in output (lane code)' })), "suggestions: an invalid StageResult proposes the re-ask and a smaller scope");
+  ok(/lane/.test(suggestFor({ kind: "child", code: "CHILD_ERROR", message: "child error: provider.invalid-request", lane: "code-free" })), "suggestions: a rejected provider request proposes another lane");
 }
 
 // 6) the manager: hooks, report section, /fl-problems -------------------------------------------------------------------

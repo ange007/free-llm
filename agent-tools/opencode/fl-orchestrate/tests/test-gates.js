@@ -3,6 +3,7 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { RunManager, commandCovers } from "../runner.js";
+import { prompt } from "../prompts.generated.js";
 
 let failed = 0;
 function ok(cond, name) {
@@ -225,8 +226,8 @@ const DIFF = [{ file: "src/a.js" }];
   gate(mkRun([]), missing, "tester", passedT, null, false, [{ id: "prt_1", sessionID: "ses_t", tool: "bash", state: { status: "completed", input: { command: "npm test" }, metadata: { exit: 0 } } }]);
   ok(mgr._handoff(mkRun([missing]), mkStage("s4", "implementer"), "implementer", true).includes("output not captured"), "handoff: missing native output says \"output not captured\"");
 
-  const RULES = "Rules: do not ask for, switch to, or recommend another or a paid model";
-  const REV = "Start from the task, acceptance criteria, actual diff and test evidence, without relying on the author's conversation history.";
+  const RULES = prompt("stage-rules.base");
+  const REV = prompt("stage-rules.reviewer");
   const rolesOk = ["planner", "implementer", "tester", "reviewer"].every((r) => mgr._handoff(mkRun([]), mkStage("s9", r), r, r === "implementer").includes(RULES));
   ok(rolesOk, "handoff: every child prompt contains the stage rules block");
   ok(mgr._handoff(mkRun([]), mkStage("s9", "reviewer"), "reviewer", false).includes(REV), "handoff: reviewer starts from primary evidence without the author's conversation");
@@ -235,7 +236,7 @@ const DIFF = [{ file: "src/a.js" }];
 
 // P7-1: plan steps, evidence refs and open findings of passed dependency stages
 {
-  const FOOT = "Start from these references; do not re-scan the repository for what they already locate.";
+  const FOOT = prompt("stage-rules.refs-footer");
   const planRes = {
     stageId: "s1", status: "pass", summary: "plan",
     scope: ["src"], acceptance: ["works"],

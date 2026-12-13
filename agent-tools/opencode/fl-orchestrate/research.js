@@ -8,6 +8,7 @@
 // like any child. The methods are installed on RunManager.prototype (see the end of runner.js).
 
 import { tierDifficulty } from "./routes.js";
+import { prompt as promptText, fill as fillPrompt } from "./prompts.generated.js";
 
 export const RESEARCH_DEFAULT = Object.freeze({ enabled: true, max: 2 });
 export const RESEARCH_MAX_SCOUTS = 3;
@@ -64,11 +65,11 @@ export const researchMethods = {
   _researchText(run, stage, angle) {
     const hints = taskPathHints(run.task);
     return [
-      "You are a read-only research scout for the planner of this run. Answer ONE narrow question about the repository. Do not plan, do not propose or make changes, do not run commands; use only read, glob and grep.",
+      promptText("research-scout.intro"),
       `question (${angle.id}): ${angle.question}`,
       `stage the findings are for: ${clip(stage.purpose, 300)}`,
-      hints.length ? `start from (hints from the task text, may be wrong): ${hints.join(", ")}` : "",
-      "Be brief: at most 8 file references. Put the answer in the StageResult: summary = one sentence, evidence = the file refs with what you saw, steps = the key findings (one short line each, max 6), scope = the files/directories you actually examined, acceptance = [\"answered: <the question in a few words>\"], unverified = what you could not find.",
+      hints.length ? fillPrompt("research-scout.hints", { paths: hints.join(", ") }) : "",
+      promptText("research-scout.answer"),
     ].filter(Boolean).join("\n");
   },
 
@@ -121,7 +122,7 @@ export const researchMethods = {
       ...s.findings.map((f) => `  - ${f}`),
     ] })) : [];
     if (!list.length) return "";
-    const head = "research findings from read-only scouts (leads from cheap models, not verified facts: check what you rely on before it goes into the plan):";
+    const head = promptText("research-scout.findings-head");
     const render = () => [head, ...list.flatMap((s) => [`- [${s.angle}] ${s.summary}`, ...s.lines])].join("\n");
     while (render().length > RESEARCH_BLOCK_MAX_CHARS) {
       const longest = list.reduce((w, s) => (s.lines.length > w.lines.length ? s : w));

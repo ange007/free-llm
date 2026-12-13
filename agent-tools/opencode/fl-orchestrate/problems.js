@@ -175,6 +175,10 @@ export function suggestFor({ kind, code, message = "", lane } = {}) {
   if (/TEMPLATE_UNFILLED/.test(text)) return "send the command with its argument, for example /fl-run <task>";
   if (/COORDINATOR_NOT_FREE/.test(text)) return "set the fl-coordinator agent's model to a free lane in the OpenCode agent settings";
   if (/no free route can run it/i.test(text)) return "add a free route for the role (generation.roleRoutes) or refresh the capability cards; the stage needs a lane with enough context and tool calls";
+  if (/invalid StageResult|INVALID_STAGE_OUTPUT/i.test(text)) return "the child did not end its turn with the StageResult JSON: the run re-asks it once in the same session, and if it repeats give the stage a smaller scope, or route this role to a lane with a larger output";
+  // A provider that rejects the request itself (HTTP 400, a malformed tool call, an unsupported parameter): another
+  // lane of the same role is the only thing the orchestrator can change; a model-side refusal is not this.
+  if (kind === "child" && /child error: provider\.|HTTP 400|invalid-request|bad request/i.test(text)) return `the provider rejected the request${laneName ? ` on lane "${laneName}"` : ""}: add or pick another free route for this role (generation.roleRoutes), or re-check the gateway's route for that lane`;
   return undefined;
 }
 

@@ -4,6 +4,7 @@
 
 import { ERR, QUESTION_LIMITS, classificationConflict, classificationFromAnswers, classificationNotesFor, normalizeQuestion, questionField, readClassificationAnswers } from "./contracts.js";
 import { PLANNING_ROLES, REVIEWER_ROLES, WRITE_ROLES } from "./roles.js";
+import { prompt as promptText, fill as fillPrompt } from "./prompts.generated.js";
 
 // Questions: how a free-text answer and a no-option assumption are recorded and bounded.
 const ANSWER_MAX_CHARS = 2000;
@@ -297,12 +298,12 @@ export const questionMethods = {
     const line = (a) => `- ${clip(a.question, 200)} -> ${clip(Array.isArray(a.answer) ? a.answer.join("; ") : a.answer, 300)}`;
     const user = mine.filter((a) => a.source === "user");
     const assumed = mine.filter((a) => a.source === "assumption");
-    const out = [`FL DIALOG CONTINUATION. run: ${run.runId} | stage: ${stage.id} | role: ${role}. This is the user's reply to the questions you put into StageResult.questions.`];
-    if (user.length) out.push("The user answered:", ...user.map(line));
-    if (assumed.length) out.push("No user is available for these; they are assumptions taken without the user (not confirmed):", ...assumed.map(line));
-    if (this._roundsLeft(run, stage) <= 0) out.push("That was the last question round: do not ask again; finish with the final StageResult and list what stays unconfirmed in \"unverified\".");
+    const out = [fillPrompt("questions.dialog-intro", { runId: run.runId, stageId: stage.id, role })];
+    if (user.length) out.push(promptText("questions.dialog-answered"), ...user.map(line));
+    if (assumed.length) out.push(promptText("questions.dialog-assumed"), ...assumed.map(line));
+    if (this._roundsLeft(run, stage) <= 0) out.push(promptText("questions.dialog-last-round"));
     out.push(
-      "Answers never approve anything paid and never widen your tools. Continue the loaded skill from where you stopped. If it needs more input, return another StageResult with status \"needs_input\" and questions (at most 3); when the work is done, return the final StageResult JSON as before (stageId \"" + stage.id + "\"). Do not write the StageResult to a file.",
+      fillPrompt("questions.dialog-continue", { stageId: stage.id }),
     );
     return out.join("\n").slice(0, ANSWERS_BLOCK_MAX_CHARS + 1200);
   },
@@ -458,20 +459,20 @@ export const questionMethods = {
 
   _stageQuestionsRule(run, stage) {
     return [
-      'plus optional "questions": [{"question":"...","header":"<=30 chars","options":[{"label":"...","description":"..."}],"recommended":"<label of one option>"}] (max 3 per round; status "needs_input" when you stop to ask).',
+      promptText("questions.stage-shape"),
       this._roundsLeft(run, stage) > 0
-        ? `Question rounds left for this stage: ${this._roundsLeft(run, stage)}.`
-        : "No further questions will be put to the user: do not ask; finish with the answers you have.",
+        ? fillPrompt("questions.stage-rounds-left", { n: this._roundsLeft(run, stage) })
+        : promptText("questions.stage-no-more"),
     ].join(" ");
   },
 
   _plannerQuestionsRule(run, stage = null) {
     const left = this._roundsLeft(run, stage) > 0;
     return [
-      'plus optional "questions": [{"question":"...","header":"<=30 chars","options":[{"label":"...","description":"..."}],"recommended":"<label of one option>"}] (max 4).',
+      promptText("questions.planner-shape"),
       left
-        ? "Ask ONLY what blocks a correct plan; give 2-4 options and mark exactly one recommended. Still fill scope, steps and acceptance with the plan under your recommended options; the user's answers come back as the next message in this same conversation. Do not ask what is already answered above."
-        : "No further questions will be put to the user: do not ask; decide using the answers and assumptions above, and state what you assumed in \"unverified\".",
+        ? promptText("questions.planner-ask")
+        : promptText("questions.planner-no-more"),
     ].join(" ");
   },
 
@@ -487,11 +488,11 @@ export const questionMethods = {
     const user = answers.filter((a) => a.source === "user");
     const assumed = answers.filter((a) => a.source === "assumption");
     const out = [];
-    if (user.length) out.push(REVIEWER_ROLES.has(role) ? "Confirmed by the user (binding requirements):" : "Confirmed by the user:", ...user.map(line));
+    if (user.length) out.push(REVIEWER_ROLES.has(role) ? promptText("questions.confirmed-binding") : promptText("questions.confirmed"), ...user.map(line));
     if (assumed.length) {
       out.push(REVIEWER_ROLES.has(role)
-        ? "These assumptions were taken without the user; do not treat them as requirements. If an assumption leads to a poor or wrong solution, report it as a finding (severity by impact)."
-        : "Assumptions (not confirmed by the user):", ...assumed.map(line));
+        ? promptText("questions.assumptions-reviewer")
+        : promptText("questions.assumptions"), ...assumed.map(line));
     }
     return out.join("\n").slice(0, ANSWERS_BLOCK_MAX_CHARS);
   },

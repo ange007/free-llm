@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import { MANAGED_AGENTS, MANAGED_COMMANDS, applyManagedAgentsV2, staleManagedAgents, v2AgentFields } from "../default-config.js";
 import { registerConfigText, unregisterConfigText, readConfigText } from "../config-registration.js";
 import { parseEnvelope, parsePlainMessage } from "../contracts.js";
+import { prompt } from "../prompts.generated.js";
 
 // --- the managed definitions ---
 assert.equal(MANAGED_AGENTS["fl-coordinator"].mode, "primary");
@@ -10,10 +11,16 @@ for (const name of ["fl-planner", "fl-implementer", "fl-test-designer", "fl-qa-e
   assert.equal(MANAGED_AGENTS[name].mode, "subagent", `${name} is a subagent`);
   assert.equal(MANAGED_AGENTS[name].prompt, undefined, `${name} carries no prompt (an agent prompt replaces the system prompt)`);
 }
-assert.match(MANAGED_AGENTS["fl-coordinator"].prompt, /Decide the action from the conversation context/);
-assert.match(MANAGED_AGENTS["fl-coordinator"].prompt, /pass the actual task via the task argument/);
-assert.match(MANAGED_AGENTS["fl-coordinator"].prompt, /never invent an id/);
-assert.match(MANAGED_AGENTS["fl-coordinator"].prompt, /never pass an approval, consent or nonce/);
+// The coordinator is given its prompt file's text (what the text says is reviewed in prompts/fl-orchestrate/coordinator.md).
+assert.equal(MANAGED_AGENTS["fl-coordinator"].prompt, prompt("coordinator.agent"));
+// Agent step budget. Measured 2026-12-12: a read-only stage spent its steps reading and never reached its final
+// StageResult, so the run burned its routes on invalid results; a stage that runs out of steps cannot report at all.
+// Floor (a ratchet, not a target): the coordinator forwards one tool call and reports, every stage agent reads and
+// writes its own result. Cost is bounded by the stage deadline, not by the step count.
+assert.equal(MANAGED_AGENTS["fl-coordinator"].steps >= 8, true, "coordinator: enough steps to call the tool and report");
+for (const name of ["fl-planner", "fl-implementer", "fl-test-designer", "fl-qa-explorer", "fl-reviewer"]) {
+  assert.equal(MANAGED_AGENTS[name].steps >= 16, true, `${name}: enough steps to read, act and return a StageResult`);
+}
 
 // --- registration no longer writes agents/commands ---
 {
@@ -73,6 +80,15 @@ assert.match(MANAGED_AGENTS["fl-coordinator"].prompt, /never pass an approval, c
     // a config entry applied afterwards sets only its own fields (model): the plugin's mode/hidden/prompt stay
     fresh.get("fl-planner").model = { id: "lane", providerID: "gw" };
     assert.deepEqual(staleManagedAgents([...fresh.values()]), [], "plugin-created agents plus a config model are not stale");
+  }
+  // a coordinator that exists without a model gets the free lane; one that has a model keeps it (the user's explicit choice)
+  {
+    const bare = new Map([["fl-coordinator", { id: "fl-coordinator", permissions: [] }]]);
+    applyManagedAgentsV2({ get: (id) => bare.get(id), update: (id, change) => { if (!bare.has(id)) bare.set(id, hostDefault(id)); change(bare.get(id)); } }, { coordinatorModel: { id: "plan-free", providerID: "gw" } });
+    assert.deepEqual(bare.get("fl-coordinator").model, { id: "plan-free", providerID: "gw" }, "an existing coordinator without a model is put on the free lane");
+    const chosen = new Map([["fl-coordinator", { id: "fl-coordinator", model: { id: "gpt", providerID: "paid" }, permissions: [] }]]);
+    applyManagedAgentsV2({ get: (id) => chosen.get(id), update: (id, change) => { if (!chosen.has(id)) chosen.set(id, hostDefault(id)); change(chosen.get(id)); } }, { coordinatorModel: { id: "plan-free", providerID: "gw" } });
+    assert.deepEqual(chosen.get("fl-coordinator").model, { id: "gpt", providerID: "paid" }, "an explicit coordinator model is never replaced");
   }
   const own = new Map([["fl-coordinator", { id: "fl-coordinator", permissions: [{ action: "question", resource: "*", effect: "deny" }] }]]);
   applyManagedAgentsV2({ get: (id) => own.get(id), update: (id, change) => { if (!own.has(id)) own.set(id, hostDefault(id)); change(own.get(id)); } });

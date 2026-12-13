@@ -602,6 +602,9 @@ const PAID_PLANNER = { paidRoleLanes: { planner: "incPlan" } };
 const lastRun = (mgr) => [...mgr.runs.values()].at(-1);
 const textReply = (text) => ({ info: { parentID: "msg_child_user" }, parts: [{ type: "text", text }] });
 const errReply = (name, data = {}) => ({ info: { parentID: "msg_child_user", error: { name, data } }, parts: [] });
+// One attempt consumes two prompt replies on an invalid StageResult: the turn that failed, then the one same-session
+// re-ask (child-run.js `_reaskStageResult`). A cascade fixture therefore spends 2 * qualityFailures entries per route.
+const invalidTwice = (tail) => ["no json here", "still no json", ...(tail ? [tail] : [])];
 const approveEnv = (runId, action, nonce) => RESUME_ENV(runId, `${action} ${nonce}`);
 const plannerDoc = (tier = "free", id = "s1") => makeDoc([{ id, purpose: "plan", role: "planner", recommended_lane: "plan", model_tier: tier }]);
 const laneIds = (v2) => v2._calls.create.map((call) => call.model?.id);
@@ -631,12 +634,12 @@ const laneIds = (v2) => v2._calls.create.map((call) => call.model?.id);
 
 // 2) two quality failures in the free band -> next band through escalation.mode
 for (const mode of ["auto", "ask"]) {
-  const v2 = makeV2({ promptQueue: ["no json here", "still no json", planResult("s1")] });
+  const v2 = makeV2({ promptQueue: ["no json here", "still no json", "no json here", "still no json", planResult("s1")] });
   const { mgr } = makeManager({ doc: plannerDoc(), v2, configOverrides: { generation: { ...PAID_PLANNER, escalation: { mode } } } });
   const out = await mgr.start(CTX, { op: "start" });
   const run = lastRun(mgr);
   ok(run.stages[0].qualityFailures.free === 2, `escalation 2 (${mode}): two invalid results are two quality failures in band free`);
-  ok(v2._calls.prompt[1].parts[0].text.includes("a previous attempt at this stage was rejected"),
+  ok(v2._calls.prompt[2].parts[0].text.includes("a previous attempt at this stage was rejected"),
     `escalation 2 (${mode}): the re-attempt in the same band carries the rejection reason`);
   if (mode === "auto") {
     ok(out.metadata.state === "done" && JSON.stringify(laneIds(v2)) === JSON.stringify(["plan", "plan", "inc-plan"]) && run.paidDispatches === 1,
@@ -686,7 +689,7 @@ for (const mode of ["auto", "ask"]) {
 
 // 4) invalid StageResult twice = two quality failures
 {
-  const { mgr, v2 } = makeManager({ doc: plannerDoc(), v2: makeV2({ promptQueue: ["garbage", planResult("some-other-stage")] }) });
+  const { mgr, v2 } = makeManager({ doc: plannerDoc(), v2: makeV2({ promptQueue: ["garbage", "garbage", "garbage", "garbage"] }) });
   const out = await mgr.start(CTX, { op: "start" });
   const run = lastRun(mgr);
   ok(run.stages[0].qualityFailures.free === 2 && v2._calls.create.length === 2 && out.metadata.state === "blocked",
@@ -704,12 +707,12 @@ for (const mode of ["auto", "ask"]) {
 // list (or the per-stage route cap) moves it to the next band through the normal gate
 {
   const routes = { planner: { free: [{ lane: "plan" }, { lane: "code" }, { lane: "agent" }, { lane: "strong" }], included: { lane: "incPlan" } } };
-  const v2 = makeV2({ promptQueue: ["bad", "bad", "bad", "bad", "bad", "bad", planResult("s1")] });
+  const v2 = makeV2({ promptQueue: ["bad", "bad", "bad", "bad", "bad", "bad", "bad", "bad", "bad", "bad", "bad", "bad", planResult("s1")] });
   const { mgr } = makeManager({ doc: plannerDoc(), v2, configOverrides: { generation: { roleRoutes: routes, escalation: { mode: "auto" } } } });
   const out = await mgr.start(CTX, { op: "start" });
   const run = lastRun(mgr);
   ok(out.metadata.state === "done" && JSON.stringify(laneIds(v2)) === JSON.stringify(["plan", "plan", "code", "code", "agent", "agent", "inc-plan"]),
-    `route quality: 3 free routes with 2 failures each, then the subscription (the 4th free route is cut off by the cap) (${JSON.stringify(laneIds(v2))})`);
+    `route quality: 3 free routes with 2 failures each, then the subscription (the 4th free route is cut off by the cap) (${JSON.stringify(laneIds(v2))}, prompts ${v2._calls.prompt.length})`);
   ok(run.stages[0].routeFailures?.length === 3 && run.stages[0].routeFailures[0].route === "plan" && /invalid StageResult/.test(run.stages[0].routeFailures[0].reason),
     "route quality: the stage records which route failed and why");
   ok(run.paidDispatches === 1 && /route cap reached \(3 of 3 routes tried in band free: plan, code, agent\)/.test(JSON.stringify(run)),
@@ -720,14 +723,14 @@ for (const mode of ["auto", "ask"]) {
 {
   // limits.maxFreeRoutesPerStage = 2 cuts the list earlier; a short list is exhausted before the cap
   const routes = { planner: { free: [{ lane: "plan" }, { lane: "code" }, { lane: "agent" }], included: { lane: "incPlan" } } };
-  const v2 = makeV2({ promptQueue: ["bad", "bad", "bad", "bad", planResult("s1")] });
+  const v2 = makeV2({ promptQueue: ["bad", "bad", "bad", "bad", "bad", "bad", "bad", "bad", planResult("s1")] });
   const { mgr } = makeManager({ doc: plannerDoc(), v2, configOverrides: { limits: { stageTimeoutMs: 4000, parallelReadStages: 2, maxFreeRoutesPerStage: 2 }, generation: { roleRoutes: routes, escalation: { mode: "auto" } } } });
   await mgr.start(CTX, { op: "start" });
   ok(JSON.stringify(laneIds(v2)) === JSON.stringify(["plan", "plan", "code", "code", "inc-plan"]), `route quality: limits.maxFreeRoutesPerStage caps the routes tried (${JSON.stringify(laneIds(v2))})`);
 }
 {
   const routes = { planner: { free: [{ lane: "plan" }, { lane: "code" }], included: { lane: "incPlan" } } };
-  const v2 = makeV2({ promptQueue: ["bad", "bad", "bad", "bad", planResult("s1")] });
+  const v2 = makeV2({ promptQueue: ["bad", "bad", "bad", "bad", "bad", "bad", "bad", "bad", planResult("s1")] });
   const { mgr } = makeManager({ doc: plannerDoc(), v2, configOverrides: { generation: { roleRoutes: routes, escalation: { mode: "auto" } } } });
   await mgr.start(CTX, { op: "start" });
   ok(JSON.stringify(laneIds(v2)) === JSON.stringify(["plan", "plan", "code", "code", "inc-plan"]), "route quality: a free list of 2 is exhausted before the cap, then the subscription");
@@ -769,7 +772,7 @@ for (const mode of ["auto", "ask"]) {
 
 // 6a) escalation.mode never: no paid band, no consent request, whatever the policy prefers
 {
-  const v2 = makeV2({ promptQueue: ["garbage", "garbage"] });
+  const v2 = makeV2({ promptQueue: ["garbage", "garbage", "garbage", "garbage"] });
   const { mgr } = makeManager({ doc: plannerDoc("premium_preferred"), policy: "quality_first", v2,
     configOverrides: { generation: { ...PAID_PLANNER, escalation: { mode: "never" } } } });
   const out = await mgr.start(CTX, { op: "start" });
@@ -786,7 +789,7 @@ for (const mode of ["auto", "ask"]) {
 
 // 6) free_only never reaches a paid band
 {
-  const v2 = makeV2({ promptQueue: ["garbage", "garbage"] });
+  const v2 = makeV2({ promptQueue: ["garbage", "garbage", "garbage", "garbage"] });
   const { mgr } = makeManager({ doc: plannerDoc("premium_preferred"), policy: "free_only", v2,
     configOverrides: { generation: { ...PAID_PLANNER, escalation: { mode: "auto" } } } });
   const out = await mgr.start(CTX, { op: "start" });
@@ -1375,12 +1378,17 @@ const agentsOf = (v2) => v2._calls.prompt.map((p) => { const t = p.parts[0].text
     `loop guard: two identical failures stop the retries with a clear report (${v2._calls.create.length} children)`);
 }
 {
-  // a different failure each time is not stopped by the guard
-  let n = 0;
-  const v2 = makeV2({ promptFn: async () => textReply(++n % 2 ? "garbage" : JSON.stringify({ stageId: "zzz", status: "pass", summary: "x" })) });
+  // a different failure each time is not stopped by the guard. The counter is the ATTEMPT (one child session per
+  // attempt), not the prompt: an invalid turn inside one session also spends the one same-session re-ask.
+  const seen = new Set();
+  const v2 = makeV2({ promptFn: async (args) => {
+    seen.add(args.sessionID);
+    const attempt = seen.size;
+    return textReply(attempt === 1 ? "garbage" : attempt === 2 ? JSON.stringify({ stageId: "zzz", status: "pass", summary: "x" }) : "yet another invalid answer");
+  } });
   const { mgr } = makeManager({ doc: plannerDoc(), v2, configOverrides: { limits: { stageTimeoutMs: 4000, maxQualityRevisions: 2, maxStageAttempts: 4 } } });
   await mgr.start(CTX, { op: "start" });
-  ok(v2._calls.create.length === 3, `loop guard: failures that differ are retried within the quality budget (${v2._calls.create.length})`);
+  ok(v2._calls.create.length === 3, `loop guard: failures that differ are retried within the quality budget (${v2._calls.create.length} children)`);
 }
 
 // 2) per-run child-session cap
